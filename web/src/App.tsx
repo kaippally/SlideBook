@@ -5,7 +5,7 @@ import { SlideCanvas } from './components/SlideCanvas';
 import { AudioOutPicker } from './components/AudioOutPicker';
 import { SlidesPanel } from './components/SlidesPanel';
 import { ReportView, ReportsPanel } from './components/ReportsPanel';
-import { ShortDefaultsPanel } from './components/ShortDefaultsPanel';
+import { ShortDefaultsPanel, type ShortLang } from './components/ShortDefaultsPanel';
 import { getUiSetting, setUiSetting } from './lib/uiSettings';
 import { ClipPanel } from './components/ClipPanel';
 import { Inspector, type InspectorActions, type VideoActions } from './components/Inspector';
@@ -52,11 +52,19 @@ export function App() {
   useEffect(() => { setUiSetting('leftTab', leftTab); }, [leftTab]);
   const [reportId, setReportId] = useState<number | null>(null);
   const [reportItem, setReportItem] = useState<string | null>(null);
-  useEffect(() => { setReportItem(null); }, [reportId]);
+  const [reportLang, setReportLang] = useState<ShortLang>('English');
+  useEffect(() => {
+    setReportItem(null);
+    if (reportId) void api<{ usage?: { language?: string } }>(`/api/runs/${reportId}`)
+      .then(r => setReportLang(r.usage?.language === 'Malayalam' ? 'Malayalam' : 'English')).catch(() => {});
+  }, [reportId]);
   // The report page (an iframe) says which point was clicked, and asks for a finished short to be previewed.
   useEffect(() => {
     const onMsg = (e: MessageEvent) => {
-      if (e.data?.type === 'slidebook-report-item') setReportItem(String(e.data.itemId));
+      if (e.data?.type === 'slidebook-report-item') {
+        setReportItem(String(e.data.itemId));
+        if (e.data.lang === 'English' || e.data.lang === 'Malayalam') setReportLang(e.data.lang);
+      }
       if (e.data?.type === 'slidebook-preview-short') previewShort(String(e.data.url));
     };
     window.addEventListener('message', onMsg);
@@ -470,7 +478,7 @@ export function App() {
           )}
         </div>
         {leftTab === 'reports'
-          ? <div className="w-[360px] shrink-0 border-l border-slate-800 min-h-0"><ShortDefaultsPanel runId={reportId} itemId={reportItem} onPreview={previewShort} /></div>
+          ? <div className="w-[360px] shrink-0 border-l border-slate-800 min-h-0"><ShortDefaultsPanel runId={reportId} itemId={reportItem} lang={reportLang} onLang={setReportLang} onPreview={previewShort} /></div>
           : <Inspector book={book} page={page} state={slideState} onState={setSlideState} a={actions} hasVideo={hasVideo}
               stage={book?.source?.video && canvasMode === 'edit' ? stageSel : 'slide'} va={videoActions} fetching={fetching === book?.id} />}
       </div>

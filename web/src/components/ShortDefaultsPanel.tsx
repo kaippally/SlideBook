@@ -16,7 +16,8 @@ interface Asset { id: string; name: string; path: string; exists: boolean }
 interface Assets { outros: Asset[]; music: Asset[] }
 interface LibFile { name: string; path: string; added: boolean }
 interface Item { id: string; tag: string; headline: string; t: string }
-interface Script { heading: string; body: string; edited?: boolean }
+interface Script { heading: string; body: string; edited?: boolean; lang?: string; untranslated?: boolean }
+export type ShortLang = 'English' | 'Malayalam';
 type Kind = 'outros' | 'music';
 
 const field = 'w-full bg-[#0d1117] border border-slate-700 rounded px-2 py-1 text-[11px] text-slate-100';
@@ -36,7 +37,9 @@ function Row({ label, children }: { label: string; children: React.ReactNode }) 
   return <label className="flex items-center gap-2 text-[11px] text-slate-400"><span className="w-20 shrink-0">{label}</span>{children}</label>;
 }
 
-export function ShortDefaultsPanel({ runId, itemId, onPreview }: { runId: number | null; itemId: string | null; onPreview: (url: string) => void }) {
+export function ShortDefaultsPanel({ runId, itemId, lang, onLang, onPreview }: {
+  runId: number | null; itemId: string | null; lang: ShortLang; onLang: (l: ShortLang) => void; onPreview: (url: string) => void;
+}) {
   const videos = useVideos();
   const [d, setD] = useState<ShortDefaults | null>(null);
   const [assets, setAssets] = useState<Assets>({ outros: [], music: [] });
@@ -46,6 +49,7 @@ export function ShortDefaultsPanel({ runId, itemId, onPreview }: { runId: number
   const [script, setScript] = useState<Script | null>(null);
   const [dirty, setDirty] = useState(false);
   const [voicing, setVoicing] = useState(false);
+  const [translating, setTranslating] = useState(false);
   const [voiceUrl, setVoiceUrl] = useState('');
   const [tag, setTag] = useState('');
   const [adding, setAdding] = useState<Kind | null>(null);
@@ -62,8 +66,16 @@ export function ShortDefaultsPanel({ runId, itemId, onPreview }: { runId: number
   }, [runId]);
   useEffect(() => {
     setScript(null); setDirty(false); setVoiceUrl('');
-    if (runId && itemId) void api<Script>(`/api/runs/${runId}/items/${itemId}/script`).then(setScript).catch(() => {});
-  }, [runId, itemId]);
+    if (runId && itemId) void api<Script>(`/api/runs/${runId}/items/${itemId}/script?lang=${lang}`).then(setScript).catch(() => {});
+  }, [runId, itemId, lang]);
+
+  const translate = async () => {
+    if (!runId || !itemId) return;
+    setTranslating(true);
+    const r = await attempt(api<Script>(`/api/runs/${runId}/items/${itemId}/script?lang=${lang}&make=1`), 'Translate');
+    setTranslating(false);
+    if (r) setScript(r);
+  };
 
   const patch = (p: Partial<ShortDefaults>) => {
     if (!d) return;
@@ -78,7 +90,7 @@ export function ShortDefaultsPanel({ runId, itemId, onPreview }: { runId: number
 
   const saveScript = async () => {
     if (!runId || !itemId || !script) return;
-    const r = await attempt(api<Script>(`/api/runs/${runId}/items/${itemId}/script`, { method: 'PUT', json: script }), 'Save script');
+    const r = await attempt(api<Script>(`/api/runs/${runId}/items/${itemId}/script`, { method: 'PUT', json: { ...script, lang } }), 'Save script');
     if (r) { setScript(r); setDirty(false); setVoiceUrl(''); }
   };
 
@@ -86,10 +98,10 @@ export function ShortDefaultsPanel({ runId, itemId, onPreview }: { runId: number
     if (!runId || !itemId) return;
     if (dirty) await saveScript();
     setVoicing(true);
-    const r = await attempt(api<{ url: string; heading: string; body: string }>(`/api/runs/${runId}/items/${itemId}/voice`, { method: 'POST' }), 'Voice-over');
+    const r = await attempt(api<{ url: string; heading: string; body: string }>(`/api/runs/${runId}/items/${itemId}/voice`, { method: 'POST', json: { lang } }), 'Voice-over');
     setVoicing(false);
     if (!r) return;
-    setScript(s => (s && !dirty ? { ...s, heading: r.heading, body: r.body } : s));
+    setScript(s => (s && !dirty ? { ...s, heading: r.heading, body: r.body, untranslated: false } : s));
     setVoiceUrl(r.url);
     requestAnimationFrame(() => void audio.current?.play());
   };
@@ -97,13 +109,13 @@ export function ShortDefaultsPanel({ runId, itemId, onPreview }: { runId: number
   const make = async (force: boolean) => {
     if (!runId || !itemId) return;
     if (dirty) await saveScript();
-    const r = await attempt(api<{ made: boolean }>(`/api/runs/${runId}/items/${itemId}/short`, { method: 'POST', json: { force } }), 'Make short');
+    const r = await attempt(api<{ made: boolean }>(`/api/runs/${runId}/items/${itemId}/short`, { method: 'POST', json: { force, lang } }), 'Make short');
     if (r) { notify(r.made ? 'Queued: the short is being made' : 'This point already has a short (Remake makes a new one)'); refreshReport(); }
   };
 
   const makeAll = async () => {
     if (!runId) return;
-    const r = await attempt(api<{ made: boolean }[]>(`/api/runs/${runId}/shorts`, { method: 'POST', json: { tag } }), 'Make shorts');
+    const r = await attempt(api<{ made: boolean }[]>(`/api/runs/${runId}/shorts`, { method: 'POST', json: { tag, lang } }), 'Make shorts');
     if (r) { notify(`${r.filter(x => x.made).length} queued, ${r.filter(x => !x.made).length} already made`); refreshReport(); }
   };
 
@@ -126,12 +138,22 @@ export function ShortDefaultsPanel({ runId, itemId, onPreview }: { runId: number
     <div className="h-full flex flex-col min-h-0 bg-[#0b0d12] text-slate-200 overflow-y-auto">
       <div className="px-2 py-1.5 border-b border-slate-800 text-[11px] font-bold uppercase tracking-wider text-fuchsia-300">Report shorts</div>
 
+      <Section title="Language">
+        <div className="flex rounded border border-slate-700 overflow-hidden text-[11px]">
+          {(['English', 'Malayalam'] as const).map(l => (
+            <button key={l} onClick={() => onLang(l)} className={`flex-1 py-1 ${lang === l ? 'bg-fuchsia-700/60 text-white' : 'text-slate-400 hover:text-slate-200'}`}>{l === 'Malayalam' ? 'മലയാളം' : 'English'}</button>
+          ))}
+        </div>
+        <span className="text-[10px] text-slate-500">The card and the voice-over are made in this language. A point from a report in the other language is translated once by Gemini, and you can edit it.</span>
+      </Section>
+
       <Section title="Selected point">
         {!runId ? <p className="text-[11px] text-slate-500">Pick a report.</p>
           : !itemId ? <p className="text-[11px] text-slate-500">Click a point in the report to edit what is shown and read for it.</p>
           : <>
             {item && <div className="text-[11px] text-slate-300 line-clamp-2"><span className="px-1 mr-1 rounded bg-fuchsia-900/60 text-[9px] text-fuchsia-100">{item.tag || 'point'}</span>{item.headline}</div>}
-            {script && <>
+            {script?.untranslated && <button className={`${btn} border-sky-700 text-sky-200`} disabled={translating} onClick={() => void translate()}>{translating ? 'Translating…' : `Translate into ${lang === 'Malayalam' ? 'മലയാളം' : 'English'}`}</button>}
+            {script && !script.untranslated && <>
               <input value={script.heading} onChange={e => { setScript({ ...script, heading: e.target.value }); setDirty(true); }} className={`${field} font-semibold`} placeholder="Heading (bold)" />
               <textarea value={script.body} onChange={e => { setScript({ ...script, body: e.target.value }); setDirty(true); }} rows={6} className={field} placeholder="Body (read aloud, scrolls under the heading)" />
               <span className="text-[10px] text-slate-500">{script.body.split(/\s+/).filter(Boolean).length} words{script.edited ? ' · edited' : ''}{script.body.split(/\s+/).length > 85 && !script.edited ? ' · will be condensed to ~75' : ''}</span>
@@ -139,7 +161,7 @@ export function ShortDefaultsPanel({ runId, itemId, onPreview }: { runId: number
             <div className="flex flex-wrap gap-1">
               <button className={btn} disabled={!dirty} onClick={() => void saveScript()}>Save script</button>
               <button className={`${btn} border-sky-700 text-sky-200`} disabled={voicing} onClick={() => void playVoice()}>{voicing ? 'Making the voice…' : '▶ Play voice-over'}</button>
-              <button className={`${btn} border-fuchsia-600 text-fuchsia-100`} onClick={() => void make(false)}>Make Video Short</button>
+              <button className={`${btn} border-fuchsia-600 text-fuchsia-100`} onClick={() => void make(false)}>Make {lang === 'Malayalam' ? 'മലയാളം' : 'English'} short</button>
               <button className={btn} title="Render this point again with the current defaults and script" onClick={() => void make(true)}>Remake</button>
             </div>
             {voiceUrl && <audio ref={audio} src={voiceUrl} controls className="w-full h-8" />}

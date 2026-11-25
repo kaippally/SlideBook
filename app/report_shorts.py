@@ -151,13 +151,16 @@ def remove_asset(kind, aid):
 
 # ── a report point ────────────────────────────────────────────────────────────
 
-TIME_RE = re.compile(r'[\[(]?\b\d{1,2}:\d{2}(?::\d{2})?\b(?:\s*[–-]\s*\d{1,2}:\d{2}(?::\d{2})?)?[\])]?')
+# A timestamp with whatever is hyphenated onto it ("00:41:27-ൽ", "1:03-ന്"), and the colon that introduces a quote after it.
+TIME_RE = re.compile(r'(?:\b(?:at|around|from|by|in)\s+)?[\[(]?\b\d{1,2}:\d{2}(?::\d{2})?\b(?:\s*[–-]\s*\d{1,2}:\d{2}(?::\d{2})?)?(?:-[^\s,.;:)\]]*)?[\])]?\s*:?', re.I)
 
 
 def _clean(s):
-    s = TIME_RE.sub('', str(s or ''))
+    s = TIME_RE.sub(' ', str(s or ''))
     s = re.sub(r'\(\s*\)|\[\s*\]', '', s)
-    return ' '.join(s.split())
+    s = re.sub(r'\s+([,.;:!?])', r'\1', ' '.join(s.split()))
+    s = re.sub(r'^[\s,.;:–-]+', '', s)
+    return s[:1].upper() + s[1:]
 
 
 def report_item(run_id, iid):
@@ -182,25 +185,68 @@ def items(run_id):
             for si, s in enumerate(rep.get('sections') or []) for ii, it in enumerate(s.get('items') or [])]
 
 
+LANGS = ('English', 'Malayalam')
+
+
 def _scripts(run_id):
     return db.get_setting(f'rs:{run_id}') or {}
 
 
-def script(run_id, iid):
-    """{heading, body}: what the analysis card shows and the voice reads. Edited by hand, else the point itself."""
+def native(run):
+    return (run.get('usage') or {}).get('language') or 'English'
+
+
+def _lang(run, lang):
+    return lang if lang in LANGS else native(run)
+
+
+def _key(run, iid, lang):
+    # The report's own language keeps the bare point id (scripts saved before there were two languages).
+    return str(iid) if lang == native(run) else f'{iid}|{lang}'
+
+
+def _translate(sc, lang):
+    raw = shorts._ask(f'Translate this fact-check card into {lang} for a narrator to read aloud on a YouTube Short for a Kerala '
+                      'audience. Natural spoken language in the speakers\' own usage; keep names, numbers and the verdict exact; '
+                      'common English technical terms may stay in English. No timestamps. '
+                      f'Respond ONLY with JSON {{"heading":"...","body":"..."}}.\n\nHeading: {sc["heading"]}\n\nBody: {sc["body"]}', 0.3)
+    h, b = ' '.join(str(raw.get('heading') or '').split()), ' '.join(str(raw.get('body') or '').split())
+    if not b:
+        raise ReportShortError(f'Gemini did not translate the point into {lang}.')
+    return {'heading': h or sc['heading'], 'body': b}
+
+
+def script(run_id, iid, lang=None, make=False):
+    """{heading, body, lang}: what the analysis card shows and the voice reads, in either language. The report's own
+    language starts from the point itself; the other is translated once by Gemini (only when `make`) and kept. An
+    edit by hand is kept per language."""
     run, rep, it = report_item(run_id, iid)
-    have = _scripts(run_id).get(str(iid))
+    lang = _lang(run, lang)
+    have = _scripts(run_id).get(_key(run, iid, lang))
     if have:
-        return have
-    return {'heading': _clean(it.get('headline')), 'body': _clean(it.get('text')), 'edited': False}
+        return {**have, 'lang': lang}
+    base = {'heading': _clean(it.get('headline')), 'body': _clean(it.get('text')), 'edited': False}
+    if lang == native(run):
+        return {**base, 'lang': lang}
+    if not make:
+        return {'heading': '', 'body': '', 'edited': False, 'lang': lang, 'untranslated': True}
+    sc = {**_translate(base, lang), 'edited': False}
+    _save(run_id, run, iid, lang, sc)
+    return {**sc, 'lang': lang}
 
 
-def set_script(run_id, iid, heading, body):
-    report_item(run_id, iid)
+def _save(run_id, run, iid, lang, sc):
     s = _scripts(run_id)
-    s[str(iid)] = {'heading': ' '.join(str(heading or '').split())[:300], 'body': ' '.join(str(body or '').split())[:3000], 'edited': True}
+    s[_key(run, iid, lang)] = {k: sc[k] for k in ('heading', 'body', 'edited')}
     db.set_setting(f'rs:{run_id}', s)
-    return s[str(iid)]
+
+
+def set_script(run_id, iid, heading, body, lang=None, edited=True):
+    run, _, _ = report_item(run_id, iid)
+    lang = _lang(run, lang)
+    sc = {'heading': ' '.join(str(heading or '').split())[:300], 'body': ' '.join(str(body or '').split())[:3000], 'edited': edited}
+    _save(run_id, run, iid, lang, sc)
+    return {**sc, 'lang': lang}
 
 
 def _condense(body, language):
@@ -216,16 +262,15 @@ def spoken(sc):
     return ' '.join(x for x in (h, sc['body'].strip()) if x)
 
 
-def voice(run_id, iid, opts=None):
-    """The point's voice-over (made once per text/voice/pace). A long point is condensed first, and the condensed
-    text is kept as the point's script so the card shows exactly what is read."""
+def voice(run_id, iid, opts=None, lang=None):
+    """The point's voice-over in one language (made once per text/voice/pace). A long point is condensed first, and the
+    condensed text is kept as the point's script so the card shows exactly what is read."""
     opts = opts or defaults()
-    run, _, _ = report_item(run_id, iid)
-    sc = script(run_id, iid)
+    sc = script(run_id, iid, lang, make=True)
     if not sc.get('edited') and len(sc['body'].split()) > 85:
-        sc = set_script(run_id, iid, sc['heading'], _condense(sc['body'], (run.get('usage') or {}).get('language') or 'English'))
+        sc = set_script(run_id, iid, sc['heading'], _condense(sc['body'], sc['lang']), sc['lang'], edited=False)
     v = tts.speak(spoken(sc), opts.get('voice'), opts.get('pace'))
-    return {**v, 'heading': sc['heading'], 'body': sc['body'], 'nHeading': len(sc['heading'].split())}
+    return {**v, 'heading': sc['heading'], 'body': sc['body'], 'lang': sc['lang'], 'nHeading': len(sc['heading'].split())}
 
 
 # ── the library video and the plan ────────────────────────────────────────────
@@ -262,41 +307,92 @@ def video_for(run):
     return db.get_video(v['id']), rec
 
 
-def _range(it, rec, opts, duration):
-    t = _secs(it.get('t'))
-    if t is None:
-        raise ReportShortError('This point has no time in the video.')
-    te = _secs(it.get('tEnd'))
+def _span(t, te, rec, opts, duration):
+    """A moment of the video with the padding either side. Without an end, it runs to the end of the record line it
+    starts in, and on through the next lines until it has at least 4 s of speech (never more than 20 s)."""
     if te is None or te <= t:
         lines = rec.get('lines') or []
-        line = max((l for l in lines if l['t'] <= t + 0.5), key=lambda l: l['t'], default=None)
-        te = (line['t'] + float(line.get('d') or 4)) if line else t + 6
-        te = max(te, t + 3)
+        i = max((k for k, l in enumerate(lines) if l['t'] <= t + 0.5), default=None)
+        te = t + 6
+        if i is not None:
+            te = lines[i]['t'] + float(lines[i].get('d') or 4)
+            while te - t < 4 and i + 1 < len(lines):
+                i += 1
+                te = lines[i]['t'] + float(lines[i].get('d') or 4)
+        te = min(max(te, t + 3), t + 20)
     start = max(0.0, t - float(opts['padBefore']))
     end = te + float(opts['padAfter'])
     if duration:
         end = min(end, duration)
-    return round(start, 3), round(end, 3)
+    return [round(start, 3), round(end, 3)]
 
 
-def find_plan(run_id, iid):
+def _contradiction(run, it):
+    """The other moment a contradiction points to: the analysis's own pair (its `earlierT`) when the point matches
+    one, else the furthest-away timestamp the point's text quotes. None when the point is not a contradiction."""
+    if not re.search(r'CONTRADICT', it.get('tag') or '', re.I):
+        return None
+    t = _secs(it.get('t'))
+    te = _secs(it.get('tEnd')) or t
+    base = db.get_run(run['base_run']) if run.get('base_run') else None
+    if base:
+        try:
+            cons = json.loads(base['result']).get('contradictions') or []
+        except ValueError:
+            cons = []
+        near = [c for c in cons if _secs(c.get('t')) is not None and _secs(c.get('earlierT')) is not None
+                and t - 30 <= _secs(c['t']) <= te + 30]
+        if near:
+            return _secs(min(near, key=lambda c: abs(_secs(c['t']) - t))['earlierT'])
+    times = [_secs(x) for x in report_html.INLINE_TIME.findall(f'{it.get("headline") or ""} {it.get("text") or ""}')]
+    far = [x for x in times if x < t - 20 or x > te + 20]
+    return max(far, key=lambda x: abs(x - t)) if far else None
+
+
+def segments(run, it, rec, opts, duration):
+    """[{range, at}]: one moment for most points; for a contradiction, the earlier statement and then the later one,
+    each labelled with its time."""
+    t = _secs(it.get('t'))
+    if t is None:
+        raise ReportShortError('This point has no time in the video.')
+    main = {'range': _span(t, _secs(it.get('tEnd')), rec, opts, duration), 'at': t}
+    other = _contradiction(run, it)
+    if other is None:
+        return [{**main, 'at': None}]
+    pair = sorted([main, {'range': _span(other, None, rec, opts, duration), 'at': other}], key=lambda x: x['at'])
+    if pair[0]['range'][1] > pair[1]['range'][0]:
+        return [{**main, 'at': None}]
+    return pair
+
+
+def _segs(p):
+    return p.get('segments') or [{'range': p['range'], 'at': None}]
+
+
+def find_plan(run_id, iid, lang):
     for v in db.list_videos():
         for p in v.get('plans') or []:
             r = p.get('report') or {}
-            if r.get('runId') == int(run_id) and r.get('itemId') == str(iid):
+            if r.get('runId') == int(run_id) and r.get('itemId') == str(iid) and (r.get('lang') or r.get('language')) == lang:
                 return v, p
     return None, None
 
 
-def make(run_id, iid, force=False):
-    """The point as a short in the render queue. A point already made returns its short unless `force`."""
-    v0, p0 = find_plan(run_id, iid)
-    if p0 and not force:
-        return v0, p0, False
+def make(run_id, iid, force=False, lang=None):
+    """The point as a short in one language, in the render queue. A point already made returns its short unless
+    `force`; one taken out of the queue before it rendered goes back in."""
     run, rep, it = report_item(run_id, iid)
+    lang = _lang(run, lang)
+    v0, p0 = find_plan(run_id, iid, lang)
+    if p0 and not force:
+        if not p0.get('renders') and not p0.get('queue'):
+            shorts.save_plan(v0['id'], p0['id'], queue={'state': 'waiting', 'error': '', 'at': time.time()})
+            return db.get_video(v0['id']), shorts.get_plan(db.get_video(v0['id']), p0['id']), True
+        return v0, p0, False
     opts = defaults()
     v, rec = video_for(run)
-    start, end = _range(it, rec, opts, v['duration'] or rec.get('duration') or 0)
+    segs = segments(run, it, rec, opts, v['duration'] or rec.get('duration') or 0)
+    start, end = segs[0]['range'][0], segs[-1]['range'][1]
     if p0:
         for x in p0.get('renders') or []:
             if x['url'].startswith('/media/shorts/'):
@@ -305,14 +401,13 @@ def make(run_id, iid, force=False):
         v = db.get_video(v['id'])
     lines = ((db.get_video(v['id'], full=True).get('transcript') or {}).get('lines')) or []
     idx = [i for i, l in enumerate(lines) if start - 0.5 <= float(l['t']) < end] or [0]
-    lang = (run.get('usage') or {}).get('language') or 'English'
     pid = int(time.time() * 1000)
     plan = {'id': pid, 'title': (_clean(it.get('headline')) or rep.get('title') or 'Report short')[:90], 'hook': '', 'idea': it.get('tag') or '',
             'span': [idx[0], idx[-1]], 'keep': [[idx[0], idx[-1]]], 'virality': shorts._clean_virality({}), 'sfx': [],
             'layout': shorts.default_layout((rec.get('lang') or ''), ''), 'renders': [], 'thumbPrompt': '', 'subs': {}, 'edited': True,
-            'at': time.time(), 'length': round(end - start, 2), 'range': [start, end],
+            'at': time.time(), 'length': round(sum(x['range'][1] - x['range'][0] for x in segs), 2), 'range': [start, end], 'segments': segs,
             'report': {'runId': int(run_id), 'itemId': str(iid), 'tag': it.get('tag') or '', 'speaker': it.get('speaker') or '',
-                       'language': lang, 'recordId': rec['id'], 'opts': opts},
+                       'language': native(run), 'lang': lang, 'recordId': rec['id'], 'opts': opts},
             'queue': {'state': 'waiting', 'error': '', 'at': time.time()}}
     db.update_video(v['id'], plans=[plan] + db.get_video(v['id'])['plans'])
     return db.get_video(v['id']), plan, True
@@ -325,7 +420,7 @@ def status(run_id):
             r = p.get('report') or {}
             if r.get('runId') == int(run_id):
                 rr = (p.get('renders') or [None])[0]
-                out.append({'itemId': r.get('itemId'), 'videoId': v['id'], 'planId': p['id'],
+                out.append({'itemId': r.get('itemId'), 'lang': r.get('lang') or r.get('language'), 'videoId': v['id'], 'planId': p['id'],
                             'state': (p.get('queue') or {}).get('state') or ('done' if rr else ''),
                             'error': (p.get('queue') or {}).get('error') or '', 'url': rr['url'] if rr else ''})
     return out
@@ -337,49 +432,65 @@ def _stage_voice(v, pid, progress):
     p = shorts.get_plan(v, pid)
     r = p['report']
     progress('Writing the voice-over')
-    vo = voice(r['runId'], r['itemId'], r.get('opts'))
+    vo = voice(r['runId'], r['itemId'], r.get('opts'), r.get('lang') or r.get('language'))
     shorts.save_plan(v['id'], pid, report={**r, 'voice': vo})
+
+
+def _cached(lst, rng):
+    return next((x for x in lst or [] if x.get('range') == rng), None)
 
 
 def _stage_framing(v, pid, progress):
     p = shorts.get_plan(v, pid)
-    start, end = p['range']
-    if not p['report'].get('opts', {}).get('track', True):
-        shorts.save_plan(v['id'], pid, track={'range': [start, end], 'path': []})
-        return
-    if (p.get('track') or {}).get('range') == [start, end]:
-        return
-    progress('Finding the speaker')
+    track = p['report'].get('opts', {}).get('track', True)
     src = videos._file(v)
     vw, vh = shorts._dims(src)
-    path = facetrack.track(src, start, end - start, vw, vh)
-    shorts.save_plan(v['id'], pid, track={'range': [start, end], 'path': path, 'noFace': not path})
+    out = []
+    for sg in _segs(p):
+        rng = sg['range']
+        have = _cached(p.get('tracks'), rng)
+        if have and (have.get('path') or not track):
+            out.append(have)
+            continue
+        path = []
+        if track:
+            progress('Finding the speaker')
+            path = facetrack.track(src, rng[0], rng[1] - rng[0], vw, vh)
+        out.append({'range': rng, 'path': path, 'noFace': track and not path})
+    shorts.save_plan(v['id'], pid, tracks=out)
 
 
-def _stage_subs(v, pid, progress):
-    """The clip's own transcript for its subtitles: the record's lines can drift or skip a stretch of speech, a fresh
-    listen to just these seconds does not. Falls back to the record's lines if Gemini fails."""
-    p = shorts.get_plan(v, pid)
-    start, end = p['range']
-    if (p.get('clipSubs') or {}).get('range') == [start, end]:
-        return
-    progress('Transcribing the clip for its subtitles')
+def _clip_lines(v, pid, rng):
     work = DATA / 'work' / f'rsubs-{v["id"]}-{pid}'
     shutil.rmtree(work, ignore_errors=True)
     work.mkdir(parents=True)
-    lines, err = [], ''
     try:
         clip = work / 'clip.m4a'
-        subprocess.run([tool('ffmpeg'), '-y', '-v', 'error', '-ss', f'{start:.3f}', '-t', f'{end - start:.3f}', '-i', str(videos._file(v)),
+        subprocess.run([tool('ffmpeg'), '-y', '-v', 'error', '-ss', f'{rng[0]:.3f}', '-t', f'{rng[1] - rng[0]:.3f}', '-i', str(videos._file(v)),
                         '-vn', '-ac', '1', '-c:a', 'aac', '-b:a', '96k', str(clip)], check=True, capture_output=True, creationflags=NO_WINDOW)
         tr = analysis.gemini_transcribe(clip)
-        lines = [{'t': round(float(l['t']) + start, 3), 'd': l.get('d'), 'text': l['text']} for l in tr.get('lines') or [] if l.get('text')]
+        return [{'t': round(float(l['t']) + rng[0], 3), 'd': l.get('d'), 'text': l['text']} for l in tr.get('lines') or [] if l.get('text')], ''
     except Exception as e:
-        err = str(e)[:300]
         log.info('clip transcript failed for video %s short %s: %s', v['id'], pid, e)
+        return [], str(e)[:300]
     finally:
         shutil.rmtree(work, ignore_errors=True)
-    shorts.save_plan(v['id'], pid, clipSubs={'range': [start, end], 'lines': lines, 'error': err})
+
+
+def _stage_subs(v, pid, progress):
+    """Each clip's own transcript for its subtitles: the record's lines can drift or skip a stretch of speech, a fresh
+    listen to just these seconds does not. Falls back to the record's lines if Gemini fails."""
+    p = shorts.get_plan(v, pid)
+    out = []
+    for sg in _segs(p):
+        have = _cached(p.get('clipSubsList'), sg['range'])
+        if have:
+            out.append(have)
+            continue
+        progress('Transcribing the clip for its subtitles')
+        lines, err = _clip_lines(v, pid, sg['range'])
+        out.append({'range': sg['range'], 'lines': lines, 'error': err})
+    shorts.save_plan(v['id'], pid, clipSubsList=out)
 
 
 async def work(vid, pid):
@@ -459,11 +570,16 @@ def _phrases(text, t0, t1, size, most=4, width=920):
     return out
 
 
-def seg_ass(path, rec_lines, start, end, opts):
-    """The clip's subtitles: the record's lines inside the range, a few words at a time, the spoken word lit."""
+def seg_ass(path, rec_lines, start, end, opts, stamp=''):
+    """The clip's subtitles: the record's lines inside the range, a few words at a time, the spoken word lit. With
+    `stamp`, the moment's time in the video sits in a box just above them for the whole clip."""
     size, y = int(opts['subSize']), float(opts['subY'])
-    rows = _ass_head([_style('Sub', SUB_FONT, size, C(opts['highlight']), C('#FFFFFF'), C('#000000'), '&H80000000', 1, max(3, round(size * 0.08)), 1)])
+    rows = _ass_head([_style('Sub', SUB_FONT, size, C(opts['highlight']), C('#FFFFFF'), C('#000000'), '&H80000000', 1, max(3, round(size * 0.08)), 1),
+                      _style('Stamp', HEAD_FONT, 42, C('#FFFFFF'), C('#FFFFFF'), C('#000000', 0x40), C('#000000', 0x40), 3, 12, 0)])
     pos = f'{{\\pos({W // 2},{int(y * H)})}}'
+    if stamp:
+        rows.append(f'Dialogue: 1,{shorts._ass_time(0)},{shorts._ass_time(end - start)},Stamp,,0,0,0,,'
+                    f'{{\\pos({W // 2},{int(y * H - size * 1.6)})}}{shorts._esc(stamp)}')
     for i, l in enumerate(rec_lines):
         t0 = float(l['t'])
         t1 = t0 + float(l.get('d') or 3)
@@ -581,6 +697,24 @@ def card_ass(path, vo, tag, speaker, dur, opts):
     path.write_text('\n'.join(rows) + '\n', encoding='utf-8')
 
 
+def title_ass(path, tag, heading, dur, opts):
+    """The blackout between a contradiction's two moments: its verdict badge and its title, fading in and out."""
+    acc = C(report_html._color(tag))
+    rows = _ass_head([_style('Badge', HEAD_FONT, 44, C('#FFFFFF'), C('#FFFFFF'), acc, acc, 3, 14, 0),
+                      _style('Head', HEAD_FONT, 72, C('#FFFFFF'), C('#FFFFFF'), C('#000000'), '&H80000000', 1, 2, 2)])
+    lines = _wrap(heading.split(), HEAD_FONT, 72, 930)
+    lh = 92
+    y = H // 2 - (len(lines) * lh) // 2 + 40
+    end = shorts._ass_time(dur)
+    fx = f'\\fad(300,300)'
+    if tag:
+        rows.append(f'Dialogue: 1,0:00:00.00,{end},Badge,,0,0,0,,{{\\pos({W // 2},{y - 90}){fx}}}{shorts._esc(tag.upper())}')
+    for line in lines:
+        rows.append(f'Dialogue: 1,0:00:00.00,{end},Head,,0,0,0,,{{\\pos({W // 2},{y + lh // 2}){fx}}}{shorts._esc(" ".join(w for _, w in line))}')
+        y += lh
+    path.write_text('\n'.join(rows) + '\n', encoding='utf-8')
+
+
 def _fingerprint(parts):
     return hashlib.sha256(json.dumps(parts, ensure_ascii=False, sort_keys=True, default=str).encode('utf-8')).hexdigest()
 
@@ -589,7 +723,14 @@ def _stat(p):
     return [str(p), p.stat().st_size, int(p.stat().st_mtime)] if p and p.exists() else None
 
 
+TITLE_HOLD = 2.6    # the blackout carrying a contradiction's title
+GAP_HOLD = 0.8      # the plain blackout before the analysis
+
+
 def render(v, pid, progress):
+    """The short as a run of parts joined end to end: each moment of the video (tracked crop, subtitles, and for a
+    contradiction its time), the blackouts between a contradiction's moments, the analysis card, the outro; the
+    score runs under everything but the outro."""
     p = shorts.get_plan(v, pid)
     r = p['report']
     opts = {**DEFAULTS, **(r.get('opts') or {})}
@@ -597,8 +738,8 @@ def render(v, pid, progress):
     if not vo:
         raise ReportShortError('The voice-over is missing.')
     voice_f = MEDIA / vo['url'][len('/media/'):]
-    start, end = p['range']
-    sd = end - start
+    segs = _segs(p)
+    pair = len(segs) > 1
     rec = db.get_record(r['recordId']) or {}
     src = videos._file(v)
     if opts.get('fullRes'):
@@ -610,12 +751,17 @@ def render(v, pid, progress):
     cw = shorts._even(min(vw, vh * 9 / 16))
     ch = shorts._even(min(vh, cw * 16 / 9))
     cy = int((vh - ch) / 2)
-    path = (p.get('track') or {}).get('path') or []
+    paths = [((_cached(p.get('tracks'), sg['range']) or (p.get('track') if len(segs) == 1 else None) or {}).get('path') or []) for sg in segs]
+    subs = [((_cached(p.get('clipSubsList'), sg['range']) or (p.get('clipSubs') if len(segs) == 1 else None) or {}).get('lines')
+             or rec.get('lines') or []) for sg in segs]
     outro = asset('outros', opts.get('outro'))
     music = asset('music', opts.get('music'))
     card = LEAD + vo['dur'] + TAIL
     odur = _seconds(outro) if outro else 0.0
-    total = sd + card + odur
+    clips = sum(sg['range'][1] - sg['range'][0] for sg in segs)
+    holds = (TITLE_HOLD + GAP_HOLD) if pair else 0.0
+    main = clips + holds + card
+    total = main + odur
     if total > shorts.LIMIT:
         raise ReportShortError(f'This short would run {total:.0f} s: shorten the script or the range (a Short is under 3:00).')
 
@@ -626,48 +772,70 @@ def render(v, pid, progress):
         f = shorts._font_file(stem)
         if f:
             shutil.copy2(f, work / f.name)
-    seg_ass(work / 'seg.ass', (p.get('clipSubs') or {}).get('lines') or rec.get('lines') or [], start, end, opts)
+    for i, sg in enumerate(segs):
+        seg_ass(work / f'seg{i}.ass', subs[i], sg['range'][0], sg['range'][1], opts,
+                report_html._clock(sg['at']) if pair and sg.get('at') is not None else '')
     card_ass(work / 'card.ass', vo, r.get('tag') or '', r.get('speaker') or '', card, opts)
-    fp = _fingerprint({'src': _stat(src), 'range': [start, end], 'crop': [cw, ch], 'track': path, 'voice': _stat(voice_f),
-                       'seg': (work / 'seg.ass').read_text(encoding='utf-8'), 'card': (work / 'card.ass').read_text(encoding='utf-8'),
-                       'outro': _stat(outro), 'music': _stat(music), 'opts': opts, 'v': 1})
+    if pair:
+        title_ass(work / 'title.ass', r.get('tag') or '', vo.get('heading') or p['title'], TITLE_HOLD, opts)
+    fp = _fingerprint({'src': _stat(src), 'segs': [sg['range'] for sg in segs], 'crop': [cw, ch], 'tracks': paths, 'voice': _stat(voice_f),
+                       'ass': sorted((f.name, f.read_text(encoding='utf-8')) for f in work.glob('*.ass')),
+                       'outro': _stat(outro), 'music': _stat(music), 'opts': opts, 'v': 2})
     same = next((x for x in p.get('renders') or [] if x.get('hash') == fp and (MEDIA / x['url'][len('/media/'):]).exists()), None)
     if same:
         shutil.rmtree(work, ignore_errors=True)
         raise ReportShortError(f'Already rendered exactly like this on {time.strftime("%d %b %H:%M", time.localtime(same["at"]))}.')
 
     progress('Rendering the report short')
+    last = segs[-1]['range']
     still = work / 'last.png'
-    subprocess.run([tool('ffmpeg'), '-y', '-v', 'error', '-ss', f'{max(0.0, end - 0.08):.3f}', '-i', str(src), '-frames:v', '1', str(still)],
+    subprocess.run([tool('ffmpeg'), '-y', '-v', 'error', '-ss', f'{max(0.0, last[1] - 0.08):.3f}', '-i', str(src), '-frames:v', '1', str(still)],
                    check=True, capture_output=True, creationflags=NO_WINDOW)
-    x_expr = facetrack.crop_x_expr(path, vw, cw)
-    x_end = int(facetrack.left_at(path, sd, vw, cw))
     norm = 'aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo'
-    inputs = ['-ss', f'{start:.3f}', '-t', f'{sd:.3f}', '-i', str(src),
-              '-loop', '1', '-framerate', '30', '-t', f'{card:.3f}', '-i', str(still),
-              '-i', str(voice_f)]
-    g = [f"[0:v]crop=w={cw}:h={ch}:x='{x_expr}':y={cy},scale={W}:{H},setsar=1,fps=30,format=yuv420p,"
-         f"ass=filename=seg.ass:fontsdir=.:shaping=complex[v0]",
-         f'[0:a]{norm},afade=t=in:d=0.12,afade=t=out:st={max(0.0, sd - 0.35):.3f}:d=0.35[a0]',
-         f'[1:v]crop={cw}:{ch}:{x_end}:{cy},scale={W}:{H},setsar=1,gblur=sigma=30,eq=brightness=-0.30:saturation=0.7,'
-         f'fps=30,format=yuv420p,ass=filename=card.ass:fontsdir=.:shaping=complex,fade=t=in:d=0.3[v1]',
-         f'[2:a]{norm},adelay={int(LEAD * 1000)}:all=1,apad=whole_dur={card:.3f},atrim=duration={card:.3f}[a1]']
-    n = 2
+    inputs, g, parts = [], [], []
+
+    def add(*args):
+        inputs.extend(args)
+        return sum(1 for x in inputs if x == '-i') - 1
+
+    def blackout(name, dur, ass=''):
+        k = len(parts)
+        g.append(f'color=c=black:s={W}x{H}:r=30:d={dur:.3f},format=yuv420p' + (f',ass=filename={ass}:fontsdir=.:shaping=complex' if ass else '') + f'[v{k}]')
+        g.append(f'anullsrc=r=48000:cl=stereo,atrim=duration={dur:.3f}[a{k}]')
+        parts.append(name)
+
+    for i, sg in enumerate(segs):
+        s0, s1 = sg['range']
+        sd = s1 - s0
+        k = add('-ss', f'{s0:.3f}', '-t', f'{sd:.3f}', '-i', str(src))
+        n = len(parts)
+        g.append(f"[{k}:v]crop=w={cw}:h={ch}:x='{facetrack.crop_x_expr(paths[i], vw, cw)}':y={cy},scale={W}:{H},setsar=1,fps=30,format=yuv420p,"
+                 f"ass=filename=seg{i}.ass:fontsdir=.:shaping=complex[v{n}]")
+        g.append(f'[{k}:a]{norm},afade=t=in:d=0.12,afade=t=out:st={max(0.0, sd - 0.35):.3f}:d=0.35[a{n}]')
+        parts.append(f'seg{i}')
+        if pair:
+            blackout('title' if i == 0 else 'gap', TITLE_HOLD if i == 0 else GAP_HOLD, 'title.ass' if i == 0 else '')
+    k = add('-loop', '1', '-framerate', '30', '-t', f'{card:.3f}', '-i', str(still))
+    kv = add('-i', str(voice_f))
+    n = len(parts)
+    g.append(f'[{k}:v]crop={cw}:{ch}:{int(facetrack.left_at(paths[-1], last[1] - last[0], vw, cw))}:{cy},scale={W}:{H},setsar=1,gblur=sigma=30,'
+             f'eq=brightness=-0.30:saturation=0.7,fps=30,format=yuv420p,ass=filename=card.ass:fontsdir=.:shaping=complex,fade=t=in:d=0.3[v{n}]')
+    g.append(f'[{kv}:a]{norm},adelay={int(LEAD * 1000)}:all=1,apad=whole_dur={card:.3f},atrim=duration={card:.3f}[a{n}]')
+    parts.append('card')
     if outro:
-        inputs += ['-i', str(outro)]
-        k = sum(1 for x in inputs if x == '-i') - 1
+        k = add('-i', str(outro))
+        n = len(parts)
         g.append(f'[{k}:v]split[ob][of];[ob]scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},gblur=sigma=30,'
                  f'eq=brightness=-0.15[obg];[of]scale={W}:{H}:force_original_aspect_ratio=decrease[ofg];'
-                 f'[obg][ofg]overlay=(W-w)/2:(H-h)/2,setsar=1,fps=30,format=yuv420p[v2]')
-        g.append(f'[{k}:a]{norm},apad=whole_dur={odur:.3f},atrim=duration={odur:.3f}[a2]' if _has_audio(outro)
-                 else f'anullsrc=r=48000:cl=stereo,atrim=duration={odur:.3f}[a2]')
-        n = 3
-    g.append(''.join(f'[v{i}][a{i}]' for i in range(n)) + f'concat=n={n}:v=1:a=1[vc][ac]')
+                 f'[obg][ofg]overlay=(W-w)/2:(H-h)/2,setsar=1,fps=30,format=yuv420p[v{n}]')
+        g.append(f'[{k}:a]{norm},apad=whole_dur={odur:.3f},atrim=duration={odur:.3f}[a{n}]' if _has_audio(outro)
+                 else f'anullsrc=r=48000:cl=stereo,atrim=duration={odur:.3f}[a{n}]')
+        parts.append('outro')
+    g.append(''.join(f'[v{i}][a{i}]' for i in range(len(parts))) + f'concat=n={len(parts)}:v=1:a=1[vc][ac]')
     amap = '[ac]'
     if music:
-        inputs += ['-stream_loop', '-1', '-i', str(music)]
-        k = sum(1 for x in inputs if x == '-i') - 1
-        mdur = sd + card + (odur if opts.get('musicUnderOutro') else 0)
+        k = add('-stream_loop', '-1', '-i', str(music))
+        mdur = main + (odur if opts.get('musicUnderOutro') else 0)
         g.append(f'[{k}:a]{norm},atrim=duration={mdur:.3f},volume={float(opts["musicGain"]):.1f}dB,afade=t=in:d=0.8,'
                  f'afade=t=out:st={max(0.0, mdur - 1.5):.3f}:d=1.5,apad=whole_dur={total:.3f}[mus]')
         if opts.get('duck', True):

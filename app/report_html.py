@@ -72,7 +72,8 @@ h2 { font-size: 20px; margin: 22px 0 10px; padding-bottom: 4px; border-bottom: 3
 .tally-row { display: flex; flex-wrap: wrap; gap: 6px }
 .chip { display: inline-flex; align-items: center; gap: 6px; border: 1.5px solid var(--c); border-radius: 999px; padding: 2px 10px 2px 3px; font-size: 13px }
 .chip i { font-style: normal; font-weight: 800; color: #fff; background: var(--c); border-radius: 999px; min-width: 22px; text-align: center; padding: 0 6px }
-.mks { display: inline-block; margin-top: 6px; padding: 3px 10px; border-radius: 6px; border: 1.5px solid #c026d3; background: #fff; color: #a21caf; font: 700 12px 'Segoe UI', sans-serif; cursor: pointer }
+.mkrow { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px }
+.mks { display: inline-block; padding: 3px 10px; border-radius: 6px; border: 1.5px solid #c026d3; background: #fff; color: #a21caf; font: 700 12px 'Segoe UI', sans-serif; cursor: pointer }
 .mks:hover { background: #fdf4ff } .mks.busy { border-color: #0369a1; color: #0369a1 } .mks.done { border-color: #16a34a; color: #15803d }
 .mks.failed { border-color: #dc2626; color: #b91c1c } .item.sel { background: #fdf4ff }
 .disclaimer { font-size: 11px; line-height: 1.45; color: #475569; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px; padding: 8px 10px; margin: 0 0 16px; break-inside: avoid }
@@ -120,17 +121,18 @@ def _tally_html(rows, ml):
 SHORTS_JS = '''<script>
 (() => {
   const run = %d, btns = [...document.querySelectorAll('.mks')];
-  const label = { waiting: 'Queued…', voice: 'Voice-over…', framing: 'Finding the speaker…', rendering: 'Rendering…', pictures: 'Working…', ready: 'Queued…', done: '▶ Preview short', failed: 'Failed — retry' };
+  const label = { waiting: 'Queued…', voice: 'Voice-over…', subtitles: 'Subtitles…', framing: 'Finding the speaker…', rendering: 'Rendering…', pictures: 'Working…', ready: 'Queued…', done: '▶ Preview', failed: 'Failed — retry' };
+  const name = { English: 'English short', Malayalam: 'മലയാളം short' };
   let timer = 0;
   const paint = list => {
-    const by = Object.fromEntries(list.map(x => [x.itemId, x]));
+    const by = Object.fromEntries(list.map(x => [x.itemId + '|' + x.lang, x]));
     let active = false;
     for (const b of btns) {
-      const s = by[b.dataset.item];
+      const s = by[b.dataset.item + '|' + b.dataset.lang], n = name[b.dataset.lang];
       b.dataset.url = s && s.url || '';
       b.dataset.state = s ? s.state : '';
       b.className = 'mks' + (!s ? '' : s.state === 'done' ? ' done' : s.state === 'failed' ? ' failed' : ' busy');
-      b.textContent = s ? (label[s.state] || 'Make Video Short') : 'Make Video Short';
+      b.textContent = s && label[s.state] ? `${n}: ${label[s.state]}` : `Make ${n}`;
       b.title = s && s.error || '';
       if (s && !['done', 'failed'].includes(s.state)) active = true;
     }
@@ -138,21 +140,21 @@ SHORTS_JS = '''<script>
     if (active) timer = setTimeout(load, 2500);
   };
   const load = () => fetch(`/api/runs/${run}/shorts`).then(r => r.json()).then(paint).catch(() => {});
-  const pick = (el, item) => {
+  const pick = (el, item, lang) => {
     document.querySelectorAll('.item.sel').forEach(x => x.classList.remove('sel'));
     el.classList.add('sel');
-    parent.postMessage({ type: 'slidebook-report-item', runId: run, itemId: item }, '*');
+    parent.postMessage({ type: 'slidebook-report-item', runId: run, itemId: item, lang }, '*');
   };
   document.addEventListener('click', e => {
     const it = e.target.closest('.item[data-item]');
     if (!it || e.target.closest('a')) return;
     const b = e.target.closest('.mks');
-    pick(it, it.dataset.item);
+    pick(it, it.dataset.item, b ? b.dataset.lang : null);
     if (!b) return;
     if (b.dataset.state === 'done' && b.dataset.url) { parent.postMessage({ type: 'slidebook-preview-short', url: b.dataset.url }, '*'); return; }
     if (b.dataset.state && b.dataset.state !== 'failed') return;
     b.className = 'mks busy'; b.textContent = 'Queued…';
-    fetch(`/api/runs/${run}/items/${b.dataset.item}/short`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ force: b.dataset.state === 'failed' }) })
+    fetch(`/api/runs/${run}/items/${b.dataset.item}/short`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ force: b.dataset.state === 'failed', lang: b.dataset.lang }) })
       .then(r => r.json()).then(d => { if (d.error) { b.className = 'mks failed'; b.textContent = 'Failed'; b.title = d.error; } else load(); });
   });
   window.addEventListener('message', e => { if (e.data && e.data.type === 'slidebook-report-refresh') load(); });
@@ -183,7 +185,8 @@ def render(rep, url='', video_id=None, made_at=None, screen=False, tally=None, l
         meta = (f'<span class="tag">{_e(it["tag"])}</span>' if it.get('tag') else '') + \
                (f'<span class="who">{_e(it["speaker"])}</span>' if it.get('speaker') else '') + when(it)
         img = f'<img class="frame" src="{_e(it["image"])}" alt="">' if it.get('image') else ''
-        btn = f'<button class="mks" data-item="{key}">Make Video Short</button>' if screen and run_id and it.get('t') else ''
+        btn = (f'<div class="mkrow"><button class="mks" data-item="{key}" data-lang="English">Make English short</button>'
+               f'<button class="mks" data-item="{key}" data-lang="Malayalam">Make മലയാളം short</button></div>') if screen and run_id and it.get('t') else ''
         return (f'<div class="item" data-item="{key}" style="--c:{_color(it.get("tag"))}"><div class="meta">{meta}</div>'
                 f'<div class="headline">{txt(it.get("headline"))}</div>{img}<div class="text">{txt(it.get("text"))}</div>{btn}</div>')
 

@@ -57,7 +57,7 @@ export function RenderQueue({ videos, openId, onAdd, canAdd, rangeText, onOpen, 
                   <div className="flex items-center gap-1.5 mt-0.5 text-[10px]">
                     <span className={cls}>{label}</span>
                     <span className="text-slate-500 tabular-nums">{fmtT(p.length)}</span>
-                    {p.report ? <span className="text-fuchsia-300/80 truncate">{p.report.tag || 'report'}</span>
+                    {p.report ? <span className="text-fuchsia-300/80 truncate">{p.report.tag || 'report'} · {(p.report.lang || p.report.language) === 'Malayalam' ? 'മലയാളം' : 'EN'}</span>
                       : <span className="text-slate-500">{pics.length} pic{pics.length === 1 ? '' : 's'}</span>}
                   </div>
                 </div>

@@ -13,7 +13,9 @@ from paths import MEDIA, tool
 MODEL = 'gemini-3.8-flash-tts'
 VOICES = ['Charon', 'Kore', 'Orus', 'Fenrir', 'Puck', 'Zephyr', 'Aoede', 'Leda', 'Iapetus', 'Algenib', 'Schedar', 'Gacrux',
           'Alnilam', 'Sadaltager', 'Rasalgethi', 'Enceladus', 'Umbriel', 'Despina', 'Achird', 'Sulafat']
-PACES = {'slow': 'slowly and deliberately', 'normal': 'at a natural pace', 'brisk': 'at a brisk, energetic pace'}
+# Pace is applied to the finished audio (atempo keeps the pitch). Nothing but the script is ever sent to the model:
+# any instruction in the text, even a style tag, is sometimes read out loud.
+PACES = {'slow': 0.9, 'normal': 1.0, 'brisk': 1.12}
 VOICE_DIR = MEDIA / 'voice'
 NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 
@@ -23,7 +25,7 @@ class TTSError(analysis.AnalysisError):
 
 
 def _key(text, voice, pace):
-    return hashlib.sha1(f'{MODEL}|{voice}|{pace}|{text}'.encode('utf-8')).hexdigest()[:20]
+    return hashlib.sha1(f'v2|{MODEL}|{voice}|{pace}|{text}'.encode('utf-8')).hexdigest()[:20]
 
 
 def _to_wav(data, mime):
@@ -100,12 +102,19 @@ def speak(text, voice='Charon', pace='normal'):
         for _ in range(2):
             try:
                 r = client.models.generate_content(
-                    model=MODEL, contents=f'Read this aloud {PACES[pace]}, in a clear, calm, authoritative documentary narrator voice:\n\n{text}',
+                    model=MODEL, contents=text,
                     config=types.GenerateContentConfig(response_modalities=['AUDIO'], speech_config=types.SpeechConfig(
                         voice_config=types.VoiceConfig(prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=voice)))))
                 part = r.candidates[0].content.parts[0].inline_data if r.candidates and r.candidates[0].content else None
                 if part and part.data:
-                    f.write_bytes(_to_wav(part.data, part.mime_type))
+                    raw = f.with_suffix('.raw.wav')
+                    raw.write_bytes(_to_wav(part.data, part.mime_type))
+                    if PACES[pace] != 1.0:
+                        subprocess.run([tool('ffmpeg'), '-y', '-v', 'error', '-i', str(raw), '-af', f'atempo={PACES[pace]}', str(f)],
+                                       check=True, capture_output=True, creationflags=NO_WINDOW)
+                        raw.unlink(missing_ok=True)
+                    else:
+                        raw.replace(f)
                     break
             except Exception as e:
                 err = str(e)

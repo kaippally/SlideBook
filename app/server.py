@@ -827,8 +827,8 @@ async def report_shorts_status(req, rs):
     return ok(rs.status(req.match_info['id']))
 
 
-async def _queue_report_short(rs, run_id, iid, force):
-    v, plan, made = await asyncio.to_thread(rs.make, run_id, iid, force)
+async def _queue_report_short(rs, run_id, iid, force, lang=None):
+    v, plan, made = await asyncio.to_thread(rs.make, run_id, iid, force, lang)
     if made:
         asyncio.ensure_future(shorts.queue_worker())
     await videos.publish(v['id'])
@@ -839,38 +839,40 @@ async def _queue_report_short(rs, run_id, iid, force):
 @_rs_bad
 async def report_item_short(req, rs):
     body = (await req.json()) if req.can_read_body else {}
-    return ok(await _queue_report_short(rs, req.match_info['id'], req.match_info['iid'], bool(body.get('force'))))
+    return ok(await _queue_report_short(rs, req.match_info['id'], req.match_info['iid'], bool(body.get('force')), body.get('lang')))
 
 
 @routes.post('/api/runs/{id}/shorts')
 @_rs_bad
 async def report_shorts_many(req, rs):
     """Every point carrying the given tag (all timed points when none) into the queue; points already made are kept."""
-    tag = ((await req.json()) if req.can_read_body else {}).get('tag') or ''
+    body = (await req.json()) if req.can_read_body else {}
+    tag = body.get('tag') or ''
     out = []
     for it in rs.items(req.match_info['id']):
         if it['t'] and (not tag or it['tag'].upper() == tag.upper()):
-            out.append(await _queue_report_short(rs, req.match_info['id'], it['id'], False))
+            out.append(await _queue_report_short(rs, req.match_info['id'], it['id'], False, body.get('lang')))
     return ok(out)
 
 
 @routes.get('/api/runs/{id}/items/{iid}/script')
 @_rs_bad
 async def report_item_script(req, rs):
-    return ok(rs.script(req.match_info['id'], req.match_info['iid']))
+    return ok(await asyncio.to_thread(rs.script, req.match_info['id'], req.match_info['iid'], req.query.get('lang'), req.query.get('make') == '1'))
 
 
 @routes.put('/api/runs/{id}/items/{iid}/script')
 @_rs_bad
 async def report_item_script_put(req, rs):
     body = await req.json()
-    return ok(rs.set_script(req.match_info['id'], req.match_info['iid'], body.get('heading'), body.get('body')))
+    return ok(rs.set_script(req.match_info['id'], req.match_info['iid'], body.get('heading'), body.get('body'), body.get('lang')))
 
 
 @routes.post('/api/runs/{id}/items/{iid}/voice')
 @_rs_bad
 async def report_item_voice(req, rs):
-    return ok(await asyncio.to_thread(rs.voice, req.match_info['id'], req.match_info['iid']))
+    lang = ((await req.json()) if req.can_read_body else {}).get('lang')
+    return ok(await asyncio.to_thread(rs.voice, req.match_info['id'], req.match_info['iid'], None, lang))
 
 
 @routes.post('/api/videos/play')
