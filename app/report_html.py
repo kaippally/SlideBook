@@ -100,7 +100,9 @@ def _logo():
 TALLY_COLS = [('FALLACY', 'Fallacies', 'ഫാലസികൾ'), ('FALSE', 'False', 'തെറ്റ്'), ('MISLEADING', 'Misleading', 'തെറ്റിദ്ധരിപ്പിക്കുന്നത്'),
               ('PARTLY TRUE', 'Partly true', 'ഭാഗികമായി ശരി'), ('TRUE', 'True', 'ശരി'), ('UNPROVEN', 'Unproven', 'തെളിയിക്കാത്തത്'),
               ('DODGED', 'Dodged questions', 'ഒഴിഞ്ഞുമാറിയ ചോദ്യങ്ങൾ'), ('PARTIAL', 'Partly answered', 'ഭാഗികമായ മറുപടി'),
-              ('ANSWERED', 'Answered', 'മറുപടി നൽകി'), ('CONTRADICTION', 'Contradictions', 'സ്വയം വൈരുദ്ധ്യം')]
+              ('ANSWERED', 'Answered', 'മറുപടി നൽകി'), ('CONTRADICTION', 'Contradictions', 'ഇരട്ടത്താപ്പ്')]
+# Malayalam labels that stand alone, without the English in brackets after them.
+ML_ALONE = {'CONTRADICTION'}
 
 
 def _tally_html(rows, ml):
@@ -112,7 +114,7 @@ def _tally_html(rows, ml):
             'Counted from the slide book\'s cards. A card corrected in SlideBook changes this tally too.')
     blocks = ''.join(
         f'<div class="tally-who"><b>{_e(r["speaker"])}</b><div class="tally-row">'
-        + ''.join(f'<span class="chip" style="--c:{_color(key)}"><i>{r.get(key, 0)}</i>{_e(f"{ml_l} ({en})" if ml else en)}</span>'
+        + ''.join(f'<span class="chip" style="--c:{_color(key)}"><i>{r.get(key, 0)}</i>{_e((ml_l if key in ML_ALONE else f"{ml_l} ({en})") if ml else en)}</span>'
                   for key, en, ml_l in cols if r.get(key))
         + '</div></div>' for r in rows)
     return f'<section class="tally"><h2>{head}</h2><p class="intro">{_e(note)}</p>{blocks}</section>'
