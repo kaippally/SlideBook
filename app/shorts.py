@@ -982,6 +982,10 @@ async def queue_worker():
             _, vid, pid, state = todo[0]
             while videos.busy.get(vid):
                 await asyncio.sleep(2)
+            if (get_plan(db.get_video(vid), pid).get('report')):
+                import report_shorts
+                await report_shorts.work(vid, pid)
+                continue
             if state == 'waiting':
                 set_queue(vid, pid, 'pictures')
                 err = await run(db.get_video(vid), 'pictures', pictures, pid)
@@ -1003,8 +1007,8 @@ def resume_queue():
     for v in db.list_videos():
         for p in v.get('plans') or []:
             st = (p.get('queue') or {}).get('state')
-            if st in ('pictures', 'rendering'):
-                set_queue(v['id'], p['id'], 'waiting' if st == 'pictures' else 'ready')
+            if st in ('pictures', 'rendering', 'voice', 'subtitles', 'framing'):
+                set_queue(v['id'], p['id'], 'waiting' if st != 'rendering' or p.get('report') else 'ready')
 
 
 # ── runner ────────────────────────────────────────────────────────────────────

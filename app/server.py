@@ -719,7 +719,7 @@ async def run_report_html(req):
     rec = db.get_record(run['record_id'], full=False) or {}
     page = report_html.render(json.loads(run['result']), url=rec.get('url', ''), video_id=analysis.youtube_id(rec.get('url') or ''),
                               made_at=run['created_at'], screen=req.query.get('screen') == '1',
-                              tally=_report_tally(run, rec), language=(run.get('usage') or {}).get('language', ''))
+                              tally=_report_tally(run, rec), language=(run.get('usage') or {}).get('language', ''), run_id=run['id'])
     return web.Response(text=page, content_type='text/html', charset='utf-8', headers={'Cache-Control': 'no-store'})
 
 
@@ -741,6 +741,146 @@ async def run_get(req):
         raise web.HTTPNotFound(text='no such run')
     rec = db.get_record(run['record_id'], full=False) or {}
     return ok({**run, 'url': rec.get('url'), 'title': rec.get('title'), 'videoId': analysis.youtube_id(rec.get('url') or '')})
+
+
+# ── report shorts (a report point → a finished vertical Short) ───────────────
+
+def _rs_bad(fn):
+    async def handler(req):
+        import report_shorts
+        try:
+            return await fn(req, report_shorts)
+        except analysis.AnalysisError as e:
+            return bad(str(e))
+    return handler
+
+
+@routes.get('/api/short-defaults')
+@_rs_bad
+async def short_defaults_get(_, rs):
+    import tts
+    return ok({'defaults': rs.defaults(), 'assets': rs.assets(), 'voices': tts.VOICES, 'paces': list(tts.PACES)})
+
+
+@routes.put('/api/short-defaults')
+@_rs_bad
+async def short_defaults_put(req, rs):
+    return ok({'defaults': rs.set_defaults(await req.json())})
+
+
+@routes.get('/api/short-assets/library')
+@_rs_bad
+async def short_assets_library(req, rs):
+    kind = req.query.get('kind')
+    if kind not in ('music', 'outros'):
+        return bad('kind is music or outros')
+    return ok(rs.library(kind))
+
+
+@routes.post('/api/short-assets')
+@_rs_bad
+async def short_assets_add(req, rs):
+    body = await req.json()
+    if body.get('kind') not in ('music', 'outros'):
+        return bad('kind is music or outros')
+    return ok({'added': rs.add_asset(body['kind'], str(body.get('path') or ''), str(body.get('name') or '')), 'assets': rs.assets()})
+
+
+@routes.post('/api/short-assets/upload')
+@_rs_bad
+async def short_assets_upload(req, rs):
+    kind = req.query.get('kind')
+    if kind not in ('music', 'outros'):
+        return bad('kind is music or outros')
+    reader = await req.multipart()
+    part = await reader.next()
+    data = await part.read(decode=False)
+    added = await asyncio.to_thread(rs.store_upload, kind, part.filename, bytes(data))
+    return ok({'added': added, 'assets': rs.assets()})
+
+
+@routes.delete('/api/short-assets/{kind}/{aid}')
+@_rs_bad
+async def short_assets_remove(req, rs):
+    rs.remove_asset(req.match_info['kind'], req.match_info['aid'])
+    return ok({'assets': rs.assets()})
+
+
+@routes.get('/api/short-assets/file/{kind}/{aid}')
+@_rs_bad
+async def short_assets_file(req, rs):
+    f = rs.asset(req.match_info['kind'], req.match_info['aid'])
+    if not f:
+        raise web.HTTPNotFound()
+    return web.FileResponse(f, headers={'Cache-Control': 'no-store'})
+
+
+@routes.get('/api/runs/{id}/items')
+@_rs_bad
+async def report_items(req, rs):
+    return ok(rs.items(req.match_info['id']))
+
+
+@routes.get('/api/runs/{id}/shorts')
+@_rs_bad
+async def report_shorts_status(req, rs):
+    return ok(rs.status(req.match_info['id']))
+
+
+async def _queue_report_short(rs, run_id, iid, force):
+    v, plan, made = await asyncio.to_thread(rs.make, run_id, iid, force)
+    if made:
+        asyncio.ensure_future(shorts.queue_worker())
+    await videos.publish(v['id'])
+    return {'videoId': v['id'], 'planId': plan['id'], 'made': made, 'state': (plan.get('queue') or {}).get('state') or 'done'}
+
+
+@routes.post('/api/runs/{id}/items/{iid}/short')
+@_rs_bad
+async def report_item_short(req, rs):
+    body = (await req.json()) if req.can_read_body else {}
+    return ok(await _queue_report_short(rs, req.match_info['id'], req.match_info['iid'], bool(body.get('force'))))
+
+
+@routes.post('/api/runs/{id}/shorts')
+@_rs_bad
+async def report_shorts_many(req, rs):
+    """Every point carrying the given tag (all timed points when none) into the queue; points already made are kept."""
+    tag = ((await req.json()) if req.can_read_body else {}).get('tag') or ''
+    out = []
+    for it in rs.items(req.match_info['id']):
+        if it['t'] and (not tag or it['tag'].upper() == tag.upper()):
+            out.append(await _queue_report_short(rs, req.match_info['id'], it['id'], False))
+    return ok(out)
+
+
+@routes.get('/api/runs/{id}/items/{iid}/script')
+@_rs_bad
+async def report_item_script(req, rs):
+    return ok(rs.script(req.match_info['id'], req.match_info['iid']))
+
+
+@routes.put('/api/runs/{id}/items/{iid}/script')
+@_rs_bad
+async def report_item_script_put(req, rs):
+    body = await req.json()
+    return ok(rs.set_script(req.match_info['id'], req.match_info['iid'], body.get('heading'), body.get('body')))
+
+
+@routes.post('/api/runs/{id}/items/{iid}/voice')
+@_rs_bad
+async def report_item_voice(req, rs):
+    return ok(await asyncio.to_thread(rs.voice, req.match_info['id'], req.match_info['iid']))
+
+
+@routes.post('/api/videos/play')
+async def videos_play(req):
+    """Plays a finished short in the Videos window (opened by the caller); an open one jumps to it."""
+    url = str((await req.json()).get('url') or '')
+    if not url.startswith('/media/shorts/'):
+        return bad('not a short')
+    await core.broadcast({'type': 'videosPlay', 'url': url})
+    return ok()
 
 
 HELP_ROLES = {'everyone', 'send', 'photo', 'transcribe', 'slidebook', 'reports', 'owner', 'desktop'}

@@ -137,6 +137,7 @@ def files_of(v):
     book = db.book_video_for(v['url'])
     keep = {book['video']} if book else set()
     keep |= {'/media/' + r for r in db.referenced_media()}   # a file a video slide plays
+    keep |= {r['video'] for r in db.list_records() if r.get('video')}   # a record's download, which report shorts reuse
     out = []
     for u in dict.fromkeys(u for u in urls if u and u.startswith('/media/') and u not in keep):
         f = (MEDIA / u[len('/media/'):]).resolve()

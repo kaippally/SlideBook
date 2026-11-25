@@ -6,6 +6,9 @@ import { attempt } from './Dialog';
 const STATE: Record<QueueState, [string, string]> = {
   waiting: ['Waiting', 'text-slate-400'],
   pictures: ['Fetching pictures', 'text-sky-300 animate-pulse'],
+  voice: ['Voice-over', 'text-sky-300 animate-pulse'],
+  subtitles: ['Transcribing the clip', 'text-sky-300 animate-pulse'],
+  framing: ['Finding the speaker', 'text-sky-300 animate-pulse'],
   ready: ['Ready', 'text-amber-300'],
   rendering: ['Rendering', 'text-sky-300 animate-pulse'],
   done: ['Rendered', 'text-emerald-300'],
@@ -14,11 +17,13 @@ const STATE: Record<QueueState, [string, string]> = {
 
 /** Shorts waiting to be rendered, from every video, worked first come, first served: each gets its pictures,
  *  then renders at full resolution, with nothing to press. */
-export function RenderQueue({ videos, openId, onAdd, canAdd, rangeText, onOpen }: {
-  videos: VideoItem[]; openId: number | null; onAdd: () => void; canAdd: boolean; rangeText: string;
+export function RenderQueue({ videos, openId, onAdd, canAdd, rangeText, onOpen, reportOnly }: {
+  videos: VideoItem[]; openId: number | null; onAdd?: () => void; canAdd?: boolean; rangeText?: string;
   onOpen: (videoId: number, planId: number) => void;
+  /** The Reports tab's queue: only shorts made from report points, and no range to add. */
+  reportOnly?: boolean;
 }) {
-  const items = videos.flatMap(v => (v.plans || []).filter(p => p.queue).map(p => ({ v, p })))
+  const items = videos.flatMap(v => (v.plans || []).filter(p => p.queue && (!reportOnly || p.report)).map(p => ({ v, p })))
     .sort((a, b) => (b.p.queue!.at || 0) - (a.p.queue!.at || 0));
   const active = items.filter(x => !['done', 'failed'].includes(x.p.queue!.state)).length;
   return (
@@ -28,10 +33,10 @@ export function RenderQueue({ videos, openId, onAdd, canAdd, rangeText, onOpen }
           <span className="text-[10px] uppercase tracking-wider text-slate-500">Render queue</span>
           <span className="ml-auto text-slate-500 tabular-nums">{items.length}</span>
         </div>
-        <button disabled={!canAdd} onClick={onAdd}
+        {onAdd && <button disabled={!canAdd} onClick={onAdd}
           className="w-full px-2 py-1.5 rounded border border-fuchsia-500 text-fuchsia-100 font-semibold hover:bg-fuchsia-500/15 disabled:opacity-40">
           + Add current range <span className="font-normal text-fuchsia-200/70 tabular-nums">{rangeText}</span>
-        </button>
+        </button>}
         {active > 0 && <span className="text-[10px] text-slate-500">{active} in line · oldest first</span>}
       </div>
       <div className="flex-1 overflow-auto p-1.5 flex flex-col gap-1.5">
@@ -52,7 +57,8 @@ export function RenderQueue({ videos, openId, onAdd, canAdd, rangeText, onOpen }
                   <div className="flex items-center gap-1.5 mt-0.5 text-[10px]">
                     <span className={cls}>{label}</span>
                     <span className="text-slate-500 tabular-nums">{fmtT(p.length)}</span>
-                    <span className="text-slate-500">{pics.length} pic{pics.length === 1 ? '' : 's'}</span>
+                    {p.report ? <span className="text-fuchsia-300/80 truncate">{p.report.tag || 'report'}</span>
+                      : <span className="text-slate-500">{pics.length} pic{pics.length === 1 ? '' : 's'}</span>}
                   </div>
                 </div>
                 <button title="Take out of the queue (the short stays)" onClick={e => {
@@ -75,7 +81,7 @@ export function RenderQueue({ videos, openId, onAdd, canAdd, rangeText, onOpen }
             </div>
           );
         })}
-        {!items.length && <p className="p-2 text-slate-500 leading-relaxed">Set a range on the timeline and add it: it becomes a short, Gemini fetches its pictures, and it waits here to be rendered.</p>}
+        {!items.length && <p className="p-2 text-slate-500 leading-relaxed">{reportOnly ? 'Press Make Video Short on a point of the report: it is voiced, framed and rendered here, then plays in the Videos window.' : <>Set a range on the timeline and add it: it becomes a short, Gemini fetches its pictures, and it waits here to be rendered.</>}</p>}
       </div>
     </div>
   );

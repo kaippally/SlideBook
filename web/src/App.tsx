@@ -5,6 +5,7 @@ import { SlideCanvas } from './components/SlideCanvas';
 import { AudioOutPicker } from './components/AudioOutPicker';
 import { SlidesPanel } from './components/SlidesPanel';
 import { ReportView, ReportsPanel } from './components/ReportsPanel';
+import { ShortDefaultsPanel } from './components/ShortDefaultsPanel';
 import { getUiSetting, setUiSetting } from './lib/uiSettings';
 import { ClipPanel } from './components/ClipPanel';
 import { Inspector, type InspectorActions, type VideoActions } from './components/Inspector';
@@ -28,6 +29,13 @@ const CLIP_PREFIX = 'slidebook-pages:';
 
 import { openWindow } from './lib/windows';
 
+/** A finished short plays in the Videos window: waiting there if the window opens now, sent live if it is open. */
+function previewShort(url: string) {
+  setUiSetting('videos:play', url);
+  void api('/api/videos/play', { method: 'POST', json: { url } }).catch(() => {});
+  openWindow('/videos', 'SlideBook Videos', 1400, 900);
+}
+
 export function App() {
   const srv = useServerState();
   const books = useBooks();
@@ -43,6 +51,17 @@ export function App() {
   });
   useEffect(() => { setUiSetting('leftTab', leftTab); }, [leftTab]);
   const [reportId, setReportId] = useState<number | null>(null);
+  const [reportItem, setReportItem] = useState<string | null>(null);
+  useEffect(() => { setReportItem(null); }, [reportId]);
+  // The report page (an iframe) says which point was clicked, and asks for a finished short to be previewed.
+  useEffect(() => {
+    const onMsg = (e: MessageEvent) => {
+      if (e.data?.type === 'slidebook-report-item') setReportItem(String(e.data.itemId));
+      if (e.data?.type === 'slidebook-preview-short') previewShort(String(e.data.url));
+    };
+    window.addEventListener('message', onMsg);
+    return () => window.removeEventListener('message', onMsg);
+  }, []);
   const [sfxLib] = useSoundFx();
   const [rangeDraft, setRangeDraft] = useState<{ first: number; t0: number; t1: number } | null>(null);
   const [cue, setCue] = useState<{ t: number; n: number } | null>(null);
@@ -450,8 +469,10 @@ export function App() {
               onCue={t => void api('/api/cue', { method: 'POST', json: { bookId: book.id, t } })} />
           )}
         </div>
-        <Inspector book={book} page={page} state={slideState} onState={setSlideState} a={actions} hasVideo={hasVideo}
-          stage={book?.source?.video && canvasMode === 'edit' ? stageSel : 'slide'} va={videoActions} fetching={fetching === book?.id} />
+        {leftTab === 'reports'
+          ? <div className="w-[360px] shrink-0 border-l border-slate-800 min-h-0"><ShortDefaultsPanel runId={reportId} itemId={reportItem} onPreview={previewShort} /></div>
+          : <Inspector book={book} page={page} state={slideState} onState={setSlideState} a={actions} hasVideo={hasVideo}
+              stage={book?.source?.video && canvasMode === 'edit' ? stageSel : 'slide'} va={videoActions} fetching={fetching === book?.id} />}
       </div>
       {settingsOpen && <SettingsDialog onClose={() => setSettingsOpen(false)} onSaved={setSettings} bot={botStatus} onBot={() => setBotOpen(true)} />}
       {botOpen && <BotDialog status={botStatus} onClose={() => { setBotOpen(false); setBotDismissed(botKey); }} />}

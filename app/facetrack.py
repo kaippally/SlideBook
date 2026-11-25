@@ -1,0 +1,156 @@
+"""Keeps the person speaking in the middle of a vertical crop. The clip is sampled a few times a second, every face
+is found (YuNet), faces are joined into tracks across samples, and the track whose mouth moves most is the speaker.
+The speaker's centre is smoothed into a path of keyframes the render turns into a moving crop."""
+import logging
+import subprocess
+
+from paths import MODELS, tool
+
+log = logging.getLogger('slidebook.facetrack')
+NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+FPS = 4
+SW = 640                 # analysis width
+MODEL = MODELS / 'face_detection_yunet_2023mar.onnx'
+
+
+def _frames(src, start, dur, vw, vh):
+    sh = int(round(SW * vh / vw / 2)) * 2
+    p = subprocess.run([tool('ffmpeg'), '-v', 'error', '-ss', f'{start:.3f}', '-t', f'{dur:.3f}', '-i', str(src),
+                        '-vf', f'fps={FPS},scale={SW}:{sh}', '-f', 'rawvideo', '-pix_fmt', 'bgr24', '-'],
+                       capture_output=True, check=True, creationflags=NO_WINDOW)
+    import numpy as np
+    n = len(p.stdout) // (SW * sh * 3)
+    return np.frombuffer(p.stdout[:n * SW * sh * 3], dtype=np.uint8).reshape(n, sh, SW, 3), sh
+
+
+def _mouth(gray, box):
+    import cv2
+    x, y, w, h = box
+    x0, x1 = max(0, int(x + w * 0.2)), min(gray.shape[1], int(x + w * 0.8))
+    y0, y1 = max(0, int(y + h * 0.62)), min(gray.shape[0], int(y + h * 1.0))
+    if x1 - x0 < 4 or y1 - y0 < 4:
+        return None
+    return cv2.resize(gray[y0:y1, x0:x1], (32, 16)).astype('float32')
+
+
+def track(src, start, dur, vw, vh):
+    """→ [(t, cx, cy)] with cx, cy as fractions of the frame, t from the clip's start; [] when no face is seen."""
+    import cv2
+    import numpy as np
+    if not MODEL.exists():
+        log.warning('face model missing: %s', MODEL)
+        return []
+    frames, sh = _frames(src, start, dur, vw, vh)
+    if not len(frames):
+        return []
+    det = cv2.FaceDetectorYN.create(str(MODEL), '', (SW, sh), 0.6, 0.3, 50)
+    tracks = []   # {pts: {i: (cx, cy, h)}, motion: {i: m}, last: (cx, cy), lastI, mouth}
+    for i, fr in enumerate(frames):
+        _, faces = det.detect(fr)
+        gray = cv2.cvtColor(fr, cv2.COLOR_BGR2GRAY)
+        for f in (faces if faces is not None else []):
+            x, y, w, h = (float(v) for v in f[:4])
+            if h < sh * 0.08:
+                continue
+            cx, cy = x + w / 2, y + h / 2
+            best = min(tracks, key=lambda t: abs(t['last'][0] - cx) + abs(t['last'][1] - cy), default=None)
+            if best is None or best['lastI'] == i or abs(best['last'][0] - cx) > SW * 0.12 or i - best['lastI'] > FPS * 3:
+                best = {'pts': {}, 'motion': {}, 'last': (cx, cy), 'lastI': -99, 'mouth': None}
+                tracks.append(best)
+            m = _mouth(gray, (x, y, w, h))
+            if m is not None and best['mouth'] is not None and best['lastI'] == i - 1:
+                best['motion'][i] = float(np.mean(np.abs(m - best['mouth'])))
+            best.update(last=(cx, cy), lastI=i, mouth=m)
+            best['pts'][i] = (cx / SW, cy / sh, h / sh)
+    tracks = [t for t in tracks if len(t['pts']) >= max(2, len(frames) // 10)]
+    if not tracks:
+        return []
+    win = FPS  # 1 s of motion decides who is talking
+
+    def activity(t, i):
+        ms = [t['motion'][k] for k in range(i - win, i + win + 1) if k in t['motion']]
+        return sum(ms) / len(ms) if ms else -1.0
+
+    cur, held, out = None, 0, []
+    for i in range(len(frames)):
+        here = [t for t in tracks if i in t['pts']]
+        if not here:
+            if out:
+                out.append((i / FPS, out[-1][1], out[-1][2]))
+            continue
+        if len(here) == 1:
+            pick = here[0]
+        else:
+            pick = max(here, key=lambda t: activity(t, i) + t['pts'][i][2] * 0.5)
+        if cur is None or cur not in here:
+            cur, held = pick, 0
+        elif pick is not cur:
+            # Switch only when the other face has clearly been talking for a while: no ping-pong on a cough.
+            held = held + 1 if activity(pick, i) > activity(cur, i) * 1.3 else 0
+            if held >= FPS * 1.5:
+                cur, held = pick, 0
+        else:
+            held = 0
+        cx, cy, _ = cur['pts'][i]
+        out.append((i / FPS, cx, cy))
+    if not out:
+        return []
+    first = out[0]
+    out = [(t, first[1], first[2]) for t in [k / FPS for k in range(int(first[0] * FPS))]] + out
+    return smooth(out)
+
+
+def smooth(pts, window=1.0, dead=0.05, settle=0.75):
+    """A centred moving average, then a dead zone: the crop holds still and only re-centres once the face has stayed
+    off-centre for `settle` seconds, so a nod or a gesture never moves the frame."""
+    n = max(1, int(window * FPS))
+    avg = []
+    for i in range(len(pts)):
+        seg = pts[max(0, i - n): i + n + 1]
+        avg.append((pts[i][0], sum(p[1] for p in seg) / len(seg), sum(p[2] for p in seg) / len(seg)))
+    out, hold, away = [], None, 0
+    for t, x, y in avg:
+        if hold is None:
+            hold = x
+        away = away + 1 if abs(x - hold) > dead else 0
+        if away >= settle * FPS:
+            hold, away = x, 0
+        out.append((round(t, 3), round(hold, 4), round(y, 4)))
+    return out
+
+
+def crop_x_expr(path, vw, cw, every=0.5, cap=60):
+    """The crop's left edge over time as one flat ffmpeg expression: linear between keyframes, flat stretches merged
+    into one term (ffmpeg's parser gives up near 90 terms, so a long clip is sampled more coarsely)."""
+    def left(cx):
+        return round(max(0.0, min(vw - cw, cx * vw - cw / 2)), 1)
+
+    if not path:
+        return str(int((vw - cw) / 2))
+    while True:
+        step = max(1, int(every * FPS))
+        keys = [(t, left(x)) for i, (t, x, _) in enumerate(path) if i % step == 0]
+        if keys[-1][0] != path[-1][0]:
+            keys.append((path[-1][0], left(path[-1][1])))
+        segs = []
+        for (t0, a), (t1, b) in zip(keys, keys[1:]):
+            if segs and a == b and segs[-1][2] == segs[-1][3] == a:
+                segs[-1][1] = t1
+            else:
+                segs.append([t0, t1, a, b])
+        if len(segs) <= cap:
+            break
+        every *= 1.5
+    if not segs:
+        return str(int(keys[0][1]))
+    terms = [f'gte(t,{t0:.3f})*lt(t,{t1:.3f})*' + (f'{a:.1f}' if a == b else f'({a:.1f}+{(b - a) / max(1e-3, t1 - t0):.3f}*(t-{t0:.3f}))')
+             for t0, t1, a, b in segs]
+    terms.append(f'gte(t,{segs[-1][1]:.3f})*{segs[-1][3]:.1f}')
+    return f'min({vw - cw:.1f},{"+".join(terms)})'
+
+
+def left_at(path, t, vw, cw):
+    if not path:
+        return (vw - cw) / 2
+    p = min(path, key=lambda q: abs(q[0] - t))
+    return max(0.0, min(vw - cw, p[1] * vw - cw / 2))

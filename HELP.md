@@ -138,6 +138,19 @@ Every link sent by Telegram lands here, and you can paste one in.
 1. Pick a transcript, write how the report should be made (or leave it empty for your saved preferences) and press **Write reports (English + മലയാളം)**. It takes 3–6 minutes.
 2. Click a report to read it on the canvas. Every time is a link to YouTube at that moment.
 3. **Telegram** on a report sends it to you as a phone PDF.
+4. **Make Video Short** under a point turns that moment into a finished vertical Short with nothing else to press:
+   - the clip runs from 2 s before to 2 s after the point, with the speaker kept in the middle of the frame and subtitles below;
+   - then the analysis is read by an AI voice over a dark, blurred still of the speaker, each word lighting up as it is spoken while the text scrolls;
+   - then the outro plays. The background score runs underneath and drops under speech.
+
+   The button shows its progress. When the short is finished it reads **▶ Preview short** and opens the short in the Videos window.
+5. The panel on the right sets what every short is made with:
+   - **Outro.** Violet unless you change it. **Add outro…** adds another.
+   - **Background score.** Evening Rain Drops Gentle 6.1 unless you change it. **Add music…** picks from StudioMate's music, or you can drop in a file. ✕ takes a track off the list; the file stays.
+   - **AI voice**, **pace**, and the **look**.
+   - Click a point to edit its heading and body, hear it with **▶ Play voice-over**, and **Remake** it.
+   - **Make all** queues every point carrying one tag.
+   - The **render queue** at the bottom shows each short's progress.
 
 <!-- for: desktop -->
 ### 6.4 Settings (⚙)

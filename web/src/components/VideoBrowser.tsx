@@ -13,6 +13,7 @@ import { Splitter, usePanelSize } from './Splitter';
 import { useSoundFx, useSoundLengths } from '../lib/soundfx';
 import { ShortsShelf } from './ShortsShelf';
 import { openWindow } from '../lib/windows';
+import { useVideos } from '../lib/videos';
 
 const SUB_LANGS = ['Original', 'English', 'Malayalam', 'Hindi', 'Arabic', 'Tamil'];
 
@@ -22,26 +23,6 @@ const fmt = (t: number) => {
   const ss = sec.toFixed(1).padStart(4, '0');
   return h ? `${h}:${String(m).padStart(2, '0')}:${ss}` : `${m}:${ss}`;
 };
-
-function useVideos(): VideoItem[] {
-  const [list, setList] = useState<VideoItem[]>([]);
-  useEffect(() => {
-    api<VideoItem[]>('/api/videos').then(setList).catch(() => {});
-    return subscribe(msg => {
-      if (msg.type === 'video') {
-        setList(prev => {
-          const i = prev.findIndex(v => v.id === msg.video.id);
-          if (i === -1) return [msg.video, ...prev];
-          const next = prev.slice(); next[i] = msg.video; return next;
-        });
-      }
-      if (msg.type === 'videoGone') setList(prev => prev.filter(v => v.id !== msg.videoId));
-      if (msg.type === 'videoError') notify(msg.error, 'error');
-      if (msg.type === 'videoClip') notify(`Clip saved: ${msg.path}`);
-    });
-  }, []);
-  return list;
-}
 
 function useTranscript(id: number | null, state: string | undefined): Transcript | null {
   const [tr, setTr] = useState<Transcript | null>(null);
@@ -249,6 +230,13 @@ export function VideoBrowser() {
   useEffect(() => { setRange([0, sel?.duration || 0]); setTime(0); setPlayRange(false); setPlayEdit(false); }, [selId, sel?.duration]);
   useEffect(() => { setShownSub(null); setPlanId(openPlan.current); openPlan.current = null; setPaused(true); }, [selId]);
   useEffect(() => { setUiSetting('videos:leftTab', leftTab); if (leftTab === 'videos') setShortUrl(null); }, [leftTab]);
+  // A short previewed from the Reports tab: waiting here when this window was just opened for it, or sent live when it was open.
+  useEffect(() => {
+    const play = (url: string) => { setLeftTab('shorts'); setShortUrl(url); };
+    const waiting = getUiSetting('videos:play');
+    if (waiting) { setUiSetting('videos:play', ''); play(waiting); }
+    return subscribe(msg => { if (msg.type === 'videosPlay') { setUiSetting('videos:play', ''); play(msg.url); } });
+  }, []);
   useEffect(() => { setUiSetting('videos:subLang', subLang); }, [subLang]);
   useEffect(() => { setUiSetting('videos:builder', builder ? '1' : '0'); }, [builder]);
   const newestSub = sel?.subtitles[0]?.vtt;

@@ -72,6 +72,9 @@ h2 { font-size: 20px; margin: 22px 0 10px; padding-bottom: 4px; border-bottom: 3
 .tally-row { display: flex; flex-wrap: wrap; gap: 6px }
 .chip { display: inline-flex; align-items: center; gap: 6px; border: 1.5px solid var(--c); border-radius: 999px; padding: 2px 10px 2px 3px; font-size: 13px }
 .chip i { font-style: normal; font-weight: 800; color: #fff; background: var(--c); border-radius: 999px; min-width: 22px; text-align: center; padding: 0 6px }
+.mks { display: inline-block; margin-top: 6px; padding: 3px 10px; border-radius: 6px; border: 1.5px solid #c026d3; background: #fff; color: #a21caf; font: 700 12px 'Segoe UI', sans-serif; cursor: pointer }
+.mks:hover { background: #fdf4ff } .mks.busy { border-color: #0369a1; color: #0369a1 } .mks.done { border-color: #16a34a; color: #15803d }
+.mks.failed { border-color: #dc2626; color: #b91c1c } .item.sel { background: #fdf4ff }
 .disclaimer { font-size: 11px; line-height: 1.45; color: #475569; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px; padding: 8px 10px; margin: 0 0 16px; break-inside: avoid }
 '''
 
@@ -114,7 +117,51 @@ def _tally_html(rows, ml):
     return f'<section class="tally"><h2>{head}</h2><p class="intro">{_e(note)}</p>{blocks}</section>'
 
 
-def render(rep, url='', video_id=None, made_at=None, screen=False, tally=None, language=''):
+SHORTS_JS = '''<script>
+(() => {
+  const run = %d, btns = [...document.querySelectorAll('.mks')];
+  const label = { waiting: 'Queued…', voice: 'Voice-over…', framing: 'Finding the speaker…', rendering: 'Rendering…', pictures: 'Working…', ready: 'Queued…', done: '▶ Preview short', failed: 'Failed — retry' };
+  let timer = 0;
+  const paint = list => {
+    const by = Object.fromEntries(list.map(x => [x.itemId, x]));
+    let active = false;
+    for (const b of btns) {
+      const s = by[b.dataset.item];
+      b.dataset.url = s && s.url || '';
+      b.dataset.state = s ? s.state : '';
+      b.className = 'mks' + (!s ? '' : s.state === 'done' ? ' done' : s.state === 'failed' ? ' failed' : ' busy');
+      b.textContent = s ? (label[s.state] || 'Make Video Short') : 'Make Video Short';
+      b.title = s && s.error || '';
+      if (s && !['done', 'failed'].includes(s.state)) active = true;
+    }
+    clearTimeout(timer);
+    if (active) timer = setTimeout(load, 2500);
+  };
+  const load = () => fetch(`/api/runs/${run}/shorts`).then(r => r.json()).then(paint).catch(() => {});
+  const pick = (el, item) => {
+    document.querySelectorAll('.item.sel').forEach(x => x.classList.remove('sel'));
+    el.classList.add('sel');
+    parent.postMessage({ type: 'slidebook-report-item', runId: run, itemId: item }, '*');
+  };
+  document.addEventListener('click', e => {
+    const it = e.target.closest('.item[data-item]');
+    if (!it || e.target.closest('a')) return;
+    const b = e.target.closest('.mks');
+    pick(it, it.dataset.item);
+    if (!b) return;
+    if (b.dataset.state === 'done' && b.dataset.url) { parent.postMessage({ type: 'slidebook-preview-short', url: b.dataset.url }, '*'); return; }
+    if (b.dataset.state && b.dataset.state !== 'failed') return;
+    b.className = 'mks busy'; b.textContent = 'Queued…';
+    fetch(`/api/runs/${run}/items/${b.dataset.item}/short`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ force: b.dataset.state === 'failed' }) })
+      .then(r => r.json()).then(d => { if (d.error) { b.className = 'mks failed'; b.textContent = 'Failed'; b.title = d.error; } else load(); });
+  });
+  window.addEventListener('message', e => { if (e.data && e.data.type === 'slidebook-report-refresh') load(); });
+  load();
+})();
+</script>'''
+
+
+def render(rep, url='', video_id=None, made_at=None, screen=False, tally=None, language='', run_id=None):
     if video_id:
         url = f'https://www.youtube.com/watch?v={video_id}'   # never the share link with its si= tracker
     def link(t):
@@ -132,17 +179,19 @@ def render(rep, url='', video_id=None, made_at=None, screen=False, tally=None, l
         href = link(it['t'])
         return f'<a class="time" href="{_e(href)}">{_e(label)}</a>' if href else f'<span class="time">{_e(label)}</span>'
 
-    def item(it):
+    def item(it, key):
         meta = (f'<span class="tag">{_e(it["tag"])}</span>' if it.get('tag') else '') + \
                (f'<span class="who">{_e(it["speaker"])}</span>' if it.get('speaker') else '') + when(it)
         img = f'<img class="frame" src="{_e(it["image"])}" alt="">' if it.get('image') else ''
-        return (f'<div class="item" style="--c:{_color(it.get("tag"))}"><div class="meta">{meta}</div>'
-                f'<div class="headline">{txt(it.get("headline"))}</div>{img}<div class="text">{txt(it.get("text"))}</div></div>')
+        btn = f'<button class="mks" data-item="{key}">Make Video Short</button>' if screen and run_id and it.get('t') else ''
+        return (f'<div class="item" data-item="{key}" style="--c:{_color(it.get("tag"))}"><div class="meta">{meta}</div>'
+                f'<div class="headline">{txt(it.get("headline"))}</div>{img}<div class="text">{txt(it.get("text"))}</div>{btn}</div>')
 
     faces = '\n'.join(f"@font-face {{ font-family: 'Noto Sans Malayalam'; font-weight: {w}; src: url('/api/titles/fonts/NotoSansMalayalam-{n}.ttf') }}"
                       for n, w in FACES.items())
     sections = ''.join(f'<section><h2>{_e(s.get("heading"))}</h2>' + (f'<p class="intro">{txt(s["intro"])}</p>' if s.get('intro') else '')
-                       + ''.join(item(it) for it in s.get('items') or []) + '</section>' for s in rep.get('sections') or [])
+                       + ''.join(item(it, f'{si}.{ii}') for ii, it in enumerate(s.get('items') or [])) + '</section>'
+                       for si, s in enumerate(rep.get('sections') or []))
     stamp = time.strftime('%Y-%m-%d %H:%M', time.localtime(made_at or time.time()))
     summary = ''.join(f'<p>{txt(p)}</p>' for p in rep.get('summary') or [])
     logo = _logo()
@@ -160,4 +209,5 @@ def render(rep, url='', video_id=None, made_at=None, screen=False, tally=None, l
 {sections}
 {_tally_html(tally, language == 'Malayalam') if tally else ''}
 {f'<div class="conclusion"><b>CONCLUSION</b>{txt(rep["conclusion"])}</div>' if rep.get('conclusion') else ''}
+{SHORTS_JS % int(run_id) if screen and run_id else ''}
 </body></html>'''
