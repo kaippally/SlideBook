@@ -68,6 +68,11 @@ def main():
     webview.create_window(f'{title} {STAMP}', f'http://127.0.0.1:{PORT}{path}', width=1500, height=950,
                           min_size=(1000, 650), js_api=api)
     webview.start()
+    # The last window closed: leave now. Exiting normally waited on job threads with the thread pool already shut
+    # down, so the server stayed bound to the port but could serve nothing, and every later launch handed its
+    # window to that dead copy (nothing opened). Interrupted work is requeued on the next start.
+    import os
+    os._exit(0)
 
 
 if __name__ == '__main__':

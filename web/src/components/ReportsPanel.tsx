@@ -5,7 +5,7 @@ import { attempt, notify } from './Dialog';
 // The Reports tab: every transcript (video record) with the reports Claude wrote from it, and a box to
 // ask for a new one in your own words. Each request also teaches the learned report preferences.
 
-export interface ReportItem { id: number; version: number; request: string; title: string; language: string; createdAt: number; recordId: number; recordTitle: string; url: string }
+export interface ReportItem { id: number; version: number; request: string; title: string; language: string; createdAt: number; recordId: number; recordTitle: string; url: string; cover: string }
 interface RecordItem { id: number; title: string; url: string; kind: string; reports: number; lineCount: number; created_at: number }
 
 const field = 'w-full bg-[#0d1117] border border-slate-700 rounded px-2 py-1.5 text-[12px] text-slate-100 placeholder:text-slate-600';
@@ -70,16 +70,21 @@ export function ReportsPanel({ selected, onSelect }: { selected: number | null; 
             {!items.length && <div className="px-3 py-1 text-[11px] text-slate-600">No reports yet</div>}
             {items.map(x => (
               <div key={x.id} onClick={() => onSelect(x.id)}
-                className={`group px-3 py-1.5 border-l-2 cursor-pointer ${selected === x.id ? 'border-amber-500 bg-amber-950/30' : 'border-transparent hover:bg-slate-900'}`}>
+                className={`group flex gap-2 px-2 py-1.5 border-l-2 cursor-pointer ${selected === x.id ? 'border-amber-500 bg-amber-950/30' : 'border-transparent hover:bg-slate-900'}`}>
+                <div className="relative w-24 shrink-0 aspect-video rounded overflow-hidden bg-slate-900">
+                  {x.cover && <img src={x.cover} alt="" className="w-full h-full object-cover" />}
+                  {x.language && <span className={`absolute bottom-0.5 left-0.5 px-1 rounded text-[9px] font-bold ${x.language === 'Malayalam' ? 'bg-fuchsia-700 text-white' : 'bg-sky-700 text-white'}`}>{x.language === 'Malayalam' ? 'ML' : 'EN'}</span>}
+                </div>
+                <div className="flex-1 min-w-0">
                 <div className="flex items-center gap-1.5 text-[11px]">
                   <span className="text-slate-200 font-semibold">v{x.version}</span>
-                  {x.language && <span className="px-1 rounded bg-slate-800 text-[9px] text-slate-300">{x.language === 'Malayalam' ? 'മലയാളം' : 'EN'}</span>}
                   <span className="text-slate-500 tabular-nums">{day(x.createdAt)}</span>
                   <button onClick={e => { e.stopPropagation(); void attempt(api(`/api/runs/${x.id}/telegram`, { method: 'POST' }), 'Send').then(r => r && notify('Sent to Telegram as a PDF')); }}
                     className="ml-auto hidden group-hover:block text-[10px] text-sky-300 hover:text-sky-200" title="StudioMate's bot sends it to you as a phone PDF">Telegram</button>
                 </div>
                 <div className="text-[11px] text-slate-300 truncate">{x.title}</div>
                 <div className="text-[10px] text-slate-500 truncate">{x.request || 'saved preferences'}</div>
+                </div>
               </div>
             ))}
           </div>

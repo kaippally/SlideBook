@@ -117,7 +117,7 @@ If the studio connection is down, every command answers in the chat the old way 
 - **Left — Book | Slides | Reports.**
   - **Book** — paste a link and **Analyse** it into a new book or the open book, with a critique stance. Below are the jobs and the library: search, sort with a direction toggle, a size slider whose far-left stop is a list, and groups. The book on air is green. Hover a book for **🔁 Re-analyse** and **❓ Ask** (when it has a saved transcript), rename and delete.
   - **Slides** — the open book's slides, grouped by moment in the video. Click a group's **▶ time** to play its clip, then step its slides. Tools: **＋ Images / PDF** (or drop files), **＋ Claim**, **＋ Fallacy**, **Paste**; each slide can be hidden, copied or deleted.
-  - **Reports** — see section 6.3.
+  - **Analytics** (the reports) — see section 6.3.
 - **Centre — the canvas.** **✎ Edit** to arrange the slide and the video (drag moves, Ctrl+drag tumbles, Shift+wheel sets depth); **▶ Play** shows it as the audience will. **Put on air** sends the book to OBS; **Take off air** clears it. Top right: **Speaker** (where this window's sound plays), **Videos**, **Navigator** (cards and transcript in their own window), **Output** (what OBS shows).
 - **Bottom — the clip panel.** Play, pause and skip the clip; the whole video as one timeline with every segment's clip on it; handles to give a segment its own range.
 - **Right — the Inspector.** Card (verdict, severity, text, sources, a time that opens YouTube at that moment), Card look, Motion, Surface, Notes, Book (title, card shape, counter on air, use this look for new books). Click the video on the canvas to inspect it instead: size, blur, and whether its clip plays before the card or with it.
@@ -133,7 +133,7 @@ Every link sent by Telegram lands here, and you can paste one in.
 - **re-transcribe** throws the transcript away and makes it again, keeping every short.
 
 <!-- for: desktop -->
-### 6.3 Reports tab
+### 6.3 Analytics tab (reports)
 
 1. Pick a transcript, write how the report should be made (or leave it empty for your saved preferences) and press **Write reports (English + മലയാളം)**. It takes 3–6 minutes.
 2. Click a report to read it on the canvas. Every time is a link to YouTube at that moment.

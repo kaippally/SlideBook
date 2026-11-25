@@ -72,7 +72,14 @@ h2 { font-size: 20px; margin: 22px 0 10px; padding-bottom: 4px; border-bottom: 3
 .tally-row { display: flex; flex-wrap: wrap; gap: 6px }
 .chip { display: inline-flex; align-items: center; gap: 6px; border: 1.5px solid var(--c); border-radius: 999px; padding: 2px 10px 2px 3px; font-size: 13px }
 .chip i { font-style: normal; font-weight: 800; color: #fff; background: var(--c); border-radius: 999px; min-width: 22px; text-align: center; padding: 0 6px }
-.mkrow { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px }
+.mkrow { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 6px }
+.mksel { display: inline-flex; align-items: center; gap: 4px; font: 600 12px 'Segoe UI', sans-serif; color: #475569; cursor: pointer; padding: 3px 6px; border-radius: 6px; border: 1.5px solid #cbd5e1 }
+.mksel:has(input:checked) { border-color: #d97706; background: #fffbeb; color: #92400e }
+.item.picked { box-shadow: inset 4px 0 0 #d97706 }
+.mkbar { position: fixed; left: 50%; transform: translateX(-50%); bottom: 12px; display: none; align-items: center; gap: 8px; padding: 8px 12px; border-radius: 12px; background: #0f172a; color: #f8fafc; font: 600 13px 'Segoe UI', sans-serif; box-shadow: 0 8px 30px rgba(0,0,0,.35); z-index: 10 }
+.mkbar.on { display: flex } .mkbar button { padding: 5px 10px; border-radius: 8px; border: 0; font: 700 12px 'Segoe UI', sans-serif; cursor: pointer }
+.mkbar .go { background: #c026d3; color: #fff } .mkbar .clear { background: transparent; color: #94a3b8 }
+body.screen { padding-bottom: 90px }
 .mks { display: inline-block; padding: 3px 10px; border-radius: 6px; border: 1.5px solid #c026d3; background: #fff; color: #a21caf; font: 700 12px 'Segoe UI', sans-serif; cursor: pointer }
 .mks:hover { background: #fdf4ff } .mks.busy { border-color: #0369a1; color: #0369a1 } .mks.done { border-color: #16a34a; color: #15803d }
 .mks.failed { border-color: #dc2626; color: #b91c1c } .item.sel { background: #fdf4ff }
@@ -147,7 +154,28 @@ SHORTS_JS = '''<script>
     el.classList.add('sel');
     parent.postMessage({ type: 'slidebook-report-item', runId: run, itemId: item, lang }, '*');
   };
+  // Several points into one short: tick them, then make the combined short from the bar.
+  const bar = document.createElement('div');
+  bar.className = 'mkbar';
+  bar.innerHTML = '<span class="n"></span><button class="go" data-lang="English">Combined English short</button>'
+    + '<button class="go" data-lang="Malayalam">Combined മലയാളം short</button><button class="clear">Clear</button>';
+  document.body.appendChild(bar);
+  const picked = () => [...document.querySelectorAll('.mksel input:checked')].map(x => x.dataset.item);
+  const paintBar = () => {
+    const ids = picked();
+    document.querySelectorAll('.item[data-item]').forEach(x => x.classList.toggle('picked', ids.includes(x.dataset.item)));
+    bar.querySelector('.n').textContent = `${ids.length} point${ids.length === 1 ? '' : 's'} selected`;
+    bar.classList.toggle('on', ids.length > 1);
+  };
+  document.addEventListener('change', e => { if (e.target.closest('.mksel')) paintBar(); });
+  bar.addEventListener('click', e => {
+    const b = e.target.closest('button');
+    if (!b) return;
+    if (b.classList.contains('clear')) { document.querySelectorAll('.mksel input').forEach(x => { x.checked = false; }); paintBar(); return; }
+    parent.postMessage({ type: 'slidebook-make-short', runId: run, itemId: picked().join('+'), lang: b.dataset.lang, force: false }, '*');
+  });
   document.addEventListener('click', e => {
+    if (e.target.closest('.mksel') || e.target.closest('.mkbar')) return;
     const it = e.target.closest('.item[data-item]');
     if (!it || e.target.closest('a')) return;
     const b = e.target.closest('.mks');
@@ -155,9 +183,8 @@ SHORTS_JS = '''<script>
     if (!b) return;
     if (b.dataset.state === 'done' && b.dataset.url) { parent.postMessage({ type: 'slidebook-preview-short', url: b.dataset.url }, '*'); return; }
     if (b.dataset.state && b.dataset.state !== 'failed') return;
-    b.className = 'mks busy'; b.textContent = 'Queued…';
-    fetch(`/api/runs/${run}/items/${b.dataset.item}/short`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ force: b.dataset.state === 'failed', lang: b.dataset.lang }) })
-      .then(r => r.json()).then(d => { if (d.error) { b.className = 'mks failed'; b.textContent = 'Failed'; b.title = d.error; } else load(); });
+    // The app asks for the thumbnail first, then queues the short and tells this page to refresh.
+    parent.postMessage({ type: 'slidebook-make-short', runId: run, itemId: b.dataset.item, lang: b.dataset.lang, force: b.dataset.state === 'failed' }, '*');
   });
   window.addEventListener('message', e => { if (e.data && e.data.type === 'slidebook-report-refresh') load(); });
   load();
@@ -187,7 +214,8 @@ def render(rep, url='', video_id=None, made_at=None, screen=False, tally=None, l
         meta = (f'<span class="tag">{_e(it["tag"])}</span>' if it.get('tag') else '') + \
                (f'<span class="who">{_e(it["speaker"])}</span>' if it.get('speaker') else '') + when(it)
         img = f'<img class="frame" src="{_e(it["image"])}" alt="">' if it.get('image') else ''
-        btn = (f'<div class="mkrow"><button class="mks" data-item="{key}" data-lang="English">Make English short</button>'
+        btn = (f'<div class="mkrow"><label class="mksel"><input type="checkbox" data-item="{key}"> Select</label>'
+               f'<button class="mks" data-item="{key}" data-lang="English">Make English short</button>'
                f'<button class="mks" data-item="{key}" data-lang="Malayalam">Make മലയാളം short</button></div>') if screen and run_id and it.get('t') else ''
         return (f'<div class="item" data-item="{key}" style="--c:{_color(it.get("tag"))}"><div class="meta">{meta}</div>'
                 f'<div class="headline">{txt(it.get("headline"))}</div>{img}<div class="text">{txt(it.get("text"))}</div>{btn}</div>')

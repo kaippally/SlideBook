@@ -327,42 +327,117 @@ def _span(t, te, rec, opts, duration):
     return [round(start, 3), round(end, 3)]
 
 
-def _contradiction(run, it):
-    """The other moment a contradiction points to: the analysis's own pair (its `earlierT`) when the point matches
-    one, else the furthest-away timestamp the point's text quotes. None when the point is not a contradiction."""
-    if not re.search(r'CONTRADICT', it.get('tag') or '', re.I):
+def is_contradiction(tag):
+    return bool(re.search(r'CONTRADICT', tag or '', re.I))
+
+
+def _paired(run, it):
+    """For a contradiction, the earlier moment the analysis paired it with (its `earlierT`), else None."""
+    if not is_contradiction(it.get('tag')):
         return None
     t = _secs(it.get('t'))
     te = _secs(it.get('tEnd')) or t
     base = db.get_run(run['base_run']) if run.get('base_run') else None
-    if base:
-        try:
-            cons = json.loads(base['result']).get('contradictions') or []
-        except ValueError:
-            cons = []
-        near = [c for c in cons if _secs(c.get('t')) is not None and _secs(c.get('earlierT')) is not None
-                and t - 30 <= _secs(c['t']) <= te + 30]
-        if near:
-            return _secs(min(near, key=lambda c: abs(_secs(c['t']) - t))['earlierT'])
-    times = [_secs(x) for x in report_html.INLINE_TIME.findall(f'{it.get("headline") or ""} {it.get("text") or ""}')]
-    far = [x for x in times if x < t - 20 or x > te + 20]
-    return max(far, key=lambda x: abs(x - t)) if far else None
+    if not base:
+        return None
+    try:
+        cons = json.loads(base['result']).get('contradictions') or []
+    except ValueError:
+        return None
+    near = [c for c in cons if _secs(c.get('t')) is not None and _secs(c.get('earlierT')) is not None
+            and t - 30 <= _secs(c['t']) <= te + 30]
+    return _secs(min(near, key=lambda c: abs(_secs(c['t']) - t))['earlierT']) if near else None
 
 
-def segments(run, it, rec, opts, duration):
-    """[{range, at}]: one moment for most points; for a contradiction, the earlier statement and then the later one,
-    each labelled with its time."""
+MAX_CLIPS = 5
+MAX_CLIP_TIME = 110.0
+
+
+def skip_ranges(rec):
+    """[[from, to, kind]]: the stretches of the video that are not the programme (an opening hook or "coming up"
+    preview montage, channel promos, sponsor reads, ads). Gemini reads the record once; the answer is kept per record."""
+    key = f'skip:{rec["id"]}'
+    have = db.get_setting(key)
+    if have is not None:
+        return have
+    lines = rec.get('lines') or []
+    listing = '\n'.join(f'[{report_html._clock(l["t"])}] {l["text"]}' for l in lines)[:200000]
+    out = []
+    try:
+        raw = shorts._ask(
+            'Below is the timed transcript of a video. Find every stretch that is NOT the programme itself: an opening hook or '
+            '"coming up" preview (a montage of clips that are repeated later in the video), channel intros/promos, subscribe '
+            'requests, sponsor reads and ads. Only list stretches you are sure of; most videos have none or one at the start. '
+            'Respond ONLY with JSON {"skip":[{"from":"H:MM:SS","to":"H:MM:SS","kind":"preview|hook|promo|sponsor|ad"}]}.\n\n' + listing, 0.1)
+        for x in raw.get('skip') or []:
+            a, b = _secs(x.get('from')), _secs(x.get('to'))
+            if a is not None and b is not None and b > a:
+                out.append([a, b, str(x.get('kind') or '')])
+    except Exception as e:
+        log.info('skip ranges for record %s failed: %s', rec['id'], e)
+        return []
+    db.set_setting(key, out)
+    return out
+
+
+def _remap(t, rec, skips):
+    """A time inside a preview/promo stretch → where the same words really happen later in the programme; None when
+    they cannot be found (the moment exists only in the preview or the ad)."""
+    if t is None:
+        return None
+    hit = next((s for s in skips if s[0] <= t <= s[1]), None)
+    if not hit:
+        return t
+    import difflib
+    lines = rec.get('lines') or []
+    at = max((l for l in lines if l['t'] <= t + 0.5), key=lambda l: l['t'], default=None)
+    if not at:
+        return None
+    norm = lambda s: ''.join(ch for ch in s.lower() if ch.isalnum())
+    want = norm(at['text'])
+    best = max(((difflib.SequenceMatcher(None, want, norm(l['text'])).ratio(), l['t']) for l in lines
+                if l['t'] > hit[1] and not any(s[0] <= l['t'] <= s[1] for s in skips)), default=(0, None))
+    return best[1] if best[0] >= 0.6 else None
+
+
+def segments(run, it, rec, opts, duration, max_time=MAX_CLIP_TIME):
+    """[{range, at}] in the order they play: every moment of the video the point refers to (its own, the earlier one a
+    contradiction was paired with, and each time its text quotes), in time order, overlapping ones merged. With more
+    than one, each is labelled with its time."""
     t = _secs(it.get('t'))
     if t is None:
         raise ReportShortError('This point has no time in the video.')
-    main = {'range': _span(t, _secs(it.get('tEnd')), rec, opts, duration), 'at': t}
-    other = _contradiction(run, it)
-    if other is None:
-        return [{**main, 'at': None}]
-    pair = sorted([main, {'range': _span(other, None, rec, opts, duration), 'at': other}], key=lambda x: x['at'])
-    if pair[0]['range'][1] > pair[1]['range'][0]:
-        return [{**main, 'at': None}]
-    return pair
+    skips = skip_ranges(rec)
+    te = _secs(it.get('tEnd'))
+    moved = _remap(t, rec, skips)
+    if moved is not None and moved != t:
+        te, t = (te - t + moved if te else None), moved
+    main = {'range': _span(t, te, rec, opts, duration), 'at': t, 'main': True}
+    paired = _remap(_paired(run, it), rec, skips)
+    quoted = [_remap(_secs(x), rec, skips) for x in report_html.INLINE_TIME.findall(f'{it.get("headline") or ""} {it.get("text") or ""}')]
+    moments = [main] + [{'range': _span(x, None, rec, opts, duration), 'at': x, 'main': x == paired}
+                        for x in dict.fromkeys(([paired] if paired is not None else []) + quoted)
+                        if x is not None and (duration <= 0 or x < duration)]
+    merged = []
+    for m in sorted(moments, key=lambda m: m['range'][0]):
+        if merged and m['range'][0] <= merged[-1]['range'][1]:
+            last = merged[-1]
+            last['range'] = [last['range'][0], max(last['range'][1], m['range'][1])]
+            last['main'] = last.get('main') or m.get('main')
+            continue
+        merged.append(dict(m))
+    # Too many or too long: keep the point's own moment (and a contradiction's pair) and the ones nearest to it.
+    while len(merged) > 1 and (len(merged) > MAX_CLIPS or sum(m['range'][1] - m['range'][0] for m in merged) > max_time):
+        far = max((m for m in merged if not m.get('main')), key=lambda m: abs(m['at'] - t))
+        merged.remove(far)
+    # A moment that is itself longer than what is left (a long exchange) is cut short: it keeps its start.
+    used, out = 0.0, []
+    for m in merged:
+        a, b = m['range']
+        b = min(b, a + max(8.0, max_time - used - 8.0 * (len(merged) - len(out) - 1)))
+        used += b - a
+        out.append({'range': [a, round(b, 3)], 'at': m['at'] if len(merged) > 1 else None})
+    return out
 
 
 def _segs(p):
@@ -378,12 +453,20 @@ def find_plan(run_id, iid, lang):
     return None, None
 
 
+def ids_of(key):
+    """A short's key: one point id ("1.0"), or several joined with "+" for a short made of several points."""
+    return [x for x in str(key).split('+') if x]
+
+
 def make(run_id, iid, force=False, lang=None):
-    """The point as a short in one language, in the render queue. A point already made returns its short unless
-    `force`; one taken out of the queue before it rendered goes back in."""
-    run, rep, it = report_item(run_id, iid)
+    """The point (or several points, joined with "+") as one short in one language, in the render queue. A short
+    already made returns as it is unless `force`; one taken out of the queue before it rendered goes back in."""
+    ids = ids_of(iid)
+    key = '+'.join(ids)
+    found = [report_item(run_id, x) for x in ids]
+    run, rep = found[0][0], found[0][1]
     lang = _lang(run, lang)
-    v0, p0 = find_plan(run_id, iid, lang)
+    v0, p0 = find_plan(run_id, key, lang)
     if p0 and not force:
         if not p0.get('renders') and not p0.get('queue'):
             shorts.save_plan(v0['id'], p0['id'], queue={'state': 'waiting', 'error': '', 'at': time.time()})
@@ -391,8 +474,13 @@ def make(run_id, iid, force=False, lang=None):
         return v0, p0, False
     opts = defaults()
     v, rec = video_for(run)
-    segs = segments(run, it, rec, opts, v['duration'] or rec.get('duration') or 0)
-    start, end = segs[0]['range'][0], segs[-1]['range'][1]
+    duration = v['duration'] or rec.get('duration') or 0
+    # Several points share one Short's three minutes: each one's clips get a share of the time.
+    budget = MAX_CLIP_TIME if len(ids) == 1 else max(15.0, 100.0 / len(ids))
+    groups = [{'itemId': x, 'tag': it.get('tag') or '', 'speaker': it.get('speaker') or '',
+               'segments': segments(run, it, rec, opts, duration, budget)} for x, (_, _, it) in zip(ids, found)]
+    segs = [sg for g in groups for sg in g['segments']]
+    start, end = min(sg['range'][0] for sg in segs), max(sg['range'][1] for sg in segs)
     if p0:
         for x in p0.get('renders') or []:
             if x['url'].startswith('/media/shorts/'):
@@ -401,13 +489,17 @@ def make(run_id, iid, force=False, lang=None):
         v = db.get_video(v['id'])
     lines = ((db.get_video(v['id'], full=True).get('transcript') or {}).get('lines')) or []
     idx = [i for i, l in enumerate(lines) if start - 0.5 <= float(l['t']) < end] or [0]
+    it0 = found[0][2]
+    title = (_clean(it0.get('headline')) or rep.get('title') or 'Report short')[:80] + (f' (+{len(ids) - 1})' if len(ids) > 1 else '')
     pid = int(time.time() * 1000)
-    plan = {'id': pid, 'title': (_clean(it.get('headline')) or rep.get('title') or 'Report short')[:90], 'hook': '', 'idea': it.get('tag') or '',
+    plan = {'id': pid, 'title': title, 'hook': '', 'idea': it0.get('tag') or '',
             'span': [idx[0], idx[-1]], 'keep': [[idx[0], idx[-1]]], 'virality': shorts._clean_virality({}), 'sfx': [],
             'layout': shorts.default_layout((rec.get('lang') or ''), ''), 'renders': [], 'thumbPrompt': '', 'subs': {}, 'edited': True,
-            'at': time.time(), 'length': round(sum(x['range'][1] - x['range'][0] for x in segs), 2), 'range': [start, end], 'segments': segs,
-            'report': {'runId': int(run_id), 'itemId': str(iid), 'tag': it.get('tag') or '', 'speaker': it.get('speaker') or '',
-                       'language': native(run), 'lang': lang, 'recordId': rec['id'], 'opts': opts},
+            'at': time.time(), 'length': round(sum(x['range'][1] - x['range'][0] for x in segs), 2), 'range': [start, end],
+            'segments': segs, 'groups': groups,
+            'report': {'runId': int(run_id), 'itemId': key, 'itemIds': ids, 'tag': groups[0]['tag'], 'speaker': groups[0]['speaker'],
+                       'language': native(run), 'lang': lang, 'recordId': rec['id'], 'opts': opts,
+                       'thumb': thumb_state(run_id, key, lang).get('url') or ''},
             'queue': {'state': 'waiting', 'error': '', 'at': time.time()}}
     db.update_video(v['id'], plans=[plan] + db.get_video(v['id'])['plans'])
     return db.get_video(v['id']), plan, True
@@ -431,9 +523,12 @@ def status(run_id):
 def _stage_voice(v, pid, progress):
     p = shorts.get_plan(v, pid)
     r = p['report']
-    progress('Writing the voice-over')
-    vo = voice(r['runId'], r['itemId'], r.get('opts'), r.get('lang') or r.get('language'))
-    shorts.save_plan(v['id'], pid, report={**r, 'voice': vo})
+    ids = r.get('itemIds') or [r['itemId']]
+    voices = []
+    for n, x in enumerate(ids, 1):
+        progress('Writing the voice-over' + (f' {n} of {len(ids)}' if len(ids) > 1 else ''))
+        voices.append(voice(r['runId'], x, r.get('opts'), r.get('lang') or r.get('language')))
+    shorts.save_plan(v['id'], pid, report={**r, 'voice': voices[0], 'voices': voices})
 
 
 def _cached(lst, rng):
@@ -513,6 +608,142 @@ async def work(vid, pid):
             return
     shorts.set_queue(vid, pid, 'done')
     await videos.publish(vid)
+
+
+# ── the thumbnail (made before the render; it opens the short for its first 3 s) ──
+
+THUMBS = MEDIA / 'thumbs'
+THUMB_HOLD = 3.0
+
+
+def _media(url):
+    return MEDIA / url[len('/media/'):] if str(url or '').startswith('/media/') else None
+
+
+def frames(run_id):
+    """Every picture the report already carries (each point's frame and the cover): the speaker photos to send."""
+    rep = json.loads(db.get_run(int(run_id))['result'])
+    urls = [it.get('image') for s in rep.get('sections') or [] for it in s.get('items') or []] + [rep.get('cover')]
+    return [u for u in dict.fromkeys(urls) if u and _media(u) and _media(u).exists()]
+
+
+def _item_frame(run_id, iid):
+    """The point's own frame; a point without one gets a frame grabbed from the video at its time."""
+    run, rep, it = report_item(run_id, iid)
+    if it.get('image') and _media(it['image']) and _media(it['image']).exists():
+        return it['image']
+    rec = db.get_record(run['record_id']) or {}
+    src = _media(rec.get('video'))
+    t = _secs(it.get('t'))
+    if not (src and src.exists() and t is not None):
+        return (frames(run_id) or [''])[0]
+    out = MEDIA / 'frames' / f'rs{run_id}-{str(iid).replace(".", "_")}.jpg'
+    if not out.exists():
+        out.parent.mkdir(parents=True, exist_ok=True)
+        subprocess.run([tool('ffmpeg'), '-y', '-v', 'error', '-ss', f'{t + 1:.2f}', '-i', str(src), '-frames:v', '1', '-q:v', '3', str(out)],
+                       capture_output=True, creationflags=NO_WINDOW)
+    return f'/media/frames/{out.name}' if out.exists() else ''
+
+
+def thumb_state(run_id, iid, lang=None):
+    ids = ids_of(iid)
+    run = [report_item(run_id, x) for x in ids][0][0]
+    lang = _lang(run, lang)
+    key = '+'.join(ids)
+    s = _scripts(run_id).get(f'thumb:{key}|{lang}') or {}
+    url = s.get('url') if s.get('url') and _media(s['url']) and _media(s['url']).exists() else ''
+    picks = _photos(s.get('picks') or ([s['ref']] if s.get('ref') else [])) or [x for x in (_item_frame(run_id, i) for i in ids) if x][:3]
+    return {'lang': lang, 'prompt': s.get('prompt') or '', 'picks': picks, 'url': url, 'refs': frames(run_id)}
+
+
+def _photos(urls):
+    """The picked photos that still exist, in order, at most 6 (what the image model is sent)."""
+    return [u for u in dict.fromkeys(urls or []) if isinstance(u, str) and _media(u) and _media(u).exists()][:6]
+
+
+def save_thumb(run_id, iid, lang, **fields):
+    iid = '+'.join(ids_of(iid))
+    run, _, _ = report_item(run_id, ids_of(iid)[0])
+    lang = _lang(run, lang)
+    s = _scripts(run_id)
+    key = f'thumb:{iid}|{lang}'
+    s[key] = {**(s.get(key) or {}), **{k: v for k, v in fields.items() if v is not None}}
+    db.set_setting(f'rs:{run_id}', s)
+    return thumb_state(run_id, iid, lang)
+
+
+def _palette(path, n=5):
+    from PIL import Image
+    im = Image.open(path).convert('RGB').resize((160, 90))
+    q = im.quantize(colors=n, method=Image.Quantize.MEDIANCUT)
+    pal = q.getpalette()[:n * 3]
+    counts = sorted(q.getcolors(), reverse=True)
+    return ['#%02X%02X%02X' % tuple(pal[i * 3:i * 3 + 3]) for _, i in counts]
+
+
+def draft_thumb(run_id, iid, lang=None, picks=None):
+    """Gemini writes the thumbnail prompt from the point(s): what the idea is and how to show it, vertical, dramatic light
+    in the video's own colours, and a title carrying the speaker's name. Kept, and editable before it is drawn."""
+    ids = ids_of(iid)
+    run, rep, it = report_item(run_id, ids[0])
+    lang = _lang(run, lang)
+    picks = _photos(picks) or thumb_state(run_id, iid, lang)['picks']
+    colours = ', '.join(_palette(_media(picks[0]))) if picks else 'the video\'s own colours'
+    speaker = it.get('speaker') or 'the speaker'
+    points = []
+    for x in ids:
+        sc = script(run_id, x, lang, make=True)
+        points.append(f'verdict "{report_item(run_id, x)[2].get("tag") or ""}"; headline "{sc["heading"]}"; analysis "{sc["body"][:1200 // len(ids)]}"')
+    raw = shorts._ask(
+        'You write prompts for an image model that makes vertical 9:16 YouTube Shorts thumbnails for a fact-checking channel. '
+        + ('The point being made: ' + points[0] + '. ' if len(points) == 1 else
+           f'The Short covers {len(points)} points, and the thumbnail must sum them up in one idea: ' + ' | '.join(points) + '. ') +
+        f'The person is {speaker}; {len(picks) or 1} photo(s) from the video are attached to the image model (use them for his '
+        'likeness, which must stay recognisable, and for the setting and colours). '
+        f'Write ONE prompt (English, 90-150 words) that says: the idea in one sentence (what the thumbnail must make a viewer feel or '
+        f'understand), then how: composition with {speaker} large in the frame, an expression and gesture that fit the verdict, one '
+        f'simple visual metaphor for the point, vertical 9:16, dramatic cinematic lighting with strong contrast built from the video\'s '
+        f'colour palette ({colours}). It must render a short bold title of at most 7 words in {lang} that includes the name '
+        f'"{speaker}", placed in the upper third, large and readable on a phone, and no other text, logos or watermarks. '
+        'Respond ONLY with JSON {"prompt":"..."}.', 0.6)
+    prompt = ' '.join(str(raw.get('prompt') or '').split())
+    if not prompt:
+        raise ReportShortError('Gemini wrote no thumbnail prompt.')
+    return save_thumb(run_id, iid, lang, prompt=prompt, picks=picks)
+
+
+def make_thumb(run_id, iid, lang=None, prompt=None, picks=None):
+    """Draws the thumbnail with Gemini from the prompt and every picked photo, 9:16."""
+    from google.genai import types
+    from PIL import Image
+    import io
+    st = save_thumb(run_id, iid, lang, prompt=prompt, picks=_photos(picks) or None)
+    if not st['prompt']:
+        raise ReportShortError('Write the thumbnail prompt first.')
+    if not st['picks']:
+        raise ReportShortError('Pick at least one photo of the speaker.')
+    photos = [types.Part.from_bytes(data=_media(u).read_bytes(), mime_type='image/jpeg') for u in st['picks']]
+    client = analysis.gemini_client()
+    err = 'no picture came back'
+    for _ in range(2):
+        try:
+            r = client.models.generate_content(
+                model=shorts.IMAGE_MODEL,
+                contents=[*photos, st['prompt']],
+                config=types.GenerateContentConfig(response_modalities=['IMAGE'], image_config=types.ImageConfig(aspect_ratio='9:16')))
+            parts = r.candidates[0].content.parts if r.candidates and r.candidates[0].content else None
+            data = next((x.inline_data.data for x in parts or [] if x.inline_data and x.inline_data.data), None)
+            if data:
+                THUMBS.mkdir(parents=True, exist_ok=True)
+                f = THUMBS / f'r{run_id}-{str(iid).replace(".", "_").replace("+", "-")[:40]}-{st["lang"][:2].lower()}-{time.time_ns()}.jpg'
+                Image.open(io.BytesIO(data)).convert('RGB').save(f, 'JPEG', quality=92)
+                old = _media(st.get('url'))
+                if old and old.exists():
+                    old.unlink(missing_ok=True)
+                return save_thumb(run_id, iid, st['lang'], url=f'/media/thumbs/{f.name}')
+        except Exception as e:
+            err = str(e)
+    raise ReportShortError(f'Gemini drew no thumbnail: {err[:200]}')
 
 
 # ── render ────────────────────────────────────────────────────────────────────
@@ -724,22 +955,27 @@ def _stat(p):
 
 
 TITLE_HOLD = 2.6    # the blackout carrying a contradiction's title
-GAP_HOLD = 0.8      # the plain blackout before the analysis
+FADE = 0.45         # every part fades in from and out to black
+
+
+def _groups(p):
+    """The short's points in play order, each with its clips: [{itemId, tag, speaker, segments}]."""
+    r = p['report']
+    return p.get('groups') or [{'itemId': r['itemId'], 'tag': r.get('tag') or '', 'speaker': r.get('speaker') or '', 'segments': _segs(p)}]
 
 
 def render(v, pid, progress):
-    """The short as a run of parts joined end to end: each moment of the video (tracked crop, subtitles, and for a
-    contradiction its time), the blackouts between a contradiction's moments, the analysis card, the outro; the
-    score runs under everything but the outro."""
+    """The short as a run of parts joined end to end, every part fading in from and out to black: the thumbnail, then
+    for each point its clips (tracked crop, subtitles, and with several clips each one's time; a contradiction gets a
+    titled blackout after its first clip) and its analysis card, then the outro. The score runs under all but the outro."""
     p = shorts.get_plan(v, pid)
     r = p['report']
     opts = {**DEFAULTS, **(r.get('opts') or {})}
-    vo = r.get('voice')
-    if not vo:
+    groups = _groups(p)
+    voices = r.get('voices') or ([r['voice']] if r.get('voice') else [])
+    if len(voices) != len(groups):
         raise ReportShortError('The voice-over is missing.')
-    voice_f = MEDIA / vo['url'][len('/media/'):]
-    segs = _segs(p)
-    pair = len(segs) > 1
+    voice_fs = [MEDIA / vo['url'][len('/media/'):] for vo in voices]
     rec = db.get_record(r['recordId']) or {}
     src = videos._file(v)
     if opts.get('fullRes'):
@@ -751,19 +987,28 @@ def render(v, pid, progress):
     cw = shorts._even(min(vw, vh * 9 / 16))
     ch = shorts._even(min(vh, cw * 16 / 9))
     cy = int((vh - ch) / 2)
-    paths = [((_cached(p.get('tracks'), sg['range']) or (p.get('track') if len(segs) == 1 else None) or {}).get('path') or []) for sg in segs]
-    subs = [((_cached(p.get('clipSubsList'), sg['range']) or (p.get('clipSubs') if len(segs) == 1 else None) or {}).get('lines')
-             or rec.get('lines') or []) for sg in segs]
+    single = len(groups) == 1 and len(groups[0]['segments']) == 1
+
+    def path_of(sg):
+        hit = _cached(p.get('tracks'), sg['range']) or (p.get('track') if single else None) or {}
+        return hit.get('path') or []
+
+    def lines_of(sg):
+        hit = _cached(p.get('clipSubsList'), sg['range']) or (p.get('clipSubs') if single else None) or {}
+        return hit.get('lines') or rec.get('lines') or []
+
     outro = asset('outros', opts.get('outro'))
     music = asset('music', opts.get('music'))
-    card = LEAD + vo['dur'] + TAIL
+    thumb = _media(r.get('thumb'))
+    thumb = thumb if thumb and thumb.exists() else None
+    cards = [LEAD + vo['dur'] + TAIL for vo in voices]
+    titled = [len(g['segments']) > 1 and is_contradiction(g['tag']) for g in groups]
     odur = _seconds(outro) if outro else 0.0
-    clips = sum(sg['range'][1] - sg['range'][0] for sg in segs)
-    holds = (TITLE_HOLD + GAP_HOLD) if pair else 0.0
-    main = clips + holds + card
+    main = ((THUMB_HOLD if thumb else 0.0) + sum(sg['range'][1] - sg['range'][0] for g in groups for sg in g['segments'])
+            + sum(TITLE_HOLD for t in titled if t) + sum(cards))
     total = main + odur
     if total > shorts.LIMIT:
-        raise ReportShortError(f'This short would run {total:.0f} s: shorten the script or the range (a Short is under 3:00).')
+        raise ReportShortError(f'This short would run {total:.0f} s: pick fewer points or shorten the scripts (a Short is under 3:00).')
 
     work = DATA / 'work' / f'rshort-{v["id"]}-{pid}'
     shutil.rmtree(work, ignore_errors=True)
@@ -772,86 +1017,104 @@ def render(v, pid, progress):
         f = shorts._font_file(stem)
         if f:
             shutil.copy2(f, work / f.name)
-    for i, sg in enumerate(segs):
-        seg_ass(work / f'seg{i}.ass', subs[i], sg['range'][0], sg['range'][1], opts,
-                report_html._clock(sg['at']) if pair and sg.get('at') is not None else '')
-    card_ass(work / 'card.ass', vo, r.get('tag') or '', r.get('speaker') or '', card, opts)
-    if pair:
-        title_ass(work / 'title.ass', r.get('tag') or '', vo.get('heading') or p['title'], TITLE_HOLD, opts)
-    fp = _fingerprint({'src': _stat(src), 'segs': [sg['range'] for sg in segs], 'crop': [cw, ch], 'tracks': paths, 'voice': _stat(voice_f),
+    for gi, g in enumerate(groups):
+        many = len(g['segments']) > 1
+        for si, sg in enumerate(g['segments']):
+            seg_ass(work / f'seg{gi}_{si}.ass', lines_of(sg), sg['range'][0], sg['range'][1], opts,
+                    report_html._clock(sg['at']) if many and sg.get('at') is not None else '')
+        card_ass(work / f'card{gi}.ass', voices[gi], g['tag'], g['speaker'], cards[gi], opts)
+        if titled[gi]:
+            title_ass(work / f'title{gi}.ass', g['tag'], voices[gi].get('heading') or p['title'], TITLE_HOLD, opts)
+    fp = _fingerprint({'src': _stat(src), 'groups': [[sg['range'] for sg in g['segments']] for g in groups], 'crop': [cw, ch],
+                       'tracks': [path_of(sg) for g in groups for sg in g['segments']], 'voices': [_stat(f) for f in voice_fs],
                        'ass': sorted((f.name, f.read_text(encoding='utf-8')) for f in work.glob('*.ass')),
-                       'outro': _stat(outro), 'music': _stat(music), 'opts': opts, 'v': 2})
+                       'outro': _stat(outro), 'music': _stat(music), 'thumb': _stat(thumb), 'opts': opts, 'v': 4})
     same = next((x for x in p.get('renders') or [] if x.get('hash') == fp and (MEDIA / x['url'][len('/media/'):]).exists()), None)
     if same:
         shutil.rmtree(work, ignore_errors=True)
         raise ReportShortError(f'Already rendered exactly like this on {time.strftime("%d %b %H:%M", time.localtime(same["at"]))}.')
 
     progress('Rendering the report short')
-    last = segs[-1]['range']
-    still = work / 'last.png'
-    subprocess.run([tool('ffmpeg'), '-y', '-v', 'error', '-ss', f'{max(0.0, last[1] - 0.08):.3f}', '-i', str(src), '-frames:v', '1', str(still)],
-                   check=True, capture_output=True, creationflags=NO_WINDOW)
     norm = 'aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo'
-    inputs, g, parts = [], [], []
+    inputs, g_, parts = [], [], []
 
     def add(*args):
         inputs.extend(args)
         return sum(1 for x in inputs if x == '-i') - 1
 
-    def blackout(name, dur, ass=''):
+    def blackout(dur, ass):
         k = len(parts)
-        g.append(f'color=c=black:s={W}x{H}:r=30:d={dur:.3f},format=yuv420p' + (f',ass=filename={ass}:fontsdir=.:shaping=complex' if ass else '') + f'[v{k}]')
-        g.append(f'anullsrc=r=48000:cl=stereo,atrim=duration={dur:.3f}[a{k}]')
-        parts.append(name)
+        g_.append(f'color=c=black:s={W}x{H}:r=30:d={dur:.3f},format=yuv420p,ass=filename={ass}:fontsdir=.:shaping=complex[v{k}]')
+        g_.append(f'anullsrc=r=48000:cl=stereo,atrim=duration={dur:.3f}[a{k}]')
+        parts.append('blackout')
 
-    for i, sg in enumerate(segs):
-        s0, s1 = sg['range']
-        sd = s1 - s0
-        k = add('-ss', f'{s0:.3f}', '-t', f'{sd:.3f}', '-i', str(src))
+    if thumb:
+        k = add('-loop', '1', '-framerate', '30', '-t', f'{THUMB_HOLD:.3f}', '-i', str(thumb))
+        g_.append(f'[{k}:v]split[tb][tf];[tb]scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},gblur=sigma=30[tbg];'
+                  f'[tf]scale={W}:{H}:force_original_aspect_ratio=decrease[tfg];[tbg][tfg]overlay=(W-w)/2:(H-h)/2,setsar=1,fps=30,format=yuv420p,'
+                  f'fade=t=out:st={THUMB_HOLD - FADE:.3f}:d={FADE:.3f}[v0]')
+        g_.append(f'anullsrc=r=48000:cl=stereo,atrim=duration={THUMB_HOLD:.3f}[a0]')
+        parts.append('thumb')
+    for gi, g in enumerate(groups):
+        for si, sg in enumerate(g['segments']):
+            s0, s1 = sg['range']
+            sd = s1 - s0
+            k = add('-ss', f'{s0:.3f}', '-t', f'{sd:.3f}', '-i', str(src))
+            n = len(parts)
+            g_.append(f"[{k}:v]crop=w={cw}:h={ch}:x='{facetrack.crop_x_expr(path_of(sg), vw, cw)}':y={cy},scale={W}:{H},setsar=1,fps=30,"
+                      f"format=yuv420p,ass=filename=seg{gi}_{si}.ass:fontsdir=.:shaping=complex,"
+                      f"fade=t=in:d={FADE:.3f},fade=t=out:st={max(0.0, sd - FADE):.3f}:d={FADE:.3f}[v{n}]")
+            g_.append(f'[{k}:a]{norm},afade=t=in:d=0.12,afade=t=out:st={max(0.0, sd - 0.35):.3f}:d=0.35[a{n}]')
+            parts.append('clip')
+            if titled[gi] and si == 0:
+                blackout(TITLE_HOLD, f'title{gi}.ass')
+        last = g['segments'][-1]['range']
+        still = work / f'last{gi}.png'
+        subprocess.run([tool('ffmpeg'), '-y', '-v', 'error', '-ss', f'{max(0.0, last[1] - 0.08):.3f}', '-i', str(src), '-frames:v', '1', str(still)],
+                       check=True, capture_output=True, creationflags=NO_WINDOW)
+        card = cards[gi]
+        k = add('-loop', '1', '-framerate', '30', '-t', f'{card:.3f}', '-i', str(still))
+        kv = add('-i', str(voice_fs[gi]))
         n = len(parts)
-        g.append(f"[{k}:v]crop=w={cw}:h={ch}:x='{facetrack.crop_x_expr(paths[i], vw, cw)}':y={cy},scale={W}:{H},setsar=1,fps=30,format=yuv420p,"
-                 f"ass=filename=seg{i}.ass:fontsdir=.:shaping=complex[v{n}]")
-        g.append(f'[{k}:a]{norm},afade=t=in:d=0.12,afade=t=out:st={max(0.0, sd - 0.35):.3f}:d=0.35[a{n}]')
-        parts.append(f'seg{i}')
-        if pair:
-            blackout('title' if i == 0 else 'gap', TITLE_HOLD if i == 0 else GAP_HOLD, 'title.ass' if i == 0 else '')
-    k = add('-loop', '1', '-framerate', '30', '-t', f'{card:.3f}', '-i', str(still))
-    kv = add('-i', str(voice_f))
-    n = len(parts)
-    g.append(f'[{k}:v]crop={cw}:{ch}:{int(facetrack.left_at(paths[-1], last[1] - last[0], vw, cw))}:{cy},scale={W}:{H},setsar=1,gblur=sigma=30,'
-             f'eq=brightness=-0.30:saturation=0.7,fps=30,format=yuv420p,ass=filename=card.ass:fontsdir=.:shaping=complex,fade=t=in:d=0.3[v{n}]')
-    g.append(f'[{kv}:a]{norm},adelay={int(LEAD * 1000)}:all=1,apad=whole_dur={card:.3f},atrim=duration={card:.3f}[a{n}]')
-    parts.append('card')
+        g_.append(f'[{k}:v]crop={cw}:{ch}:{int(facetrack.left_at(path_of(g["segments"][-1]), last[1] - last[0], vw, cw))}:{cy},scale={W}:{H},'
+                  f'setsar=1,gblur=sigma=30,eq=brightness=-0.30:saturation=0.7,fps=30,format=yuv420p,ass=filename=card{gi}.ass:fontsdir=.:'
+                  f'shaping=complex,fade=t=in:d={FADE:.3f},fade=t=out:st={card - FADE:.3f}:d={FADE:.3f}[v{n}]')
+        g_.append(f'[{kv}:a]{norm},adelay={int(LEAD * 1000)}:all=1,apad=whole_dur={card:.3f},atrim=duration={card:.3f}[a{n}]')
+        parts.append('card')
     if outro:
         k = add('-i', str(outro))
         n = len(parts)
-        g.append(f'[{k}:v]split[ob][of];[ob]scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},gblur=sigma=30,'
-                 f'eq=brightness=-0.15[obg];[of]scale={W}:{H}:force_original_aspect_ratio=decrease[ofg];'
-                 f'[obg][ofg]overlay=(W-w)/2:(H-h)/2,setsar=1,fps=30,format=yuv420p[v{n}]')
-        g.append(f'[{k}:a]{norm},apad=whole_dur={odur:.3f},atrim=duration={odur:.3f}[a{n}]' if _has_audio(outro)
-                 else f'anullsrc=r=48000:cl=stereo,atrim=duration={odur:.3f}[a{n}]')
+        g_.append(f'[{k}:v]split[ob][of];[ob]scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},gblur=sigma=30,'
+                  f'eq=brightness=-0.15[obg];[of]scale={W}:{H}:force_original_aspect_ratio=decrease[ofg];'
+                  f'[obg][ofg]overlay=(W-w)/2:(H-h)/2,setsar=1,fps=30,format=yuv420p,fade=t=in:d={FADE:.3f}[v{n}]')
+        g_.append(f'[{k}:a]{norm},apad=whole_dur={odur:.3f},atrim=duration={odur:.3f}[a{n}]' if _has_audio(outro)
+                  else f'anullsrc=r=48000:cl=stereo,atrim=duration={odur:.3f}[a{n}]')
         parts.append('outro')
-    g.append(''.join(f'[v{i}][a{i}]' for i in range(len(parts))) + f'concat=n={len(parts)}:v=1:a=1[vc][ac]')
+    g_.append(''.join(f'[v{i}][a{i}]' for i in range(len(parts))) + f'concat=n={len(parts)}:v=1:a=1[vc][ac]')
     amap = '[ac]'
     if music:
         k = add('-stream_loop', '-1', '-i', str(music))
         mdur = main + (odur if opts.get('musicUnderOutro') else 0)
-        g.append(f'[{k}:a]{norm},atrim=duration={mdur:.3f},volume={float(opts["musicGain"]):.1f}dB,afade=t=in:d=0.8,'
-                 f'afade=t=out:st={max(0.0, mdur - 1.5):.3f}:d=1.5,apad=whole_dur={total:.3f}[mus]')
+        g_.append(f'[{k}:a]{norm},atrim=duration={mdur:.3f},volume={float(opts["musicGain"]):.1f}dB,afade=t=in:d=0.8,'
+                  f'afade=t=out:st={max(0.0, mdur - 1.5):.3f}:d=1.5,apad=whole_dur={total:.3f}[mus]')
         if opts.get('duck', True):
-            g.append('[ac]asplit[am][asc];[mus][asc]sidechaincompress=threshold=0.02:ratio=8:attack=20:release=400[md];'
-                     '[am][md]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.95[aout]')
+            g_.append('[ac]asplit[am][asc];[mus][asc]sidechaincompress=threshold=0.02:ratio=8:attack=20:release=400[md];'
+                      '[am][md]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.95[aout]')
         else:
-            g.append('[ac][mus]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.95[aout]')
+            g_.append('[ac][mus]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.95[aout]')
         amap = '[aout]'
-    (work / 'graph.txt').write_text(';\n'.join(g), encoding='utf-8')
+    (work / 'graph.txt').write_text(';\n'.join(g_), encoding='utf-8')
     out_dir = MEDIA / 'shorts'
     out_dir.mkdir(parents=True, exist_ok=True)
     out = out_dir / f'v{v["id"]}-r{pid}-{int(time.time())}.mp4'
     full = bool(opts.get('fullRes'))
+    cover = []
+    if thumb:
+        k = add('-i', str(thumb))
+        cover = ['-map', f'{k}:v', '-c:v:1', 'mjpeg', '-disposition:v:1', 'attached_pic']
     subprocess.run([tool('ffmpeg'), '-y', '-loglevel', 'error', *inputs, '-/filter_complex', 'graph.txt',
-                    '-map', '[vc]', '-map', amap, '-c:v', 'libx264', *(['-preset', 'medium', '-crf', '19'] if full else ['-preset', 'veryfast', '-crf', '21']),
-                    '-pix_fmt', 'yuv420p', '-r', '30', '-c:a', 'aac', '-b:a', '192k', '-movflags', '+faststart', str(out)],
+                    '-map', '[vc]', '-map', amap, *cover, '-c:v:0', 'libx264', *(['-preset', 'medium', '-crf', '19'] if full else ['-preset', 'veryfast', '-crf', '21']),
+                    '-pix_fmt:v:0', 'yuv420p', '-r:v:0', '30', '-c:a', 'aac', '-b:a', '192k', '-movflags', '+faststart', str(out)],
                    check=True, capture_output=True, cwd=str(work), creationflags=NO_WINDOW)
     shutil.rmtree(work, ignore_errors=True)
     p = shorts.get_plan(db.get_video(v['id']), pid)

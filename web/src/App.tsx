@@ -6,6 +6,7 @@ import { AudioOutPicker } from './components/AudioOutPicker';
 import { SlidesPanel } from './components/SlidesPanel';
 import { ReportView, ReportsPanel } from './components/ReportsPanel';
 import { ShortDefaultsPanel, type ShortLang } from './components/ShortDefaultsPanel';
+import { ThumbDialog, type MakeRequest } from './components/ThumbDialog';
 import { getUiSetting, setUiSetting } from './lib/uiSettings';
 import { ClipPanel } from './components/ClipPanel';
 import { Inspector, type InspectorActions, type VideoActions } from './components/Inspector';
@@ -53,6 +54,7 @@ export function App() {
   const [reportId, setReportId] = useState<number | null>(null);
   const [reportItem, setReportItem] = useState<string | null>(null);
   const [reportLang, setReportLang] = useState<ShortLang>('English');
+  const [makeReq, setMakeReq] = useState<MakeRequest | null>(null);
   useEffect(() => {
     setReportItem(null);
     if (reportId) void api<{ usage?: { language?: string } }>(`/api/runs/${reportId}`)
@@ -66,6 +68,8 @@ export function App() {
         if (e.data.lang === 'English' || e.data.lang === 'Malayalam') setReportLang(e.data.lang);
       }
       if (e.data?.type === 'slidebook-preview-short') previewShort(String(e.data.url));
+      if (e.data?.type === 'slidebook-make-short' && (e.data.lang === 'English' || e.data.lang === 'Malayalam'))
+        setMakeReq({ runId: Number(e.data.runId), itemId: String(e.data.itemId), lang: e.data.lang, force: !!e.data.force });
     };
     window.addEventListener('message', onMsg);
     return () => window.removeEventListener('message', onMsg);
@@ -376,12 +380,12 @@ export function App() {
   return (
     <div className="app-body h-full flex flex-col">
       <div className="flex-1 min-h-0 flex">
-        <div className="w-[300px] shrink-0 min-h-0 flex flex-col border-r border-slate-800">
+        <div className={`${leftTab === 'reports' ? 'w-[25vw] min-w-[300px]' : 'w-[300px]'} shrink-0 min-h-0 flex flex-col border-r border-slate-800`}>
           <div className="flex border-b border-slate-800 bg-[#0b0d10]">
             {(['books', 'slides', 'reports'] as const).map(t => (
               <button key={t} onClick={() => setLeftTab(t)} disabled={t === 'slides' && !book}
                 className={`flex-1 py-1.5 text-[11px] font-semibold uppercase tracking-wide disabled:opacity-30 ${leftTab === t ? 'text-white border-b-2 border-sky-500' : 'text-slate-500 hover:text-slate-300'}`}>
-                {t === 'books' ? 'Book' : t === 'slides' ? 'Slides' : 'Reports'}
+                {t === 'books' ? 'Book' : t === 'slides' ? 'Slides' : 'Analytics'}
               </button>
             ))}
           </div>
@@ -478,10 +482,13 @@ export function App() {
           )}
         </div>
         {leftTab === 'reports'
-          ? <div className="w-[360px] shrink-0 border-l border-slate-800 min-h-0"><ShortDefaultsPanel runId={reportId} itemId={reportItem} lang={reportLang} onLang={setReportLang} onPreview={previewShort} /></div>
+          ? <div className="w-[360px] shrink-0 border-l border-slate-800 min-h-0"><ShortDefaultsPanel runId={reportId} itemId={reportItem} lang={reportLang} onLang={setReportLang} onPreview={previewShort}
+              onMake={(itemId, lang, force) => reportId && setMakeReq({ runId: reportId, itemId, lang, force })} /></div>
           : <Inspector book={book} page={page} state={slideState} onState={setSlideState} a={actions} hasVideo={hasVideo}
               stage={book?.source?.video && canvasMode === 'edit' ? stageSel : 'slide'} va={videoActions} fetching={fetching === book?.id} />}
       </div>
+      {makeReq && <ThumbDialog req={makeReq} onClose={() => setMakeReq(null)}
+        onStarted={() => document.querySelectorAll('iframe').forEach(f => f.contentWindow?.postMessage({ type: 'slidebook-report-refresh' }, '*'))} />}
       {settingsOpen && <SettingsDialog onClose={() => setSettingsOpen(false)} onSaved={setSettings} bot={botStatus} onBot={() => setBotOpen(true)} />}
       {botOpen && <BotDialog status={botStatus} onClose={() => { setBotOpen(false); setBotDismissed(botKey); }} />}
       {confirmDel && book && (

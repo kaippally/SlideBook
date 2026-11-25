@@ -167,6 +167,12 @@ ANALYSIS_SCHEMA = {
 }
 
 
+NOT_PROGRAMME = ('- SKIP WHAT IS NOT THE PROGRAMME. Many videos open with a hook or a "coming up" preview: a montage of clips from '
+                 'later in the video. Some also carry channel promos, sponsor reads or ads. Never analyse those stretches and never cite a '
+                 'time inside them: when a moment appears both in a preview and in the programme itself, use the time where it really '
+                 'happens in the programme.')
+
+
 def _secs(v):
     import analysis
     s = analysis._secs(v)
@@ -194,7 +200,8 @@ Rules:
 - Every "t" is the [HH:MM:SS] of the record line where the item happens (for an exchange: where the question is asked); "tEnd" is the line where it ends.
 - WHO SAID IT. The record's speaker labels come from automatic transcription: they can be generic ("Speaker 1"), and they can be WRONG — one label may cover two different people, or one person may move between labels. Work out who is actually speaking from the content: introductions, the moderator naming people, the positions argued, the video title. Write real names (as in the title or as introduced; "Moderator" if unnamed) in every speaker, asker and answerer field, and attribute every claim, fallacy, exchange and contradiction to the person who actually said it — never just to the label. Use exactly the same spelling of a name everywhere.
 - "speakers": list each transcript label that is consistently one real person, with that name. Leave out a label that mixes people.
-- At most {max_claims} claims — the ones that matter to the argument. Leave any list you were not asked for empty, and "moderation" null unless asked.'''
+- At most {max_claims} claims — the ones that matter to the argument. Leave any list you were not asked for empty, and "moderation" null unless asked.
+{NOT_PROGRAMME}'''
     parts = [_header(rec), 'RECORD:', record_text(rec)]
     if base:
         parts += [f'YOUR PREVIOUS ANALYSIS (version {base["version"]}):', base['result'],
@@ -279,6 +286,7 @@ Rules:
 - "t" is the [HH:MM:SS] of the record line a point refers to.
 - Any time you mention inside the text (summary, intro, item text, conclusion) is written exactly as HH:MM:SS (e.g. 00:57:01, never 57:01 or "57 minutes in") — each one becomes a link to that moment of the video.
 - Set "frame": true on at most 6 points where a still from the video at that moment adds context; the frames are taken from the video for you.
+{NOT_PROGRAMME}
 - Follow the LANGUAGE rules given at the end for every field. Plain text in every field — no Markdown.'''
     # The record (and analysis) come first and the language last, so the second report of a pair reads
     # the record from the prompt cache instead of paying for it again.

@@ -37,8 +37,10 @@ function Row({ label, children }: { label: string; children: React.ReactNode }) 
   return <label className="flex items-center gap-2 text-[11px] text-slate-400"><span className="w-20 shrink-0">{label}</span>{children}</label>;
 }
 
-export function ShortDefaultsPanel({ runId, itemId, lang, onLang, onPreview }: {
+export function ShortDefaultsPanel({ runId, itemId, lang, onLang, onPreview, onMake }: {
   runId: number | null; itemId: string | null; lang: ShortLang; onLang: (l: ShortLang) => void; onPreview: (url: string) => void;
+  /** Opens the thumbnail dialog, which queues the short when it is done. */
+  onMake: (itemId: string, lang: ShortLang, force: boolean) => void;
 }) {
   const videos = useVideos();
   const [d, setD] = useState<ShortDefaults | null>(null);
@@ -109,8 +111,7 @@ export function ShortDefaultsPanel({ runId, itemId, lang, onLang, onPreview }: {
   const make = async (force: boolean) => {
     if (!runId || !itemId) return;
     if (dirty) await saveScript();
-    const r = await attempt(api<{ made: boolean }>(`/api/runs/${runId}/items/${itemId}/short`, { method: 'POST', json: { force, lang } }), 'Make short');
-    if (r) { notify(r.made ? 'Queued: the short is being made' : 'This point already has a short (Remake makes a new one)'); refreshReport(); }
+    onMake(itemId, lang, force);
   };
 
   const makeAll = async () => {

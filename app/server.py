@@ -665,12 +665,17 @@ async def reports_list(_):
     """Every saved report, newest first, with the transcript it was written from."""
     out = []
     for rec in db.list_records():
+        lib = db.video_by_url(rec['url'])
+        thumb = f'/media/{lib["thumb"]}' if lib and lib.get('thumb') else ''
         for run in db.list_runs(rec['vkey'], 'report'):
             try:
-                title = json.loads(run['result']).get('title', '')
+                result = json.loads(run['result'])
             except ValueError:
-                title = ''
-            out.append({'id': run['id'], 'version': run['version'], 'request': run['prompt'], 'title': title, 'createdAt': run['created_at'],
+                result = {}
+            title = result.get('title', '')
+            # The original video's picture: the report's own cover frame, else the Videos library thumbnail.
+            cover = result.get('cover') if str(result.get('cover') or '').startswith('/media/') else thumb
+            out.append({'id': run['id'], 'version': run['version'], 'request': run['prompt'], 'title': title, 'createdAt': run['created_at'], 'cover': cover,
                         'language': (run.get('usage') or {}).get('language', ''),
                         'recordId': rec['id'], 'recordTitle': rec['title'], 'url': rec['url']})
     return ok(sorted(out, key=lambda x: -x['createdAt']))
@@ -873,6 +878,33 @@ async def report_item_script_put(req, rs):
 async def report_item_voice(req, rs):
     lang = ((await req.json()) if req.can_read_body else {}).get('lang')
     return ok(await asyncio.to_thread(rs.voice, req.match_info['id'], req.match_info['iid'], None, lang))
+
+
+@routes.get('/api/runs/{id}/items/{iid}/thumb')
+@_rs_bad
+async def report_item_thumb(req, rs):
+    return ok(await asyncio.to_thread(rs.thumb_state, req.match_info['id'], req.match_info['iid'], req.query.get('lang')))
+
+
+@routes.put('/api/runs/{id}/items/{iid}/thumb')
+@_rs_bad
+async def report_item_thumb_put(req, rs):
+    body = await req.json()
+    return ok(rs.save_thumb(req.match_info['id'], req.match_info['iid'], body.get('lang'), prompt=body.get('prompt'), picks=body.get('picks')))
+
+
+@routes.post('/api/runs/{id}/items/{iid}/thumb/draft')
+@_rs_bad
+async def report_item_thumb_draft(req, rs):
+    body = (await req.json()) if req.can_read_body else {}
+    return ok(await asyncio.to_thread(rs.draft_thumb, req.match_info['id'], req.match_info['iid'], body.get('lang'), body.get('picks')))
+
+
+@routes.post('/api/runs/{id}/items/{iid}/thumb')
+@_rs_bad
+async def report_item_thumb_make(req, rs):
+    body = (await req.json()) if req.can_read_body else {}
+    return ok(await asyncio.to_thread(rs.make_thumb, req.match_info['id'], req.match_info['iid'], body.get('lang'), body.get('prompt'), body.get('picks')))
 
 
 @routes.post('/api/videos/play')
