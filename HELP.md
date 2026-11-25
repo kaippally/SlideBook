@@ -138,7 +138,7 @@ Every link sent by Telegram lands here, and you can paste one in.
 1. Pick a transcript, write how the report should be made (or leave it empty for your saved preferences) and press **Write reports (English + മലയാളം)**. It takes 3–6 minutes.
 2. Click a report to read it on the canvas. Every time is a link to YouTube at that moment.
 3. **Telegram** on a report sends it to you as a phone PDF.
-4. **Make Video Short** under a point turns that moment into a finished vertical Short with nothing else to press:
+4. **Make English short** and **Make മലയാളം short** under a point each turn that moment into a finished vertical Short with nothing else to press. A point from a report in the other language is translated first. A **CONTRADICTION** point plays both statements, each with its time shown, separated by a blackout carrying the contradiction's title, before the analysis. Every short has these parts:
    - the clip runs from 2 s before to 2 s after the point, with the speaker kept in the middle of the frame and subtitles below;
    - then the analysis is read by an AI voice over a dark, blurred still of the speaker, each word lighting up as it is spoken while the text scrolls;
    - then the outro plays. The background score runs underneath and drops under speech.
