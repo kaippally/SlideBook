@@ -31,17 +31,22 @@ export function applySink(el: HTMLMediaElement) {
 
 export interface AudioOutput { id: string; label: string }
 
-/** The output devices. Their names are hidden until the page has been allowed a microphone once, so
- *  it asks for one, opens nothing and closes it again; refused, the devices are numbered instead. */
+/** The output devices, numbered when the browser keeps their names hidden. Never asks for anything: SlideBook has
+ *  no use for a microphone, and asking for one on every start only to read the speaker names was a prompt too many. */
 export async function listAudioOutputs(): Promise<AudioOutput[]> {
-  const outs = async () => (await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind === 'audiooutput');
-  let ds = await outs();
-  if (ds.every(d => !d.label)) {
-    try {
-      const s = await navigator.mediaDevices.getUserMedia({ audio: true });
-      s.getTracks().forEach(t => t.stop());
-      ds = await outs();
-    } catch { /* no permission: numbered */ }
-  }
-  return ds.filter(d => d.deviceId !== 'communications').map((d, i) => ({ id: d.deviceId === 'default' ? '' : d.deviceId, label: d.label || `Output ${i + 1}` }));
+  const ds = (await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind === 'audiooutput' && d.deviceId !== 'communications');
+  return ds.map((d, i) => ({ id: d.deviceId === 'default' ? '' : d.deviceId, label: d.label || `Output ${i + 1}` }));
+}
+
+/** Whether the names are hidden (then the picker offers to show them). */
+export const namesHidden = (outs: AudioOutput[]) => outs.some(o => o.id && /^Output \d+$/.test(o.label));
+
+/** Only when the operator asks for the names: the browser reveals them once a page has opened a microphone,
+ *  so one is opened and closed at once. Nothing is recorded. */
+export async function revealOutputNames(): Promise<AudioOutput[]> {
+  try {
+    const s = await navigator.mediaDevices.getUserMedia({ audio: true });
+    s.getTracks().forEach(t => t.stop());
+  } catch { /* refused: they stay numbered */ }
+  return listAudioOutputs();
 }
