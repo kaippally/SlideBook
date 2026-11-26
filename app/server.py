@@ -913,6 +913,49 @@ async def report_item_thumb_make(req, rs):
     return ok(await asyncio.to_thread(rs.make_thumb, req.match_info['id'], req.match_info['iid'], body.get('lang'), body.get('prompt'), body.get('picks')))
 
 
+@routes.get('/api/youtube/videos')
+@_rs_bad
+async def youtube_videos(req, rs):
+    return ok(await asyncio.to_thread(rs.youtube_videos, req.query.get('pageToken')))
+
+
+@routes.get('/api/publish-prefs')
+@_rs_bad
+async def publish_prefs(_, rs):
+    return ok(rs.publish_prefs())
+
+
+@routes.post('/api/videos/{id}/plans/{pid}/publish')
+@_rs_bad
+async def short_publish(req, rs):
+    b = await req.json()
+    out = await asyncio.to_thread(rs.publish, int(req.match_info['id']), int(req.match_info['pid']), str(b.get('privacy') or ''),
+                                  str(b.get('publishAt') or ''), bool(b.get('confirmed')))
+    await videos.publish(int(req.match_info['id']))
+    return ok(out)
+
+
+@routes.get('/api/videos/{id}/plans/{pid}/publish')
+@_rs_bad
+async def short_publish_status(req, rs):
+    return ok(await asyncio.to_thread(rs.publish_status, int(req.match_info['id']), int(req.match_info['pid'])))
+
+
+@routes.get('/api/short-inserts')
+@_rs_bad
+async def short_inserts(_, rs):
+    return ok(sorted(rs.inserts().values(), key=lambda x: -x.get('at', 0)))
+
+
+@routes.post('/api/short-inserts')
+@_rs_bad
+async def short_inserts_add(req, rs):
+    reader = await req.multipart()
+    part = await reader.next()
+    data = await part.read(decode=False)
+    return ok(await asyncio.to_thread(rs.add_insert, part.filename, bytes(data)))
+
+
 @routes.get('/api/runs/{id}/selection')
 @_rs_bad
 async def report_selection(req, rs):

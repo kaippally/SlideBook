@@ -454,7 +454,7 @@ export function VideoBrowser() {
   return (
     <div className="h-screen grid bg-[#0b0e13] text-slate-200"
       style={shortsMode
-        ? { gridTemplateColumns: `${libW}px auto minmax(0,1fr) 380px`, gridTemplateRows: 'minmax(0,1fr)' }
+        ? { gridTemplateColumns: `${libW}px auto minmax(0,1fr) 440px`, gridTemplateRows: 'minmax(0,1fr)' }
         : { gridTemplateColumns: `${libW}px auto minmax(0,1fr)${builder && sel ? ` auto ${rightW}px` : ''}`, gridTemplateRows: `minmax(0,1fr) auto ${bottomH}px` }}>
       {/* Library */}
       <aside className="flex flex-col min-h-0 border-r border-slate-800">
@@ -567,7 +567,7 @@ export function VideoBrowser() {
       {!shortsMode && builder && sel && <Splitter dir="col" size={rightW} onSize={setRightW} onReset={resetRightW} sign={-1} />}
       {shortsMode && (
         <aside className="min-h-0 border-l border-slate-800 bg-[#0b0d12]">
-          {shortItem ? <PackageWizard key={shortItem.plan.id} videoId={shortItem.video.id} planId={shortItem.plan.id} />
+          {shortItem ? <PackageWizard key={shortItem.plan.id} videoId={shortItem.video.id} planId={shortItem.plan.id} runId={shortItem.plan.report!.runId} itemId={shortItem.plan.report!.itemId} />
             : <p className="p-3 text-[11px] text-slate-500">The title and description of the short you pick appear here.</p>}
         </aside>
       )}

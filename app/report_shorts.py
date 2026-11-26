@@ -11,6 +11,7 @@ import re
 import shutil
 import subprocess
 import time
+from pathlib import Path
 
 import analysis
 import core
@@ -458,16 +459,69 @@ def find_plan(run_id, iid, lang):
     return None, None
 
 
-def ids_of(key):
-    """A short's key: one point id ("1.0"), or several joined with "+" for a short made of several points."""
+def sequence_of(key):
+    """A short's key, in play order: point ids ("1.0") and inserted videos ("v:<id>"), joined with "+"."""
     return [x for x in str(key).split('+') if x]
+
+
+def is_insert(x):
+    return str(x).startswith('v:')
+
+
+def ids_of(key):
+    """The report points of a short's key (the inserted videos left out)."""
+    return [x for x in sequence_of(key) if not is_insert(x)]
+
+
+# ── inserted videos: a vertical clip of the operator's own, placed anywhere among the points ──
+
+INSERTS = SHORT_ASSETS / 'inserts'
+
+
+def inserts():
+    return db.get_setting('shortInserts') or {}
+
+
+def insert(xid):
+    """The inserted video for a "v:<id>" item, or None when its file is gone."""
+    x = inserts().get(str(xid)[2:] if is_insert(xid) else str(xid))
+    return x if x and _exists(x['path']) else None
+
+
+def add_insert(filename, data):
+    from pathlib import Path
+    name = Path(filename or 'video.mp4').name
+    if Path(name).suffix.lower() not in VIDEO_EXT:
+        raise ReportShortError(f'Drop a {", ".join(VIDEO_EXT)} file.')
+    INSERTS.mkdir(parents=True, exist_ok=True)
+    xid = f'{int(time.time() * 1000)}'
+    f = INSERTS / f'{xid}{Path(name).suffix.lower()}'
+    f.write_bytes(data)
+    w, h = shorts._dims(f)
+    dur = _seconds(f)
+    thumb = MEDIA / 'frames' / f'ins-{xid}.jpg'
+    thumb.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run([tool('ffmpeg'), '-y', '-v', 'error', '-ss', f'{min(1.0, dur / 3):.2f}', '-i', str(f), '-frames:v', '1', '-vf', 'scale=320:-2', str(thumb)],
+                   capture_output=True, creationflags=NO_WINDOW)
+    entry = {'id': f'v:{xid}', 'name': Path(name).stem[:80], 'path': str(f), 'dur': round(dur, 2), 'w': w, 'h': h,
+             'thumb': f'/media/frames/{thumb.name}' if thumb.exists() else '', 'at': time.time()}
+    all_ = inserts()
+    all_[xid] = entry
+    db.set_setting('shortInserts', all_)
+    return entry
 
 
 def make(run_id, iid, force=False, lang=None):
     """The point (or several points, joined with "+") as one short in one language, in the render queue. A short
     already made returns as it is unless `force`; one taken out of the queue before it rendered goes back in."""
+    seq = sequence_of(iid)
     ids = ids_of(iid)
-    key = '+'.join(ids)
+    if not ids:
+        raise ReportShortError('Pick at least one point of the report: an inserted video cannot be a short on its own.')
+    missing = [x for x in seq if is_insert(x) and not insert(x)]
+    if missing:
+        raise ReportShortError('An inserted video is no longer on disk: take it out of the collection and add it again.')
+    key = '+'.join(seq)
     found = [report_item(run_id, x) for x in ids]
     run, rep = found[0][0], found[0][1]
     lang = _lang(run, lang)
@@ -482,8 +536,16 @@ def make(run_id, iid, force=False, lang=None):
     duration = v['duration'] or rec.get('duration') or 0
     # Several points share one Short's three minutes: each one's clips get a share of the time.
     budget = MAX_CLIP_TIME if len(ids) == 1 else MULTI_CLIP_TIME
-    groups = [{'itemId': x, 'tag': it.get('tag') or '', 'speaker': it.get('speaker') or '',
-               'segments': segments(run, it, rec, opts, duration, budget)} for x, (_, _, it) in zip(ids, found)]
+    point = {x: it for x, (_, _, it) in zip(ids, found)}
+    groups = []
+    for x in seq:
+        if is_insert(x):
+            ins = insert(x)
+            groups.append({'itemId': x, 'insert': ins['path'], 'dur': ins['dur'], 'name': ins['name'], 'segments': []})
+        else:
+            it = point[x]
+            groups.append({'itemId': x, 'tag': it.get('tag') or '', 'speaker': it.get('speaker') or '',
+                           'segments': segments(run, it, rec, opts, duration, budget)})
     segs = [sg for g in groups for sg in g['segments']]
     start, end = min(sg['range'][0] for sg in segs), max(sg['range'][1] for sg in segs)
     if p0:
@@ -503,7 +565,8 @@ def make(run_id, iid, force=False, lang=None):
             'layout': shorts.default_layout((rec.get('lang') or ''), ''), 'renders': [], 'thumbPrompt': '', 'subs': {}, 'edited': True,
             'at': time.time(), 'length': round(sum(x['range'][1] - x['range'][0] for x in segs), 2), 'range': [start, end],
             'segments': segs, 'groups': groups,
-            'report': {'runId': int(run_id), 'itemId': key, 'itemIds': ids, 'tag': groups[0]['tag'], 'speaker': groups[0]['speaker'],
+            'report': {'runId': int(run_id), 'itemId': key, 'itemIds': ids, 'sequence': seq,
+                       'tag': point[ids[0]].get('tag') or '', 'speaker': point[ids[0]].get('speaker') or '',
                        'language': native(run), 'lang': lang, 'recordId': rec['id'], 'opts': opts,
                        'thumb': thumb_state(run_id, key, lang).get('url') or '',
                        # A remake keeps the title and description already written for this short.
@@ -622,7 +685,7 @@ async def work(vid, pid):
     shorts.set_queue(vid, pid, 'done')
     # The points collected for this short stay saved until it has rendered; now they can go.
     r = shorts.get_plan(db.get_video(vid), pid).get('report') or {}
-    if len(r.get('itemIds') or []) > 1 and selection(r['runId']) == r['itemIds']:
+    if len(r.get('sequence') or r.get('itemIds') or []) > 1 and selection(r['runId']) == (r.get('sequence') or r['itemIds']):
         set_selection(r['runId'], [])
         await core.broadcast({'type': 'reportSelection', 'runId': r['runId'], 'items': []})
     await videos.publish(vid)
@@ -1078,6 +1141,23 @@ def _groups(p):
     return p.get('groups') or [{'itemId': r['itemId'], 'tag': r.get('tag') or '', 'speaker': r.get('speaker') or '', 'segments': _segs(p)}]
 
 
+def _insert_chunk(g, gi, work, ff, norm):
+    """An inserted video as one chunk: fitted into 9:16 over a blurred copy of itself, fading in and out, its own sound
+    (silence when it has none)."""
+    src = Path(g['insert'])
+    dur = float(g['dur'])
+    out = work / f'chunk{gi}.mov'
+    audio = (f'[0:a]{norm},afade=t=in:d=0.12,afade=t=out:st={max(0.0, dur - 0.35):.3f}:d=0.35,apad=whole_dur={dur:.3f},atrim=duration={dur:.3f}[ac]'
+             if _has_audio(src) else f'anullsrc=r=48000:cl=stereo,atrim=duration={dur:.3f}[ac]')
+    graph = (f'[0:v]split[b][f];[b]scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},gblur=sigma=30,eq=brightness=-0.15[bg];'
+             f'[f]scale={W}:{H}:force_original_aspect_ratio=decrease[fg];[bg][fg]overlay=(W-w)/2:(H-h)/2,setsar=1,fps=30,format=yuv420p,'
+             f'fade=t=in:d={FADE:.3f},fade=t=out:st={max(0.0, dur - FADE):.3f}:d={FADE:.3f}[vc];{audio}')
+    subprocess.run([*ff, '-i', str(src), '-filter_complex', graph, '-map', '[vc]', '-map', '[ac]', '-t', f'{dur:.3f}', '-c:v', 'libx264',
+                    '-preset', 'veryfast', '-crf', '12', '-pix_fmt', 'yuv420p', '-r', '30', '-c:a', 'pcm_s16le', str(out)],
+                   check=True, capture_output=True, cwd=str(work), creationflags=NO_WINDOW)
+    return out
+
+
 def render(v, pid, progress):
     """The short is made in chunks, then joined. Each point is one chunk: its clips (tracked crop, subtitles, and with
     several clips each one's time; a contradiction gets a titled blackout after its first clip), then its analysis
@@ -1088,10 +1168,17 @@ def render(v, pid, progress):
     r = p['report']
     opts = {**DEFAULTS, **(r.get('opts') or {})}
     groups = _groups(p)
-    voices = r.get('voices') or ([r['voice']] if r.get('voice') else [])
-    if len(voices) != len(groups):
+    said = r.get('voices') or ([r['voice']] if r.get('voice') else [])
+    points = [g for g in groups if not g.get('insert')]
+    if len(said) != len(points):
         raise ReportShortError('The voice-over is missing.')
-    voice_fs = [MEDIA / vo['url'][len('/media/'):] for vo in voices]
+    # Each point's voice-over, lined up with the groups (an inserted video has none).
+    it_said = iter(said)
+    voices = [None if g.get('insert') else next(it_said) for g in groups]
+    voice_fs = [MEDIA / vo['url'][len('/media/'):] if vo else None for vo in voices]
+    for g in groups:
+        if g.get('insert') and not _exists(g['insert']):
+            raise ReportShortError(f'The inserted video "{g.get("name") or ""}" is no longer on disk.')
     rec = db.get_record(r['recordId']) or {}
     src = videos._file(v)
     if opts.get('fullRes'):
@@ -1117,9 +1204,10 @@ def render(v, pid, progress):
     music = asset('music', opts.get('music'))
     thumb = _media(r.get('thumb'))
     thumb = thumb if thumb and thumb.exists() else None
-    cards = [LEAD + vo['dur'] + TAIL for vo in voices]
-    titled = [len(g['segments']) > 1 and is_contradiction(g['tag']) for g in groups]
-    lengths = [sum(sg['range'][1] - sg['range'][0] for sg in g['segments']) + (TITLE_HOLD if titled[gi] else 0) + cards[gi]
+    cards = [LEAD + vo['dur'] + TAIL if vo else 0.0 for vo in voices]
+    titled = [not g.get('insert') and len(g['segments']) > 1 and is_contradiction(g['tag']) for g in groups]
+    lengths = [float(g['dur']) if g.get('insert') else
+               sum(sg['range'][1] - sg['range'][0] for sg in g['segments']) + (TITLE_HOLD if titled[gi] else 0) + cards[gi]
                for gi, g in enumerate(groups)]
     odur = _seconds(outro) if outro else 0.0
     main = (THUMB_HOLD if thumb else 0.0) + sum(lengths)
@@ -1135,6 +1223,8 @@ def render(v, pid, progress):
         if f:
             shutil.copy2(f, work / f.name)
     for gi, g in enumerate(groups):
+        if g.get('insert'):
+            continue
         many = len(g['segments']) > 1
         for si, sg in enumerate(g['segments']):
             seg_ass(work / f'seg{gi}_{si}.ass', lines_of(sg), sg['range'][0], sg['range'][1], opts,
@@ -1143,7 +1233,7 @@ def render(v, pid, progress):
         if titled[gi]:
             title_ass(work / f'title{gi}.ass', g['tag'], voices[gi].get('heading') or p['title'], TITLE_HOLD, opts)
     fp = _fingerprint({'src': _stat(src), 'groups': [[sg['range'] for sg in g['segments']] for g in groups], 'crop': [cw, ch],
-                       'tracks': [path_of(sg) for g in groups for sg in g['segments']], 'voices': [_stat(f) for f in voice_fs],
+                       'tracks': [path_of(sg) for g in groups for sg in g['segments']], 'voices': [_stat(f) for f in voice_fs if f], 'inserts': [_stat(Path(g['insert'])) for g in groups if g.get('insert')],
                        'ass': sorted((f.name, f.read_text(encoding='utf-8')) for f in work.glob('*.ass')),
                        'outro': _stat(outro), 'music': _stat(music), 'thumb': _stat(thumb), 'logo': _stat(LOGO_PNG), 'opts': opts, 'v': 6})
     same = next((x for x in p.get('renders') or [] if x.get('hash') == fp and (MEDIA / x['url'][len('/media/'):]).exists()), None)
@@ -1158,7 +1248,10 @@ def render(v, pid, progress):
     # ── one chunk per point: its clips, then its analysis ──
     chunks = []
     for gi, g in enumerate(groups):
-        progress(f'Rendering point {gi + 1} of {len(groups)}' if len(groups) > 1 else 'Rendering the report short')
+        progress(f'Rendering part {gi + 1} of {len(groups)}' if len(groups) > 1 else 'Rendering the report short')
+        if g.get('insert'):
+            chunks.append(_insert_chunk(g, gi, work, ff, norm))
+            continue
         inputs, gr, n = [], [], 0
 
         def add(*args):
@@ -1360,7 +1453,7 @@ def _context(p):
     r = p['report']
     lang = r.get('lang') or r.get('language') or 'English'
     rows = []
-    for g in _groups(p):
+    for g in (g for g in _groups(p) if not g.get("insert")):
         try:
             sc = script(r['runId'], g['itemId'], lang)
         except analysis.AnalysisError:
@@ -1457,3 +1550,87 @@ def save_package(vid, pid, title=None, description=None, hashtags=None, titles=N
         _save_package(vid, pid, **fields)
     export(vid, pid)
     return package_state(vid, pid)
+
+
+# ── publishing to YouTube (through StudioMate's stored Google account) ────────
+
+STUDIOMATE_API = 'https://localhost:4000'
+PRIVACIES = ('private', 'unlisted', 'public', 'scheduled')
+
+
+def _sm(path, body=None, timeout=60):
+    """A call to StudioMate's server on this PC (self-signed TLS)."""
+    import ssl
+    import urllib.error
+    import urllib.request
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    req = urllib.request.Request(STUDIOMATE_API + path, method='POST' if body is not None else 'GET',
+                                 data=json.dumps(body).encode() if body is not None else None,
+                                 headers={'Content-Type': 'application/json'})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout, context=ctx) as r:
+            return json.loads(r.read().decode('utf-8') or 'null')
+    except urllib.error.HTTPError as e:
+        try:
+            msg = json.loads(e.read().decode('utf-8')).get('error') or str(e)
+        except Exception:
+            msg = str(e)
+        if 'invalid_grant' in msg:
+            msg = 'StudioMate\'s Google sign-in has expired: sign in to Google again in StudioMate, then try again.'
+        raise ReportShortError(msg)
+    except OSError as e:
+        raise ReportShortError(f'StudioMate is not answering on {STUDIOMATE_API}: {e}')
+
+
+def youtube_videos(page=None):
+    return _sm('/api/slidebook/youtube/videos' + (f'?pageToken={page}' if page else ''))
+
+
+def publish_prefs():
+    return {'privacy': 'private', 'at': '', **(db.get_setting('publishPrefs') or {})}
+
+
+def publish(vid, pid, privacy, publish_at='', confirmed=False):
+    """Uploads the short's video with its chosen title, description, hashtags and thumbnail. The visibility (and a
+    scheduled time) is remembered for next time."""
+    if privacy not in PRIVACIES:
+        raise ReportShortError('Pick a visibility.')
+    p = shorts.get_plan(db.get_video(vid), pid)
+    r = p.get('report') or {}
+    saved = export(vid, pid)
+    if not saved:
+        raise ReportShortError('This short has no render yet.')
+    pk = r.get('package') or {}
+    if not (pk.get('title') or '').strip():
+        raise ReportShortError('Choose a title first.')
+    tags = [t for t in (pk.get('hashtags') or STANDARD_TAGS)]
+    desc = (pk.get('description') or '').strip()
+    desc = f'{desc}\n\n{" ".join(tags)}'.strip()
+    st = thumb_state(r['runId'], r['itemId'], r.get('lang') or r.get('language'))
+    thumb = _media(st.get('url') or r.get('thumb'))
+    db.set_setting('publishPrefs', {**publish_prefs(), 'privacy': privacy, **({'at': publish_at} if publish_at else {})})
+    out = _sm('/api/slidebook/youtube/upload', {
+        'filePath': saved, 'title': pk['title'], 'description': desc, 'tags': [t.lstrip('#') for t in tags],
+        'privacy': privacy, 'publishAt': publish_at or None, 'confirmed': bool(confirmed),
+        'thumbnailPath': str(thumb) if thumb and thumb.exists() else None}, timeout=30)
+    shorts.save_plan(vid, pid, report={**r, 'publish': {'uploadId': out['uploadId'], 'privacy': privacy, 'publishAt': publish_at,
+                                                       'state': 'uploading', 'at': time.time()}})
+    return publish_status(vid, pid)
+
+
+def publish_status(vid, pid):
+    p = shorts.get_plan(db.get_video(vid), pid)
+    r = p.get('report') or {}
+    pub = dict(r.get('publish') or {})
+    if pub.get('uploadId') and pub.get('state') in ('uploading', 'verifying'):
+        try:
+            got = _sm(f'/api/slidebook/youtube/upload/{pub["uploadId"]}', timeout=15)
+            pub.update({k: got.get(k) for k in ('state', 'progress', 'videoId', 'error', 'status', 'publishAt') if got.get(k) is not None})
+        except ReportShortError as e:
+            pub.update(state='failed', error=str(e))
+        shorts.save_plan(vid, pid, report={**r, 'publish': pub})
+    if pub.get('videoId'):
+        pub['url'] = f'https://youtu.be/{pub["videoId"]}'
+    return pub

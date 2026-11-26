@@ -1,6 +1,9 @@
 import { useEffect, useState } from 'react';
 import { api } from '../lib/api';
 import { attempt, notify } from './Dialog';
+import { DescriptionPicker } from './DescriptionPicker';
+import { PublishPanel } from './PublishPanel';
+import { ThumbEditor } from './ThumbDialog';
 
 // The upload package for one report short: three title choices, then the description with hashtags (#KaippsCafe and
 // #NishadKaippally always), saved as a text file beside the video in the report's project folder. Uploading to
@@ -11,7 +14,7 @@ interface Pkg { titles: string[]; title: string; description: string; hashtags: 
 const field = 'w-full bg-[#0d1117] border border-slate-700 rounded px-2 py-1.5 text-[12px] text-slate-100';
 const btn = 'px-2.5 py-1 rounded border text-[11px] disabled:opacity-40';
 
-export function PackageWizard({ videoId, planId }: { videoId: number; planId: number }) {
+export function PackageWizard({ videoId, planId, runId, itemId }: { videoId: number; planId: number; runId: number; itemId: string }) {
   const base = `/api/videos/${videoId}/plans/${planId}/package`;
   const [pk, setPk] = useState<Pkg | null>(null);
   const [titles, setTitles] = useState<string[]>([]);
@@ -20,6 +23,7 @@ export function PackageWizard({ videoId, planId }: { videoId: number; planId: nu
   const [tags, setTags] = useState('');
   const [busy, setBusy] = useState<'' | 'titles' | 'desc' | 'save'>('');
   const [dirty, setDirty] = useState(false);
+  const [reuse, setReuse] = useState(false);
 
   const take = (p: Pkg) => {
     setPk(p); setTitles(p.titles); setTitle(p.title); setDesc(p.description); setTags(p.hashtags.join(' ')); setDirty(false);
@@ -62,7 +66,13 @@ export function PackageWizard({ videoId, planId }: { videoId: number; planId: nu
   const full = `${desc}\n\n${tags}`.trim();
   return (
     <div className="h-full overflow-y-auto p-3 flex flex-col gap-3 text-[12px]">
-      <div className="text-[11px] font-bold uppercase tracking-wider text-fuchsia-300">Title & description <span className="font-normal normal-case text-slate-500">· {pk.lang === 'Malayalam' ? 'മലയാളം' : 'English'}</span></div>
+      <div className="text-[11px] font-bold uppercase tracking-wider text-fuchsia-300">Thumbnail, title & description <span className="font-normal normal-case text-slate-500">· {pk.lang === 'Malayalam' ? 'മലയാളം' : 'English'}</span></div>
+
+      <section className="flex flex-col gap-1.5">
+        <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400">0 · Thumbnail</span>
+        <ThumbEditor key={`${runId}-${itemId}`} runId={runId} itemId={itemId} lang={pk.lang === 'Malayalam' ? 'Malayalam' : 'English'} compact />
+        <span className="text-[10px] text-slate-500">A new thumbnail is used when you publish. The one inside the video changes only if the short is remade.</span>
+      </section>
 
       <section className="flex flex-col gap-1.5">
         <div className="flex items-center gap-2">
@@ -85,6 +95,7 @@ export function PackageWizard({ videoId, planId }: { videoId: number; planId: nu
       <section className="flex flex-col gap-1.5">
         <div className="flex items-center gap-2">
           <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400">2 · Description</span>
+          <button className={`${btn} border-slate-700 text-slate-300`} disabled={!!busy} onClick={() => setReuse(true)} title="Take the description of a video already on the channel">Reuse…</button>
           <button className={`${btn} ml-auto border-fuchsia-600 text-fuchsia-100`} disabled={!!busy || !title.trim()} onClick={() => void describe()}>
             {busy === 'desc' ? 'Gemini is writing…' : desc ? 'Write again' : 'Write the description'}
           </button>
@@ -105,6 +116,13 @@ export function PackageWizard({ videoId, planId }: { videoId: number; planId: nu
         </div>
         {pk.folder && <span className="text-[10px] text-slate-500 break-all" title={pk.folder}>{pk.folder}</span>}
       </section>
+
+      <PublishPanel videoId={videoId} planId={planId} ready={!!title.trim() && !!desc.trim() && !dirty} />
+      {reuse && <DescriptionPicker onClose={() => setReuse(false)} onPick={(v, withTags) => {
+        setDesc(v.description);
+        if (withTags) setTags(t => [...new Set([...t.split(/\s+/).filter(Boolean), ...v.tags.map(x => '#' + x.replace(/\s+/g, ''))])].join(' '));
+        setDirty(true);
+      }} />}
     </div>
   );
 }
