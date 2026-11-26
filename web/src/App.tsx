@@ -458,12 +458,12 @@ export function App() {
         </div>
         <div className="relative flex-1 min-w-0 min-h-0 flex flex-col bg-[#08090c]">
           {leftTab === 'reports' && (reportId
-            ? <div className="absolute inset-0 z-20 flex flex-col">
+            ? <div className="absolute inset-0 z-40 flex flex-col bg-[#08090c]">
                 <div className="relative flex-1 min-h-0"><ReportView runId={reportId} /></div>
                 {collect.length > 0 && <ClipTray runId={reportId} order={collect} onOrder={setCollection}
                   onRender={lang => setMakeReq({ runId: reportId, itemId: collect.join('+'), lang, force: false })} />}
               </div>
-            : <div className="absolute inset-0 z-20 grid place-items-center bg-[#08090c] text-[12px] text-slate-500">Pick a report on the left, or write a new one.</div>)}
+            : <div className="absolute inset-0 z-40 grid place-items-center bg-[#08090c] text-[12px] text-slate-500">Pick a report on the left, or write a new one.</div>)}
           <div className="flex items-center gap-2 px-3 py-1.5 border-b border-slate-800 text-[12px]">
             <span className="font-semibold text-slate-100 truncate">{book?.title ?? 'No book open'}</span>
             {book?.source?.url && <span className="text-slate-500 truncate" title={book.source.url}>· {book.source.claims ?? 0} claims · {book.source.fallacies ?? 0} fallacies</span>}

@@ -1,7 +1,8 @@
 import { useEffect, useState } from 'react';
 import { api } from '../lib/api';
 import { getUiSetting, setUiSetting } from '../lib/uiSettings';
-import { Dialog, attempt, notify } from './Dialog';
+import { Dialog, notify } from './Dialog';
+import { YoutubeSignIn, needsSignIn } from './YoutubeSignIn';
 
 // The last step for a report short: upload it to YouTube with its title, description, hashtags and thumbnail.
 // Private, Unlisted, Public or Scheduled; Public and Scheduled need the word typed in a confirmation first (and
@@ -36,10 +37,15 @@ export function PublishPanel({ videoId, planId, ready }: { videoId: number; plan
   }, [pub.uploadId, pub.state, base]);
 
   const word = privacy === 'public' ? 'PUBLIC' : 'SCHEDULE';
+  const [error, setError] = useState('');
   const go = async (confirmed: boolean) => {
-    const r = await attempt(api<Pub>(base, { method: 'POST', json: { privacy, publishAt: privacy === 'scheduled' ? new Date(at).toISOString() : '', confirmed } }), 'Publish');
-    if (r) { setPub(r); notify('Uploading to YouTube'); }
+    try {
+      const r = await api<Pub>(base, { method: 'POST', json: { privacy, publishAt: privacy === 'scheduled' ? new Date(at).toISOString() : '', confirmed } });
+      setError(''); setPub(r); notify('Uploading to YouTube');
+    } catch (e) { setError(String((e as Error).message || e)); }
   };
+  // After a sign-in, check the account answers (listing one page of videos) before the upload is tried again.
+  const signedIn = async () => { try { await api('/api/youtube/videos'); setError(''); return true; } catch { return false; } };
   const start = () => { if (privacy === 'public' || privacy === 'scheduled') { setTyped(''); setAsk(true); } else void go(false); };
   const busy = ['uploading', 'verifying'].includes(pub.state || '');
 
@@ -73,7 +79,8 @@ export function PublishPanel({ videoId, planId, ready }: { videoId: number; plan
         {pub.state === 'done' && pub.url && (
           <span className="text-[11px] text-emerald-300">Up on YouTube as {pub.status}{pub.publishAt ? `, going public ${new Date(pub.publishAt).toLocaleString()}` : ''}: <a href={pub.url} target="_blank" rel="noreferrer" className="underline">{pub.url}</a></span>
         )}
-        {pub.state === 'failed' && <span className="text-[11px] text-rose-300">{pub.error}</span>}
+        {error && (needsSignIn(error) ? <YoutubeSignIn error={error} retry={signedIn} /> : <span className="text-[11px] text-rose-300">{error}</span>)}
+        {pub.state === 'failed' && (needsSignIn(pub.error || '') ? <YoutubeSignIn error={pub.error || ''} retry={signedIn} /> : <span className="text-[11px] text-rose-300">{pub.error}</span>)}
         {pub.state === 'done' && pub.error && <span className="text-[11px] text-amber-300">{pub.error}</span>}
       </>}
       {ask && (

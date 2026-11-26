@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { api } from '../lib/api';
 import { Dialog } from './Dialog';
+import { YoutubeSignIn, needsSignIn } from './YoutubeSignIn';
 
 // Pick the description of a video already on the channel, to reuse (it replaces the current description; its tags can
 // be added to the hashtags). The list comes from YouTube through StudioMate's signed-in Google account.
@@ -15,13 +16,16 @@ export function DescriptionPicker({ onPick, onClose }: { onPick: (v: YtVideo, wi
   const [q, setQ] = useState('');
   const [sel, setSel] = useState<YtVideo | null>(null);
   const [withTags, setWithTags] = useState(true);
-  const load = async (page?: string) => {
+  const load = async (page?: string): Promise<boolean> => {
     setLoading(true);
     try {
       const r = await api<{ items: YtVideo[]; nextPageToken: string | null }>(`/api/youtube/videos${page ? `?pageToken=${page}` : ''}`);
-      setItems(x => [...x, ...r.items]); setNext(r.nextPageToken); setError('');
+      setItems(x => (page ? [...x, ...r.items] : r.items)); setNext(r.nextPageToken); setError('');
+      setLoading(false);
+      return true;
     } catch (e) { setError(String((e as Error).message || e)); }
     setLoading(false);
+    return false;
   };
   useEffect(() => { void load(); }, []);
   const shown = useMemo(() => {
@@ -31,7 +35,7 @@ export function DescriptionPicker({ onPick, onClose }: { onPick: (v: YtVideo, wi
   return (
     <Dialog title="Reuse a description from the channel" onClose={onClose} width="w-[880px]" acceptLabel="Use this description"
       onAccept={sel ? () => { onPick(sel, withTags); onClose(); } : undefined}>
-      {error ? <p className="text-rose-300">{error}</p> : (
+      {error ? (needsSignIn(error) ? <YoutubeSignIn error={error} retry={() => load()} /> : <p className="text-rose-300">{error}</p>) : (
         <div className="flex gap-3 h-[60vh]">
           <div className="w-[360px] shrink-0 flex flex-col gap-1.5 min-h-0">
             <div className="relative">

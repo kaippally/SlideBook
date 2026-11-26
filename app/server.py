@@ -919,6 +919,16 @@ async def youtube_videos(req, rs):
     return ok(await asyncio.to_thread(rs.youtube_videos, req.query.get('pageToken')))
 
 
+@routes.post('/api/youtube/signin')
+async def youtube_signin(_):
+    """Opens StudioMate's Google sign-in in the default browser: Google hands the sign-in back to StudioMate there,
+    and StudioMate keeps the account SlideBook lists and uploads through."""
+    import os
+    import report_shorts
+    os.startfile(f'{report_shorts.STUDIOMATE_API}/auth/google/start')
+    return ok()
+
+
 @routes.get('/api/publish-prefs')
 @_rs_bad
 async def publish_prefs(_, rs):
