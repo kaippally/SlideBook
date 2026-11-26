@@ -10,7 +10,7 @@ import { RenderQueue } from './RenderQueue';
 export interface ShortDefaults {
   outro: string; music: string; musicGain: number; duck: boolean; musicUnderOutro: boolean;
   voice: string; pace: string; padBefore: number; padAfter: number;
-  subSize: number; subY: number; highlight: string; track: boolean; fullRes: boolean;
+  subSize: number; subY: number; highlight: string; track: boolean; fullRes: boolean; watermark: boolean;
 }
 interface Asset { id: string; name: string; path: string; exists: boolean }
 interface Assets { outros: Asset[]; music: Asset[] }
@@ -224,6 +224,7 @@ export function ShortDefaultsPanel({ runId, itemId, lang, onLang, onPreview, onM
           <Row label="Highlight"><input type="color" value={d.highlight} onChange={e => patch({ highlight: e.target.value })} className="h-6 w-10 bg-transparent" /></Row>
           <label className="flex items-center gap-2 text-[11px] text-slate-400"><input type="checkbox" checked={d.track} onChange={e => patch({ track: e.target.checked })} />Keep the speaker in the middle (face tracking)</label>
           <label className="flex items-center gap-2 text-[11px] text-slate-400"><input type="checkbox" checked={d.fullRes} onChange={e => patch({ fullRes: e.target.checked })} />Render from the full-resolution source</label>
+          <label className="flex items-center gap-2 text-[11px] text-slate-400"><input type="checkbox" checked={d.watermark ?? true} onChange={e => patch({ watermark: e.target.checked })} />Kaipps Cafe logo as a 20% watermark</label>
         </Section>
       </>}
 

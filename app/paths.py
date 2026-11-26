@@ -22,6 +22,8 @@ SFX = BASE / 'sfx'
 HELP = BASE / 'HELP.md'
 # The Kaipps Cafe logo every report carries at the top.
 LOGO = BASE / 'branding' / 'KaippsCafe.svg'
+# The same logo as a transparent PNG (rendered once from the SVG): the watermark on every report short.
+LOGO_PNG = BASE / 'branding' / 'KaippsCafe.png'
 USER_SFX = DATA / 'sfx'
 # The face detector the report shorts frame the speaker with. Beside the exe, like branding/.
 MODELS = BASE / 'models'

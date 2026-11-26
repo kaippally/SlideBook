@@ -907,6 +907,24 @@ async def report_item_thumb_make(req, rs):
     return ok(await asyncio.to_thread(rs.make_thumb, req.match_info['id'], req.match_info['iid'], body.get('lang'), body.get('prompt'), body.get('picks')))
 
 
+@routes.get('/api/runs/{id}/who')
+@_rs_bad
+async def report_who(req, rs):
+    url = req.query.get('url') or ''
+    if url not in rs.frames(req.match_info['id']) and not url.startswith('/media/frames/'):
+        return bad('not a frame of this report')
+    return ok(await asyncio.to_thread(rs.who, req.match_info['id'], url))
+
+
+@routes.put('/api/runs/{id}/who')
+@_rs_bad
+async def report_who_put(req, rs):
+    body = await req.json()
+    if not str(body.get('url') or '').startswith('/media/frames/'):
+        return bad('not a frame')
+    return ok(rs.set_who(body['url'], body.get('name')))
+
+
 @routes.post('/api/videos/play')
 async def videos_play(req):
     """Plays a finished short in the Videos window (opened by the caller); an open one jumps to it."""

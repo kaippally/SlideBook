@@ -19,7 +19,7 @@ import report_html
 import shorts
 import tts
 import videos
-from paths import DATA, MEDIA, SHORT_ASSETS, STUDIOMATE, tool
+from paths import DATA, LOGO_PNG, MEDIA, SHORT_ASSETS, STUDIOMATE, tool
 
 log = logging.getLogger('slidebook.reportshorts')
 NO_WINDOW = videos.NO_WINDOW
@@ -35,7 +35,7 @@ shorts.LABELS.update({'voice': 'Making the voice-over', 'subtitles': 'Transcribi
 
 DEFAULTS = {'outro': 'violet', 'music': 'evening', 'musicGain': -20, 'duck': True, 'musicUnderOutro': False,
             'voice': 'Charon', 'pace': 'normal', 'padBefore': 2.0, 'padAfter': 2.0,
-            'subSize': 62, 'subY': 0.80, 'highlight': '#FFD21F', 'track': True, 'fullRes': True}
+            'subSize': 62, 'subY': 0.80, 'highlight': '#FFD21F', 'track': True, 'fullRes': True, 'watermark': True}
 
 SEED = {
     'outros': [{'id': 'violet', 'name': 'Violet', 'path': str(SM_OUTROS / 'outro-2e138739ff7d.mp4')},
@@ -614,6 +614,7 @@ async def work(vid, pid):
 # ── the thumbnail (made before the render; it opens the short for its first 3 s) ──
 
 THUMBS = MEDIA / 'thumbs'
+WM_SIZE, WM_ALPHA, WM_MARGIN = 190, 0.2, 40
 THUMB_HOLD = 3.0
 
 
@@ -654,7 +655,12 @@ def thumb_state(run_id, iid, lang=None):
     s = _scripts(run_id).get(f'thumb:{key}|{lang}') or {}
     url = s.get('url') if s.get('url') and _media(s['url']) and _media(s['url']).exists() else ''
     picks = _photos(s.get('picks') or ([s['ref']] if s.get('ref') else [])) or [x for x in (_item_frame(run_id, i) for i in ids) if x][:3]
-    return {'lang': lang, 'prompt': s.get('prompt') or '', 'picks': picks, 'url': url, 'refs': frames(run_id)}
+    people = {u: who(run_id, u) for u in picks}
+    cast = [[u, people[u]['name']] for u in picks]
+    return {'lang': lang, 'prompt': s.get('prompt') or '', 'picks': picks, 'url': url, 'refs': frames(run_id),
+            'names': _names(run_id), 'people': people,
+            # The prompt was written for other photos or other names: it should be redrafted.
+            'stale': bool(s.get('prompt')) and s.get('draftedFor') is not None and s.get('draftedFor') != cast}
 
 
 def _photos(urls):
@@ -682,6 +688,58 @@ def _palette(path, n=5):
     return ['#%02X%02X%02X' % tuple(pal[i * 3:i * 3 + 3]) for _, i in counts]
 
 
+def _names(run_id):
+    """Everyone the record names: the speaker labels' names and every point's speaker."""
+    run = db.get_run(int(run_id))
+    rec = db.get_record(run['record_id'], full=False) or {}
+    rep = json.loads(run['result'])
+    names = list((rec.get('names') or {}).values()) + [it.get('speaker') for s in rep.get('sections') or [] for it in s.get('items') or []]
+    return [n for n in dict.fromkeys(x.strip() for x in names if x and x.strip()) if not re.fullmatch(r'(?i)speaker\s*\w+|moderator', n)]
+
+
+def who(run_id, url):
+    """{name, look}: the person a photo shows, named from the record's speakers, with a short description the image
+    model can match. Asked once per photo and kept."""
+    key = f'who:{url}'
+    have = db.get_setting(key)
+    if have:
+        return have
+    names = _names(run_id)
+    # A face alone does not say who someone is; who was speaking when the frame was taken nearly always does.
+    rep = json.loads(db.get_run(int(run_id))['result'])
+    speaking = next((it.get('speaker') for s in rep.get('sections') or [] for it in s.get('items') or [] if it.get('image') == url), '')
+    hint = (f' The frame was taken while {speaking} was speaking, so it most likely shows {speaking}, unless the camera is plainly on '
+            'someone else (a listener, the other side, the audience).') if speaking else ''
+    try:
+        raw = shorts._ask('This is a frame from a recorded debate or talk. The people taking part are: '
+                          f'{", ".join(names) or "unknown"}.{hint} Who is the main person in this frame? Answer with one of those '
+                          'names, or "unknown", and a short description an artist could match (age, build, hair, beard, glasses, '
+                          'clothing). Respond ONLY with JSON {"name":"...","look":"..."}.', 0.1, images=(_media(url).read_bytes(),))
+        name = str(raw.get('name') or 'unknown').strip().rstrip('.')
+        out = {'name': next((n for n in names if n.lower() == name.lower()), name), 'look': ' '.join(str(raw.get('look') or '').split())[:200]}
+    except Exception as e:
+        log.info('who is in %s failed: %s', url, e)
+        return {'name': 'unknown', 'look': ''}
+    db.set_setting(key, out)
+    return out
+
+
+def set_who(url, name):
+    """The operator names the person in a photo; that name wins over Gemini's guess from then on."""
+    have = db.get_setting(f'who:{url}') or {}
+    out = {**have, 'name': ' '.join(str(name or 'unknown').split())[:80], 'byHand': True}
+    db.set_setting(f'who:{url}', out)
+    return out
+
+
+def _people(run_id, picks):
+    """The picked photos as [(number, name, look)], and the distinct people they show (the ones with a name)."""
+    seen = [(n, who(run_id, u)) for n, u in enumerate(picks, 1)]
+    rows = [(n, w['name'], w['look']) for n, w in seen]
+    distinct = [x for x in dict.fromkeys(w['name'] for _, w in seen) if x and x.lower() != 'unknown']
+    return rows, distinct
+
+
 def draft_thumb(run_id, iid, lang=None, picks=None):
     """Gemini writes the thumbnail prompt from the point(s): what the idea is and how to show it, vertical, dramatic light
     in the video's own colours, and a title carrying the speaker's name. Kept, and editable before it is drawn."""
@@ -690,7 +748,10 @@ def draft_thumb(run_id, iid, lang=None, picks=None):
     lang = _lang(run, lang)
     picks = _photos(picks) or thumb_state(run_id, iid, lang)['picks']
     colours = ', '.join(_palette(_media(picks[0]))) if picks else 'the video\'s own colours'
-    speaker = it.get('speaker') or 'the speaker'
+    rows, people = _people(run_id, picks)
+    people = people or [it.get('speaker') or 'the speaker']
+    cast = ' and '.join(people) if len(people) < 3 else ', '.join(people[:-1]) + ' and ' + people[-1]
+    photos = '; '.join(f'photo {n}: {name}' + (f' ({look})' if look else '') for n, name, look in rows)
     points = []
     for x in ids:
         sc = script(run_id, x, lang, make=True)
@@ -699,18 +760,19 @@ def draft_thumb(run_id, iid, lang=None, picks=None):
         'You write prompts for an image model that makes vertical 9:16 YouTube Shorts thumbnails for a fact-checking channel. '
         + ('The point being made: ' + points[0] + '. ' if len(points) == 1 else
            f'The Short covers {len(points)} points, and the thumbnail must sum them up in one idea: ' + ' | '.join(points) + '. ') +
-        f'The person is {speaker}; {len(picks) or 1} photo(s) from the video are attached to the image model (use them for his '
-        'likeness, which must stay recognisable, and for the setting and colours). '
-        f'Write ONE prompt (English, 90-150 words) that says: the idea in one sentence (what the thumbnail must make a viewer feel or '
-        f'understand), then how: composition with {speaker} large in the frame, an expression and gesture that fit the verdict, one '
-        f'simple visual metaphor for the point, vertical 9:16, dramatic cinematic lighting with strong contrast built from the video\'s '
-        f'colour palette ({colours}). It must render a short bold title of at most 7 words in {lang} that includes the name '
-        f'"{speaker}", placed in the upper third, large and readable on a phone, and no other text, logos or watermarks. '
+        f'The attached photos, in order, are {photos}. The thumbnail must show {"all of them: " if len(people) > 1 else ""}{cast}, '
+        'each one recognisable from his photo(s), and use the photos for the setting and colours too. '
+        f'Write ONE prompt (English, 100-170 words) that says: the idea in one sentence (what the thumbnail must make a viewer feel or '
+        f'understand), then how: a composition with {cast} large in the frame{" (say where each one stands and refer to each by his photo number)" if len(people) > 1 else ""}, '
+        'expressions and gestures that fit the verdict, one simple visual metaphor for the point, vertical 9:16, dramatic cinematic '
+        f'lighting with strong contrast built from the video\'s colour palette ({colours}). It must render a short bold title of at most '
+        f'8 words in {lang} that includes {"the names" if len(people) > 1 else "the name"} {cast}, placed in the upper third, large and '
+        'readable on a phone, and no other text, logos or watermarks. '
         'Respond ONLY with JSON {"prompt":"..."}.', 0.6)
     prompt = ' '.join(str(raw.get('prompt') or '').split())
     if not prompt:
         raise ReportShortError('Gemini wrote no thumbnail prompt.')
-    return save_thumb(run_id, iid, lang, prompt=prompt, picks=picks)
+    return save_thumb(run_id, iid, lang, prompt=prompt, picks=picks, draftedFor=[[u, who(run_id, u)['name']] for u in picks])
 
 
 def make_thumb(run_id, iid, lang=None, prompt=None, picks=None):
@@ -723,7 +785,13 @@ def make_thumb(run_id, iid, lang=None, prompt=None, picks=None):
         raise ReportShortError('Write the thumbnail prompt first.')
     if not st['picks']:
         raise ReportShortError('Pick at least one photo of the speaker.')
-    photos = [types.Part.from_bytes(data=_media(u).read_bytes(), mime_type='image/jpeg') for u in st['picks']]
+    # Each photo goes in labelled, so the image model knows whose face each one is whatever the prompt says.
+    rows, _ = _people(run_id, st['picks'])
+    photos = []
+    for (n, name, look), u in zip(rows, st['picks']):
+        photos += [f'Image {n}: {name if name.lower() != "unknown" else "a person in the video"}' + (f' ({look})' if look else '') + '.',
+                   types.Part.from_bytes(data=_media(u).read_bytes(), mime_type='image/jpeg')]
+    photos.append('Keep every named person recognisable from his image. Now make this thumbnail:')
     client = analysis.gemini_client()
     err = 'no picture came back'
     for _ in range(2):
@@ -1029,7 +1097,7 @@ def render(v, pid, progress):
     fp = _fingerprint({'src': _stat(src), 'groups': [[sg['range'] for sg in g['segments']] for g in groups], 'crop': [cw, ch],
                        'tracks': [path_of(sg) for g in groups for sg in g['segments']], 'voices': [_stat(f) for f in voice_fs],
                        'ass': sorted((f.name, f.read_text(encoding='utf-8')) for f in work.glob('*.ass')),
-                       'outro': _stat(outro), 'music': _stat(music), 'thumb': _stat(thumb), 'opts': opts, 'v': 4})
+                       'outro': _stat(outro), 'music': _stat(music), 'thumb': _stat(thumb), 'logo': _stat(LOGO_PNG), 'opts': opts, 'v': 5})
     same = next((x for x in p.get('renders') or [] if x.get('hash') == fp and (MEDIA / x['url'][len('/media/'):]).exists()), None)
     if same:
         shutil.rmtree(work, ignore_errors=True)
@@ -1092,6 +1160,13 @@ def render(v, pid, progress):
                   else f'anullsrc=r=48000:cl=stereo,atrim=duration={odur:.3f}[a{n}]')
         parts.append('outro')
     g_.append(''.join(f'[v{i}][a{i}]' for i in range(len(parts))) + f'concat=n={len(parts)}:v=1:a=1[vc][ac]')
+    vmap = '[vc]'
+    if opts.get('watermark', True) and LOGO_PNG.exists():
+        # The Kaipps Cafe logo at 20% over the whole short, top right.
+        k = add('-loop', '1', '-i', str(LOGO_PNG))
+        g_.append(f'[{k}:v]crop=746:746:143:128,scale={WM_SIZE}:-1,format=rgba,colorchannelmixer=aa={WM_ALPHA}[wm];'
+                  f'[vc][wm]overlay=W-w-{WM_MARGIN}:{WM_MARGIN}:shortest=1:format=auto,format=yuv420p[vw]')
+        vmap = '[vw]'
     amap = '[ac]'
     if music:
         k = add('-stream_loop', '-1', '-i', str(music))
@@ -1114,7 +1189,7 @@ def render(v, pid, progress):
         k = add('-i', str(thumb))
         cover = ['-map', f'{k}:v', '-c:v:1', 'mjpeg', '-disposition:v:1', 'attached_pic']
     subprocess.run([tool('ffmpeg'), '-y', '-loglevel', 'error', *inputs, '-/filter_complex', 'graph.txt',
-                    '-map', '[vc]', '-map', amap, *cover, '-c:v:0', 'libx264', *(['-preset', 'medium', '-crf', '19'] if full else ['-preset', 'veryfast', '-crf', '21']),
+                    '-map', vmap, '-map', amap, *cover, '-c:v:0', 'libx264', *(['-preset', 'medium', '-crf', '19'] if full else ['-preset', 'veryfast', '-crf', '21']),
                     '-pix_fmt:v:0', 'yuv420p', '-r:v:0', '30', '-c:a', 'aac', '-b:a', '192k', '-movflags', '+faststart', str(out)],
                    check=True, capture_output=True, cwd=str(work), creationflags=NO_WINDOW)
     shutil.rmtree(work, ignore_errors=True)
