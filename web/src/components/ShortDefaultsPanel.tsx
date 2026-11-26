@@ -98,6 +98,16 @@ export function ShortDefaultsPanel({ runId, itemId, lang, onLang, onPreview, onM
     if (r) { setScript(r); setDirty(false); setVoiceUrl(''); }
   };
 
+  // A script being edited is saved a moment after typing stops, so a reload or a crash never loses it.
+  useEffect(() => {
+    if (!dirty || !runId || !itemId || !script) return;
+    const t = window.setTimeout(() => {
+      void api<Script>(`/api/runs/${runId}/items/${itemId}/script`, { method: 'PUT', json: { ...script, lang } })
+        .then(() => { setDirty(false); setVoiceUrl(''); }).catch(() => {});
+    }, 900);
+    return () => window.clearTimeout(t);
+  }, [dirty, script, runId, itemId, lang]);
+
   const playVoice = async () => {
     if (!runId || !itemId) return;
     if (dirty) await saveScript();

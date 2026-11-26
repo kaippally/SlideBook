@@ -57,6 +57,21 @@ export function ThumbDialog({ req, onClose, onStarted }: { req: MakeRequest; onC
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [base, req.lang]);
 
+  // Every edit to the prompt and every photo picked is saved a moment later: closing the dialog, a crash or a power
+  // cut never loses the work, and it is all here again the next time the dialog opens for these points.
+  const [saved, setSaved] = useState<'' | 'saving' | 'saved'>('');
+  useEffect(() => {
+    if (!st || drafting) return;
+    if (prompt === st.prompt && JSON.stringify(picks) === JSON.stringify(st.picks)) return;
+    setSaved('saving');
+    const t = window.setTimeout(() => {
+      void api<ThumbState>(base, { method: 'PUT', json: { lang: req.lang, prompt, picks } })
+        .then(r => { setSt(s => (s ? { ...s, prompt: r.prompt, picks: r.picks } : r)); setSaved('saved'); })
+        .catch(() => setSaved(''));
+    }, 700);
+    return () => window.clearTimeout(t);
+  }, [prompt, picks, st, drafting, base, req.lang]);
+
   const generate = async () => {
     setDrawing(true);
     const r = await attempt(api<ThumbState>(base, { method: 'POST', json: { lang: req.lang, prompt, picks } }), 'Thumbnail');
@@ -106,6 +121,7 @@ export function ThumbDialog({ req, onClose, onStarted }: { req: MakeRequest; onC
             <div className="flex items-center gap-2">
               <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400">Prompt</span>
               {stale && <span className="text-[10px] text-amber-300">The photos or names changed since this was written: redraft so everyone is in it.</span>}
+              {saved && <span className="text-[10px] text-slate-500">{saved === 'saving' ? 'Saving…' : 'Saved'}</span>}
               <button className={`${btn} ml-auto ${stale ? 'border-amber-500 text-amber-100' : 'border-slate-700 text-slate-300'} hover:border-slate-500`} disabled={busy || !picks.length} onClick={() => void draft()}>{drafting ? 'Gemini is writing…' : 'Redraft with Gemini'}</button>
             </div>
             <textarea value={prompt} onChange={e => setPrompt(e.target.value)} rows={11} className={field} disabled={drafting}

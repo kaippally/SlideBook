@@ -13,6 +13,7 @@ import subprocess
 import time
 
 import analysis
+import core
 import db
 import facetrack
 import report_html
@@ -504,8 +505,13 @@ def make(run_id, iid, force=False, lang=None):
             'segments': segs, 'groups': groups,
             'report': {'runId': int(run_id), 'itemId': key, 'itemIds': ids, 'tag': groups[0]['tag'], 'speaker': groups[0]['speaker'],
                        'language': native(run), 'lang': lang, 'recordId': rec['id'], 'opts': opts,
-                       'thumb': thumb_state(run_id, key, lang).get('url') or ''},
+                       'thumb': thumb_state(run_id, key, lang).get('url') or '',
+                       # A remake keeps the title and description already written for this short.
+                       **({'package': p0['report']['package']} if p0 and (p0.get('report') or {}).get('package') else {})},
             'queue': {'state': 'waiting', 'error': '', 'at': time.time()}}
+    # The work done on the remade short (its clip transcripts and speaker tracks) is reused, not done again.
+    if p0:
+        plan.update({k: p0[k] for k in ('clipSubsList', 'tracks', 'clipSubs', 'track') if p0.get(k)})
     db.update_video(v['id'], plans=[plan] + db.get_video(v['id'])['plans'])
     return db.get_video(v['id']), plan, True
 
@@ -612,7 +618,24 @@ async def work(vid, pid):
             await videos.publish(vid)
             return
     shorts.set_queue(vid, pid, 'done')
+    # The points collected for this short stay saved until it has rendered; now they can go.
+    r = shorts.get_plan(db.get_video(vid), pid).get('report') or {}
+    if len(r.get('itemIds') or []) > 1 and selection(r['runId']) == r['itemIds']:
+        set_selection(r['runId'], [])
+        await core.broadcast({'type': 'reportSelection', 'runId': r['runId'], 'items': []})
     await videos.publish(vid)
+
+
+def selection(run_id):
+    """The points being collected into one short for this report, in play order. Saved as they are ticked, so a
+    reload, a crash or a power cut loses nothing; cleared when the short made from them has rendered."""
+    return list(db.get_setting(f'sel:{int(run_id)}') or [])
+
+
+def set_selection(run_id, items):
+    ids = [str(x) for x in items or [] if str(x)]
+    db.set_setting(f'sel:{int(run_id)}', ids)
+    return ids
 
 
 # ── the thumbnail (made before the render; it opens the short for its first 3 s) ──
@@ -655,8 +678,7 @@ def thumb_state(run_id, iid, lang=None):
     ids = ids_of(iid)
     run = [report_item(run_id, x) for x in ids][0][0]
     lang = _lang(run, lang)
-    key = '+'.join(ids)
-    s = _scripts(run_id).get(f'thumb:{key}|{lang}') or {}
+    s = _thumb_entry(_scripts(run_id), ids, lang)
     url = s.get('url') if s.get('url') and _media(s['url']) and _media(s['url']).exists() else ''
     picks = _photos(s.get('picks') or ([s['ref']] if s.get('ref') else [])) or [x for x in (_item_frame(run_id, i) for i in ids) if x][:3]
     people = {u: who(run_id, u) for u in picks}
@@ -672,13 +694,30 @@ def _photos(urls):
     return [u for u in dict.fromkeys(urls or []) if isinstance(u, str) and _media(u) and _media(u).exists()][:6]
 
 
+def _thumb_key(ids, lang):
+    # The same points picked in another order are the same thumbnail: the key ignores the order.
+    return f'thumb:{"+".join(sorted(ids))}|{lang}'
+
+
+def _thumb_entry(s, ids, lang):
+    """The saved thumbnail work for these points: under the order-free key, else one saved before it existed
+    (under the order the points were picked in)."""
+    have = s.get(_thumb_key(ids, lang))
+    if have:
+        return have
+    want = set(ids)
+    return next((v for k, v in s.items() if k.startswith('thumb:') and k.endswith(f'|{lang}')
+                 and set(k[len('thumb:'):-len(f'|{lang}')].split('+')) == want), {})
+
+
 def save_thumb(run_id, iid, lang, **fields):
-    iid = '+'.join(ids_of(iid))
-    run, _, _ = report_item(run_id, ids_of(iid)[0])
+    ids = ids_of(iid)
+    iid = '+'.join(ids)
+    run, _, _ = report_item(run_id, ids[0])
     lang = _lang(run, lang)
     s = _scripts(run_id)
-    key = f'thumb:{iid}|{lang}'
-    s[key] = {**(s.get(key) or {}), **{k: v for k, v in fields.items() if v is not None}}
+    key = _thumb_key(ids, lang)
+    s[key] = {**_thumb_entry(s, ids, lang), **{k: v for k, v in fields.items() if v is not None}}
     db.set_setting(f'rs:{run_id}', s)
     return thumb_state(run_id, iid, lang)
 

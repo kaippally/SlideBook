@@ -45,6 +45,16 @@ export function PackageWizard({ videoId, planId }: { videoId: number; planId: nu
     setBusy('');
     if (r) { take(r); notify('Saved beside the video in the report folder'); }
   };
+  // Typing is saved a moment later (to SlideBook and the .txt beside the video), so nothing is lost on a crash or reload.
+  useEffect(() => {
+    if (!dirty || busy) return;
+    const t = window.setTimeout(() => {
+      void api<Pkg>(base, { method: 'PUT', json: { title, titles, description: desc, hashtags: tags } })
+        .then(r => { setPk(r); setDirty(false); }).catch(() => {});
+    }, 900);
+    return () => window.clearTimeout(t);
+  }, [dirty, busy, title, titles, desc, tags, base]);
+
   const copy = (text: string, what: string) => { void navigator.clipboard.writeText(text); notify(`${what} copied`); };
   const reveal = (path: string) => void attempt(api('/api/reveal', { method: 'POST', json: { path } }), 'Show in folder');
 
@@ -88,7 +98,7 @@ export function PackageWizard({ videoId, planId }: { videoId: number; planId: nu
       <section className="flex flex-col gap-1.5">
         <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400">3 · Save</span>
         <div className="flex flex-wrap gap-1.5">
-          <button className={`${btn} border-emerald-600 text-emerald-100 font-semibold`} disabled={!!busy || !title.trim()} onClick={() => void save()}>{busy === 'save' ? 'Saving…' : dirty || !pk.file ? 'Save to the report folder' : 'Saved ✓'}</button>
+          <button className={`${btn} border-emerald-600 text-emerald-100 font-semibold`} disabled={!!busy || !title.trim()} onClick={() => void save()}>{busy === 'save' ? 'Saving…' : dirty ? 'Saving…' : pk.file ? 'Saved ✓' : 'Save to the report folder'}</button>
           <button className={`${btn} border-slate-700 text-slate-300`} disabled={!title} onClick={() => copy(title, 'Title')}>Copy title</button>
           <button className={`${btn} border-slate-700 text-slate-300`} disabled={!desc} onClick={() => copy(full, 'Description and hashtags')}>Copy description</button>
           {(pk.file || pk.video) && <button className={`${btn} border-slate-700 text-slate-300`} onClick={() => reveal(pk.file || pk.video)}>Open folder</button>}

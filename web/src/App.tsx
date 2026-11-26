@@ -61,8 +61,17 @@ export function App() {
   const setCollection = (ids: string[]) => {
     setCollect(ids);
     document.querySelectorAll('iframe').forEach(f => f.contentWindow?.postMessage({ type: 'slidebook-report-select', items: ids }, '*'));
+    // Saved on every change (reorder, remove, clear) so nothing is lost before the render is done.
+    if (reportId) void api(`/api/runs/${reportId}/selection`, { method: 'PUT', json: { items: ids } }).catch(() => {});
   };
   useEffect(() => { setCollect([]); }, [reportId]);
+  // The server clears a collection once its short has rendered.
+  useEffect(() => subscribe(msg => {
+    if (msg.type === 'reportSelection' && msg.runId === reportId) {
+      setCollect(msg.items ?? []);
+      document.querySelectorAll('iframe').forEach(f => f.contentWindow?.postMessage({ type: 'slidebook-report-select', items: msg.items ?? [] }, '*'));
+    }
+  }), [reportId]);
   useEffect(() => {
     setReportItem(null);
     if (reportId) void api<{ usage?: { language?: string } }>(`/api/runs/${reportId}`)
@@ -502,7 +511,6 @@ export function App() {
       </div>
       {makeReq && <ThumbDialog req={makeReq} onClose={() => setMakeReq(null)}
         onStarted={() => {
-          if (makeReq.itemId.includes('+')) setCollection([]);
           document.querySelectorAll('iframe').forEach(f => f.contentWindow?.postMessage({ type: 'slidebook-report-refresh' }, '*'));
         }} />}
       {settingsOpen && <SettingsDialog onClose={() => setSettingsOpen(false)} onSaved={setSettings} bot={botStatus} onBot={() => setBotOpen(true)} />}

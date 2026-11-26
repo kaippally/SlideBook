@@ -162,7 +162,12 @@ SHORTS_JS = '''<script>
     btns.forEach(b => { b.disabled = on; });
     document.querySelectorAll('.item[data-item]').forEach(x => x.classList.toggle('picked', order.includes(x.dataset.item)));
   };
-  const tell = () => { lock(); parent.postMessage({ type: 'slidebook-report-selection', runId: run, items: order.slice() }, '*'); };
+  // Every tick is saved at once, so the collection survives a reload, a crash or a power cut until its short has rendered.
+  const tell = () => {
+    lock();
+    parent.postMessage({ type: 'slidebook-report-selection', runId: run, items: order.slice() }, '*');
+    fetch(`/api/runs/${run}/selection`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ items: order }) }).catch(() => {});
+  };
   const setOrder = ids => {
     order = ids.slice();
     document.querySelectorAll('.mksel input').forEach(x => { x.checked = order.includes(x.dataset.item); });
@@ -175,6 +180,13 @@ SHORTS_JS = '''<script>
     tell();
   });
   window.addEventListener('message', e => { if (e.data && e.data.type === 'slidebook-report-select') setOrder(e.data.items || []); });
+  // The collection saved before (this session or an earlier one) comes back when the report opens.
+  fetch(`/api/runs/${run}/selection`).then(r => r.json()).then(d => {
+    if (d && Array.isArray(d.items) && d.items.length) {
+      setOrder(d.items);
+      parent.postMessage({ type: 'slidebook-report-selection', runId: run, items: d.items.slice() }, '*');
+    }
+  }).catch(() => {});
   document.addEventListener('click', e => {
     if (e.target.closest('.mksel')) return;
     const it = e.target.closest('.item[data-item]');

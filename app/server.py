@@ -913,6 +913,20 @@ async def report_item_thumb_make(req, rs):
     return ok(await asyncio.to_thread(rs.make_thumb, req.match_info['id'], req.match_info['iid'], body.get('lang'), body.get('prompt'), body.get('picks')))
 
 
+@routes.get('/api/runs/{id}/selection')
+@_rs_bad
+async def report_selection(req, rs):
+    return ok({'items': rs.selection(req.match_info['id'])})
+
+
+@routes.put('/api/runs/{id}/selection')
+@_rs_bad
+async def report_selection_put(req, rs):
+    items = rs.set_selection(req.match_info['id'], (await req.json()).get('items'))
+    await core.broadcast({'type': 'reportSelection', 'runId': int(req.match_info['id']), 'items': items})
+    return ok({'items': items})
+
+
 @routes.get('/api/runs/{id}/who')
 @_rs_bad
 async def report_who(req, rs):
