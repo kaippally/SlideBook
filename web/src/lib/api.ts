@@ -12,7 +12,13 @@ export async function api<T = any>(path: string, init?: RequestInit & { json?: u
     body: json !== undefined ? JSON.stringify(json) : rest.body,
   });
   const text = await r.text();
-  const data = text ? JSON.parse(text) : null;
+  let data: any = null;
+  try {
+    data = text ? JSON.parse(text) : null;
+  } catch {
+    // Not JSON (a server error page): say what the server said, not that the reply could not be parsed.
+    throw new Error(r.ok ? 'The app sent back something unreadable.' : `${r.status} ${r.statusText}: ${text.replace(/\s+/g, ' ').slice(0, 160)}`);
+  }
   // An AI action that was already done: ask before calling Gemini again, then resend with `force`.
   if (r.status === 409 && data?.already) {
     const { askConfirm } = await import('../components/Dialog');

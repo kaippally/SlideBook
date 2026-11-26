@@ -49,9 +49,9 @@ export function ClipTray({ runId, order, onOrder, onRender }: {
         })}
       </div>
       <div className="w-[150px] shrink-0 border-l border-slate-800 p-2 flex flex-col gap-1.5 justify-center">
-        <span className="text-[10px] text-slate-500 text-center">{order.length} clip{order.length === 1 ? '' : 's'} · one short</span>
-        <button onClick={() => onRender('Malayalam')} className="px-2 py-1.5 rounded border border-fuchsia-500 text-[12px] font-semibold text-fuchsia-100 hover:bg-fuchsia-500/15">Render ML</button>
-        <button onClick={() => onRender('English')} className="px-2 py-1.5 rounded border border-sky-500 text-[12px] font-semibold text-sky-100 hover:bg-sky-500/15">Render EN</button>
+        <span className="text-[10px] text-center text-slate-500" title="Each point is rendered as its own chunk, then all are joined. Several points usually run past 3:00, so the result is a vertical video rather than a Short.">{order.length} point{order.length === 1 ? '' : 's'} · rendered in chunks, then joined</span>
+        <button onClick={() => onRender('Malayalam')} className="px-2 py-1.5 rounded border border-fuchsia-500 text-[12px] font-semibold text-fuchsia-100 hover:bg-fuchsia-500/15 disabled:opacity-30">Render ML</button>
+        <button onClick={() => onRender('English')} className="px-2 py-1.5 rounded border border-sky-500 text-[12px] font-semibold text-sky-100 hover:bg-sky-500/15 disabled:opacity-30">Render EN</button>
         <button onClick={() => onOrder([])} className="text-[10px] text-slate-500 hover:text-slate-300">Clear</button>
       </div>
     </div>

@@ -352,6 +352,7 @@ def _paired(run, it):
 
 MAX_CLIPS = 5
 MAX_CLIP_TIME = 110.0
+MULTI_CLIP_TIME = 45.0   # each point's clips in a several-point video (each point is its own chunk; no 3:00 limit)
 
 
 def skip_ranges(rec):
@@ -429,8 +430,10 @@ def segments(run, it, rec, opts, duration, max_time=MAX_CLIP_TIME):
         merged.append(dict(m))
     # Too many or too long: keep the point's own moment (and a contradiction's pair) and the ones nearest to it.
     while len(merged) > 1 and (len(merged) > MAX_CLIPS or sum(m['range'][1] - m['range'][0] for m in merged) > max_time):
-        far = max((m for m in merged if not m.get('main')), key=lambda m: abs(m['at'] - t))
-        merged.remove(far)
+        droppable = [m for m in merged if not m.get('main')]
+        if not droppable:
+            break   # only the point's own moment and its pair are left; the cut below shortens them instead
+        merged.remove(max(droppable, key=lambda m: abs(m['at'] - t)))
     # A moment that is itself longer than what is left (a long exchange) is cut short: it keeps its start.
     used, out = 0.0, []
     for m in merged:
@@ -477,7 +480,7 @@ def make(run_id, iid, force=False, lang=None):
     v, rec = video_for(run)
     duration = v['duration'] or rec.get('duration') or 0
     # Several points share one Short's three minutes: each one's clips get a share of the time.
-    budget = MAX_CLIP_TIME if len(ids) == 1 else max(15.0, 100.0 / len(ids))
+    budget = MAX_CLIP_TIME if len(ids) == 1 else MULTI_CLIP_TIME
     groups = [{'itemId': x, 'tag': it.get('tag') or '', 'speaker': it.get('speaker') or '',
                'segments': segments(run, it, rec, opts, duration, budget)} for x, (_, _, it) in zip(ids, found)]
     segs = [sg for g in groups for sg in g['segments']]
@@ -1034,9 +1037,11 @@ def _groups(p):
 
 
 def render(v, pid, progress):
-    """The short as a run of parts joined end to end, every part fading in from and out to black: the thumbnail, then
-    for each point its clips (tracked crop, subtitles, and with several clips each one's time; a contradiction gets a
-    titled blackout after its first clip) and its analysis card, then the outro. The score runs under all but the outro."""
+    """The short is made in chunks, then joined. Each point is one chunk: its clips (tracked crop, subtitles, and with
+    several clips each one's time; a contradiction gets a titled blackout after its first clip), then its analysis
+    card, every part fading in from and out to black. The join puts the thumbnail first and the outro last, lays the
+    score under everything but the outro and the Kaipps Cafe watermark over it all. One point is a Short and must stay
+    under 3:00; several points make a longer vertical video, as long as they need."""
     p = shorts.get_plan(v, pid)
     r = p['report']
     opts = {**DEFAULTS, **(r.get('opts') or {})}
@@ -1072,12 +1077,13 @@ def render(v, pid, progress):
     thumb = thumb if thumb and thumb.exists() else None
     cards = [LEAD + vo['dur'] + TAIL for vo in voices]
     titled = [len(g['segments']) > 1 and is_contradiction(g['tag']) for g in groups]
+    lengths = [sum(sg['range'][1] - sg['range'][0] for sg in g['segments']) + (TITLE_HOLD if titled[gi] else 0) + cards[gi]
+               for gi, g in enumerate(groups)]
     odur = _seconds(outro) if outro else 0.0
-    main = ((THUMB_HOLD if thumb else 0.0) + sum(sg['range'][1] - sg['range'][0] for g in groups for sg in g['segments'])
-            + sum(TITLE_HOLD for t in titled if t) + sum(cards))
+    main = (THUMB_HOLD if thumb else 0.0) + sum(lengths)
     total = main + odur
-    if total > shorts.LIMIT:
-        raise ReportShortError(f'This short would run {total:.0f} s: pick fewer points or shorten the scripts (a Short is under 3:00).')
+    if len(groups) == 1 and total > shorts.LIMIT:
+        raise ReportShortError(f'This short would run {total:.0f} s: shorten the script or the range (a Short is under 3:00).')
 
     work = DATA / 'work' / f'rshort-{v["id"]}-{pid}'
     shutil.rmtree(work, ignore_errors=True)
@@ -1097,72 +1103,91 @@ def render(v, pid, progress):
     fp = _fingerprint({'src': _stat(src), 'groups': [[sg['range'] for sg in g['segments']] for g in groups], 'crop': [cw, ch],
                        'tracks': [path_of(sg) for g in groups for sg in g['segments']], 'voices': [_stat(f) for f in voice_fs],
                        'ass': sorted((f.name, f.read_text(encoding='utf-8')) for f in work.glob('*.ass')),
-                       'outro': _stat(outro), 'music': _stat(music), 'thumb': _stat(thumb), 'logo': _stat(LOGO_PNG), 'opts': opts, 'v': 5})
+                       'outro': _stat(outro), 'music': _stat(music), 'thumb': _stat(thumb), 'logo': _stat(LOGO_PNG), 'opts': opts, 'v': 6})
     same = next((x for x in p.get('renders') or [] if x.get('hash') == fp and (MEDIA / x['url'][len('/media/'):]).exists()), None)
     if same:
         shutil.rmtree(work, ignore_errors=True)
         raise ReportShortError(f'Already rendered exactly like this on {time.strftime("%d %b %H:%M", time.localtime(same["at"]))}.')
 
-    progress('Rendering the report short')
     norm = 'aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo'
-    inputs, g_, parts = [], [], []
+    full = bool(opts.get('fullRes'))
+    ff = [tool('ffmpeg'), '-y', '-loglevel', 'error']
+
+    # ── one chunk per point: its clips, then its analysis ──
+    chunks = []
+    for gi, g in enumerate(groups):
+        progress(f'Rendering point {gi + 1} of {len(groups)}' if len(groups) > 1 else 'Rendering the report short')
+        inputs, gr, n = [], [], 0
+
+        def add(*args):
+            inputs.extend(args)
+            return sum(1 for x in inputs if x == '-i') - 1
+
+        for si, sg in enumerate(g['segments']):
+            s0, s1 = sg['range']
+            sd = s1 - s0
+            k = add('-ss', f'{s0:.3f}', '-t', f'{sd:.3f}', '-i', str(src))
+            gr.append(f"[{k}:v]crop=w={cw}:h={ch}:x='{facetrack.crop_x_expr(path_of(sg), vw, cw)}':y={cy},scale={W}:{H},setsar=1,fps=30,"
+                      f"format=yuv420p,ass=filename=seg{gi}_{si}.ass:fontsdir=.:shaping=complex,"
+                      f"fade=t=in:d={FADE:.3f},fade=t=out:st={max(0.0, sd - FADE):.3f}:d={FADE:.3f}[v{n}]")
+            gr.append(f'[{k}:a]{norm},afade=t=in:d=0.12,afade=t=out:st={max(0.0, sd - 0.35):.3f}:d=0.35[a{n}]')
+            n += 1
+            if titled[gi] and si == 0:
+                gr.append(f'color=c=black:s={W}x{H}:r=30:d={TITLE_HOLD:.3f},format=yuv420p,ass=filename=title{gi}.ass:fontsdir=.:shaping=complex[v{n}]')
+                gr.append(f'anullsrc=r=48000:cl=stereo,atrim=duration={TITLE_HOLD:.3f}[a{n}]')
+                n += 1
+        last = g['segments'][-1]['range']
+        still = work / f'last{gi}.png'
+        subprocess.run([*ff, '-ss', f'{max(0.0, last[1] - 0.08):.3f}', '-i', str(src), '-frames:v', '1', str(still)],
+                       check=True, capture_output=True, creationflags=NO_WINDOW)
+        card = cards[gi]
+        k = add('-loop', '1', '-framerate', '30', '-t', f'{card:.3f}', '-i', str(still))
+        kv = add('-i', str(voice_fs[gi]))
+        gr.append(f'[{k}:v]crop={cw}:{ch}:{int(facetrack.left_at(path_of(g["segments"][-1]), last[1] - last[0], vw, cw))}:{cy},scale={W}:{H},'
+                  f'setsar=1,gblur=sigma=30,eq=brightness=-0.30:saturation=0.7,fps=30,format=yuv420p,ass=filename=card{gi}.ass:fontsdir=.:'
+                  f'shaping=complex,fade=t=in:d={FADE:.3f},fade=t=out:st={card - FADE:.3f}:d={FADE:.3f}[v{n}]')
+        gr.append(f'[{kv}:a]{norm},adelay={int(LEAD * 1000)}:all=1,apad=whole_dur={card:.3f},atrim=duration={card:.3f}[a{n}]')
+        n += 1
+        gr.append(''.join(f'[v{i}][a{i}]' for i in range(n)) + f'concat=n={n}:v=1:a=1[vc][ac]')
+        (work / f'chunk{gi}.txt').write_text(';\n'.join(gr), encoding='utf-8')
+        out_c = work / f'chunk{gi}.mp4'
+        # Chunks are kept near-lossless: the join encodes them once more.
+        subprocess.run([*ff, *inputs, '-/filter_complex', f'chunk{gi}.txt', '-map', '[vc]', '-map', '[ac]', '-c:v', 'libx264', '-preset', 'veryfast',
+                        '-crf', '12', '-pix_fmt', 'yuv420p', '-r', '30', '-c:a', 'pcm_s16le', str(out_c.with_suffix('.mov'))],
+                       check=True, capture_output=True, cwd=str(work), creationflags=NO_WINDOW)
+        chunks.append(out_c.with_suffix('.mov'))
+
+    # ── the join: thumbnail, every chunk, outro; score and watermark over it ──
+    progress('Joining the parts' if len(groups) > 1 else 'Finishing the report short')
+    inputs, g_, parts = [], [], 0
 
     def add(*args):
         inputs.extend(args)
         return sum(1 for x in inputs if x == '-i') - 1
 
-    def blackout(dur, ass):
-        k = len(parts)
-        g_.append(f'color=c=black:s={W}x{H}:r=30:d={dur:.3f},format=yuv420p,ass=filename={ass}:fontsdir=.:shaping=complex[v{k}]')
-        g_.append(f'anullsrc=r=48000:cl=stereo,atrim=duration={dur:.3f}[a{k}]')
-        parts.append('blackout')
-
     if thumb:
         k = add('-loop', '1', '-framerate', '30', '-t', f'{THUMB_HOLD:.3f}', '-i', str(thumb))
         g_.append(f'[{k}:v]split[tb][tf];[tb]scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},gblur=sigma=30[tbg];'
                   f'[tf]scale={W}:{H}:force_original_aspect_ratio=decrease[tfg];[tbg][tfg]overlay=(W-w)/2:(H-h)/2,setsar=1,fps=30,format=yuv420p,'
-                  f'fade=t=out:st={THUMB_HOLD - FADE:.3f}:d={FADE:.3f}[v0]')
-        g_.append(f'anullsrc=r=48000:cl=stereo,atrim=duration={THUMB_HOLD:.3f}[a0]')
-        parts.append('thumb')
-    for gi, g in enumerate(groups):
-        for si, sg in enumerate(g['segments']):
-            s0, s1 = sg['range']
-            sd = s1 - s0
-            k = add('-ss', f'{s0:.3f}', '-t', f'{sd:.3f}', '-i', str(src))
-            n = len(parts)
-            g_.append(f"[{k}:v]crop=w={cw}:h={ch}:x='{facetrack.crop_x_expr(path_of(sg), vw, cw)}':y={cy},scale={W}:{H},setsar=1,fps=30,"
-                      f"format=yuv420p,ass=filename=seg{gi}_{si}.ass:fontsdir=.:shaping=complex,"
-                      f"fade=t=in:d={FADE:.3f},fade=t=out:st={max(0.0, sd - FADE):.3f}:d={FADE:.3f}[v{n}]")
-            g_.append(f'[{k}:a]{norm},afade=t=in:d=0.12,afade=t=out:st={max(0.0, sd - 0.35):.3f}:d=0.35[a{n}]')
-            parts.append('clip')
-            if titled[gi] and si == 0:
-                blackout(TITLE_HOLD, f'title{gi}.ass')
-        last = g['segments'][-1]['range']
-        still = work / f'last{gi}.png'
-        subprocess.run([tool('ffmpeg'), '-y', '-v', 'error', '-ss', f'{max(0.0, last[1] - 0.08):.3f}', '-i', str(src), '-frames:v', '1', str(still)],
-                       check=True, capture_output=True, creationflags=NO_WINDOW)
-        card = cards[gi]
-        k = add('-loop', '1', '-framerate', '30', '-t', f'{card:.3f}', '-i', str(still))
-        kv = add('-i', str(voice_fs[gi]))
-        n = len(parts)
-        g_.append(f'[{k}:v]crop={cw}:{ch}:{int(facetrack.left_at(path_of(g["segments"][-1]), last[1] - last[0], vw, cw))}:{cy},scale={W}:{H},'
-                  f'setsar=1,gblur=sigma=30,eq=brightness=-0.30:saturation=0.7,fps=30,format=yuv420p,ass=filename=card{gi}.ass:fontsdir=.:'
-                  f'shaping=complex,fade=t=in:d={FADE:.3f},fade=t=out:st={card - FADE:.3f}:d={FADE:.3f}[v{n}]')
-        g_.append(f'[{kv}:a]{norm},adelay={int(LEAD * 1000)}:all=1,apad=whole_dur={card:.3f},atrim=duration={card:.3f}[a{n}]')
-        parts.append('card')
+                  f'fade=t=out:st={THUMB_HOLD - FADE:.3f}:d={FADE:.3f}[v{parts}]')
+        g_.append(f'anullsrc=r=48000:cl=stereo,atrim=duration={THUMB_HOLD:.3f}[a{parts}]')
+        parts += 1
+    for c in chunks:
+        k = add('-i', str(c))
+        g_.append(f'[{k}:v]setsar=1,fps=30,format=yuv420p[v{parts}]')
+        g_.append(f'[{k}:a]{norm}[a{parts}]')
+        parts += 1
     if outro:
         k = add('-i', str(outro))
-        n = len(parts)
         g_.append(f'[{k}:v]split[ob][of];[ob]scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},gblur=sigma=30,'
                   f'eq=brightness=-0.15[obg];[of]scale={W}:{H}:force_original_aspect_ratio=decrease[ofg];'
-                  f'[obg][ofg]overlay=(W-w)/2:(H-h)/2,setsar=1,fps=30,format=yuv420p,fade=t=in:d={FADE:.3f}[v{n}]')
-        g_.append(f'[{k}:a]{norm},apad=whole_dur={odur:.3f},atrim=duration={odur:.3f}[a{n}]' if _has_audio(outro)
-                  else f'anullsrc=r=48000:cl=stereo,atrim=duration={odur:.3f}[a{n}]')
-        parts.append('outro')
-    g_.append(''.join(f'[v{i}][a{i}]' for i in range(len(parts))) + f'concat=n={len(parts)}:v=1:a=1[vc][ac]')
+                  f'[obg][ofg]overlay=(W-w)/2:(H-h)/2,setsar=1,fps=30,format=yuv420p,fade=t=in:d={FADE:.3f}[v{parts}]')
+        g_.append(f'[{k}:a]{norm},apad=whole_dur={odur:.3f},atrim=duration={odur:.3f}[a{parts}]' if _has_audio(outro)
+                  else f'anullsrc=r=48000:cl=stereo,atrim=duration={odur:.3f}[a{parts}]')
+        parts += 1
+    g_.append(''.join(f'[v{i}][a{i}]' for i in range(parts)) + f'concat=n={parts}:v=1:a=1[vc][ac]')
     vmap = '[vc]'
     if opts.get('watermark', True) and LOGO_PNG.exists():
-        # The Kaipps Cafe logo at 20% over the whole short, top right.
         k = add('-loop', '1', '-i', str(LOGO_PNG))
         g_.append(f'[{k}:v]crop=746:746:143:128,scale={WM_SIZE}:-1,format=rgba,colorchannelmixer=aa={WM_ALPHA}[wm];'
                   f'[vc][wm]overlay=W-w-{WM_MARGIN}:{WM_MARGIN}:shortest=1:format=auto,format=yuv420p[vw]')
@@ -1183,12 +1208,11 @@ def render(v, pid, progress):
     out_dir = MEDIA / 'shorts'
     out_dir.mkdir(parents=True, exist_ok=True)
     out = out_dir / f'v{v["id"]}-r{pid}-{int(time.time())}.mp4'
-    full = bool(opts.get('fullRes'))
     cover = []
     if thumb:
         k = add('-i', str(thumb))
         cover = ['-map', f'{k}:v', '-c:v:1', 'mjpeg', '-disposition:v:1', 'attached_pic']
-    subprocess.run([tool('ffmpeg'), '-y', '-loglevel', 'error', *inputs, '-/filter_complex', 'graph.txt',
+    subprocess.run([*ff, *inputs, '-/filter_complex', 'graph.txt',
                     '-map', vmap, '-map', amap, *cover, '-c:v:0', 'libx264', *(['-preset', 'medium', '-crf', '19'] if full else ['-preset', 'veryfast', '-crf', '21']),
                     '-pix_fmt:v:0', 'yuv420p', '-r:v:0', '30', '-c:a', 'aac', '-b:a', '192k', '-movflags', '+faststart', str(out)],
                    check=True, capture_output=True, cwd=str(work), creationflags=NO_WINDOW)

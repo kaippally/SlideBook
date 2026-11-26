@@ -757,6 +757,12 @@ def _rs_bad(fn):
             return await fn(req, report_shorts)
         except analysis.AnalysisError as e:
             return bad(str(e))
+        except web.HTTPException:
+            raise
+        except Exception as e:
+            # Anything unexpected still answers in JSON, so the page shows the reason instead of a parse error.
+            log.exception('report shorts: %s failed', req.path)
+            return bad(f'{type(e).__name__}: {e}', 500)
     return handler
 
 
