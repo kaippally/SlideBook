@@ -11,7 +11,8 @@ import { AssetBin } from './AssetBin';
 import { ShortTracks, type ClipSel } from './ShortTracks';
 import { Splitter, usePanelSize } from './Splitter';
 import { useSoundFx, useSoundLengths } from '../lib/soundfx';
-import { ShortsShelf } from './ShortsShelf';
+import { ShortsShelf, shelfItems } from './ShortsShelf';
+import { PackageWizard } from './PackageWizard';
 import { openWindow } from '../lib/windows';
 import { useVideos } from '../lib/videos';
 
@@ -210,6 +211,8 @@ export function VideoBrowser() {
   const [draft, setDraft] = useState<ShortPlan | null>(null);
   const [leftTab, setLeftTab] = useState<'videos' | 'shorts'>(() => getUiSetting('videos:leftTab') === 'shorts' ? 'shorts' : 'videos');
   const [shortUrl, setShortUrl] = useState<string | null>(null);
+  const shortsMode = leftTab === 'shorts';
+  const shortItem = useMemo(() => shelfItems(videos).find(x => x.render.url === shortUrl) ?? null, [videos, shortUrl]);
   const openPlan = useRef<number | null>(null);
   const [clipSel, setClip] = useState<ClipSel>(null);
   const [lib, reloadLib] = useSoundFx();
@@ -450,7 +453,9 @@ export function VideoBrowser() {
 
   return (
     <div className="h-screen grid bg-[#0b0e13] text-slate-200"
-      style={{ gridTemplateColumns: `${libW}px auto minmax(0,1fr)${builder && sel ? ` auto ${rightW}px` : ''}`, gridTemplateRows: `minmax(0,1fr) auto ${bottomH}px` }}>
+      style={shortsMode
+        ? { gridTemplateColumns: `${libW}px auto minmax(0,1fr) 380px`, gridTemplateRows: 'minmax(0,1fr)' }
+        : { gridTemplateColumns: `${libW}px auto minmax(0,1fr)${builder && sel ? ` auto ${rightW}px` : ''}`, gridTemplateRows: `minmax(0,1fr) auto ${bottomH}px` }}>
       {/* Library */}
       <aside className="flex flex-col min-h-0 border-r border-slate-800">
         <div className="flex border-b border-slate-800 text-[12px]">
@@ -462,7 +467,7 @@ export function VideoBrowser() {
           ))}
         </div>
         {leftTab === 'shorts' ? (
-          <ShortsShelf videos={videos} current={shortUrl} onPlay={setShortUrl} onOpen={openShort} onPickFolder={pickFolder} />
+          <ShortsShelf videos={videos} current={shortItem?.plan.id ?? null} onPlay={i => setShortUrl(i.render.url)} />
         ) : <>
         <div className="p-2 flex gap-1 border-b border-slate-800">
           <input value={link} onChange={e => setLink(e.target.value)} onKeyDown={e => { if (e.key === 'Enter') void add(); }}
@@ -509,9 +514,10 @@ export function VideoBrowser() {
       <main className="min-h-0 min-w-0 flex flex-col bg-black">
         <div className="px-3 py-1.5 border-b border-slate-800 text-[12px] flex items-center gap-2 min-w-0">
           <span className="truncate">
-            {sel ? <><span className="font-semibold">{sel.title || sel.url}</span>{sel.uploader && <span className="text-slate-500"> · {sel.uploader}</span>}{sentBy(sel) && <span className="text-sky-300/80"> · sent by {sentBy(sel)}</span>}</> : <span className="text-slate-500">Pick a video</span>}
+            {shortsMode ? (shortItem ? <><span className="font-semibold">{shortItem.plan.report?.package?.title || shortItem.plan.title}</span><span className="text-slate-500"> · {shortItem.video.title}</span></> : <span className="text-slate-500">Pick a short</span>)
+              : sel ? <><span className="font-semibold">{sel.title || sel.url}</span>{sel.uploader && <span className="text-slate-500"> · {sel.uploader}</span>}{sentBy(sel) && <span className="text-sky-300/80"> · sent by {sentBy(sel)}</span>}</> : <span className="text-slate-500">Pick a video</span>}
           </span>
-          {builder && draft && (
+          {!shortsMode && builder && draft && (
             <div className="ml-auto flex shrink-0 rounded border border-slate-700 overflow-hidden text-[11px]">
               {(['short', 'source'] as const).map(m => (
                 <button key={m} onClick={() => setView(m)} className={`px-2 py-0.5 ${view === m ? 'bg-slate-700 text-white' : 'text-slate-400 hover:text-slate-200'}`}>
@@ -522,8 +528,9 @@ export function VideoBrowser() {
           )}
         </div>
         <div className="flex-1 min-h-0 relative grid place-items-center">
-          {leftTab === 'shorts' && shortUrl ? (
+          {shortsMode ? (shortUrl ? (
             <video key={shortUrl} src={shortUrl} controls autoPlay className="absolute inset-0 w-full h-full object-contain" />
+          ) : <div className="text-slate-500 text-sm">Pick a short on the left to play it, and write its title and description on the right.</div>
           ) : ready && sel ? (
             <div className="absolute inset-0 flex min-w-0">
               <div style={{ width: queueW }} className="shrink-0 min-w-0 bg-[#0b0e13] border-r border-slate-800">
@@ -557,16 +564,23 @@ export function VideoBrowser() {
         </div>
       </main>
 
-      {builder && sel && <Splitter dir="col" size={rightW} onSize={setRightW} onReset={resetRightW} sign={-1} />}
-      {builder && sel && (
+      {!shortsMode && builder && sel && <Splitter dir="col" size={rightW} onSize={setRightW} onReset={resetRightW} sign={-1} />}
+      {shortsMode && (
+        <aside className="min-h-0 border-l border-slate-800 bg-[#0b0d12]">
+          {shortItem ? <PackageWizard key={shortItem.plan.id} videoId={shortItem.video.id} planId={shortItem.plan.id} />
+            : <p className="p-3 text-[11px] text-slate-500">The title and description of the short you pick appear here.</p>}
+        </aside>
+      )}
+      {!shortsMode && builder && sel && (
         <ShortBuilder video={sel} tr={tr} plan={draft} segs={segs} total={total} time={time}
           onSelect={selectPlan} onPlayPlan={playPlan} onPatch={patch} onSeek={seek} onPlayEdit={togglePlayEdit} playing={playEdit} onPickFolder={pickFolder}
           lib={lib} reloadLib={reloadLib} clip={clipSel} onClip={setClip} />
       )}
 
-      <div className="col-span-full"><Splitter dir="row" size={bottomH} onSize={setBottomH} onReset={resetBottomH} sign={-1} /></div>
+      {!shortsMode && <div className="col-span-full"><Splitter dir="row" size={bottomH} onSize={setBottomH} onReset={resetBottomH} sign={-1} /></div>}
 
       {/* Control */}
+      {!shortsMode && (
       <section className="col-span-full min-h-0 overflow-auto border-t border-slate-800 bg-[#11151c] px-3 py-2 flex flex-col gap-2">
         {stageOn && draft && (
           <ShortTracks plan={draft} segs={segs} total={total} tr={tr} time={time} lib={lib} lengths={lengths}
@@ -657,7 +671,7 @@ export function VideoBrowser() {
             </div>
           </div>
         )}
-      </section>
+      </section>)}
 
       {folderAsk && <FolderDialog initial={folderAsk.initial} onClose={() => { folderAsk.resolve(''); setFolderAsk(null); }}
         onPick={f => { folderAsk.resolve(f); setFolderAsk(null); }} />}

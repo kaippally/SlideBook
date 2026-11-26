@@ -177,7 +177,11 @@ export interface ShortImage { id: number; url: string; prompt: string; why: stri
 export type QueueState = 'waiting' | 'pictures' | 'voice' | 'subtitles' | 'framing' | 'ready' | 'rendering' | 'done' | 'failed';
 
 /** A short made from a report point: which point, and the voice-over once it is made. */
-export interface ReportShortInfo { runId: number; itemId: string; tag: string; speaker: string; language: string; lang?: string; voice?: { url: string; dur: number } }
+export interface ReportShortInfo {
+  runId: number; itemId: string; itemIds?: string[]; tag: string; speaker: string; language: string; lang?: string;
+  voice?: { url: string; dur: number }; thumb?: string;
+  package?: { titles?: string[]; title?: string; description?: string; hashtags?: string[] };
+}
 
 export interface ShortPlan {
   id: number;

@@ -724,7 +724,7 @@ async def run_report_html(req):
     rec = db.get_record(run['record_id'], full=False) or {}
     page = report_html.render(json.loads(run['result']), url=rec.get('url', ''), video_id=analysis.youtube_id(rec.get('url') or ''),
                               made_at=run['created_at'], screen=req.query.get('screen') == '1',
-                              tally=_report_tally(run, rec), language=(run.get('usage') or {}).get('language', ''), run_id=run['id'])
+                              tally=_report_tally(run, rec), language=(run.get('usage') or {}).get('language', ''), run_id=run['id'] if req.query.get('app') == '1' else None)
     return web.Response(text=page, content_type='text/html', charset='utf-8', headers={'Cache-Control': 'no-store'})
 
 
@@ -929,6 +929,39 @@ async def report_who_put(req, rs):
     if not str(body.get('url') or '').startswith('/media/frames/'):
         return bad('not a frame')
     return ok(rs.set_who(body['url'], body.get('name')))
+
+
+@routes.get('/api/videos/{id}/plans/{pid}/package')
+@_rs_bad
+async def short_package(req, rs):
+    return ok(await asyncio.to_thread(rs.package_state, int(req.match_info['id']), int(req.match_info['pid'])))
+
+
+@routes.post('/api/videos/{id}/plans/{pid}/package/titles')
+@_rs_bad
+async def short_package_titles(req, rs):
+    out = await asyncio.to_thread(rs.package_titles, int(req.match_info['id']), int(req.match_info['pid']))
+    await videos.publish(int(req.match_info['id']))
+    return ok(out)
+
+
+@routes.post('/api/videos/{id}/plans/{pid}/package/description')
+@_rs_bad
+async def short_package_description(req, rs):
+    body = (await req.json()) if req.can_read_body else {}
+    out = await asyncio.to_thread(rs.package_description, int(req.match_info['id']), int(req.match_info['pid']), body.get('title'))
+    await videos.publish(int(req.match_info['id']))
+    return ok(out)
+
+
+@routes.put('/api/videos/{id}/plans/{pid}/package')
+@_rs_bad
+async def short_package_save(req, rs):
+    body = await req.json()
+    out = await asyncio.to_thread(rs.save_package, int(req.match_info['id']), int(req.match_info['pid']), body.get('title'),
+                                  body.get('description'), body.get('hashtags'), body.get('titles'))
+    await videos.publish(int(req.match_info['id']))
+    return ok(out)
 
 
 @routes.post('/api/videos/play')
@@ -1483,6 +1516,8 @@ def make_app():
         app['transcribe'] = asyncio.create_task(shorts.transcribe_worker())
         app['mark'] = asyncio.create_task(shorts.mark_worker())
         shorts.resume_queue()
+        import report_shorts
+        asyncio.ensure_future(asyncio.to_thread(report_shorts.export_all))   # report shorts into their project folders
         app['queue'] = asyncio.create_task(shorts.queue_worker())
         # The open and the on-air book get their clip posters made now, before anyone steps.
         for bid in {(core.state.get(k) or {}).get('bookId') for k in ('view', 'live')} - {None}:

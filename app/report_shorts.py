@@ -19,7 +19,7 @@ import report_html
 import shorts
 import tts
 import videos
-from paths import DATA, LOGO_PNG, MEDIA, SHORT_ASSETS, STUDIOMATE, tool
+from paths import DATA, LOGO_PNG, MEDIA, REPORTS_REPO, SHORT_ASSETS, STUDIOMATE, tool
 
 log = logging.getLogger('slidebook.reportshorts')
 NO_WINDOW = videos.NO_WINDOW
@@ -489,6 +489,7 @@ def make(run_id, iid, force=False, lang=None):
         for x in p0.get('renders') or []:
             if x['url'].startswith('/media/shorts/'):
                 (MEDIA / x['url'][len('/media/'):]).unlink(missing_ok=True)
+        unexport(p0)
         db.update_video(v0['id'], plans=[p for p in db.get_video(v0['id'])['plans'] if p['id'] != p0['id']])
         v = db.get_video(v['id'])
     lines = ((db.get_video(v['id'], full=True).get('transcript') or {}).get('lines')) or []
@@ -1221,3 +1222,197 @@ def render(v, pid, progress):
     renders = [{'url': f'/media/shorts/{out.name}', 'length': round(total, 2), 'saved': '', 'at': time.time(), 'full': full,
                 'source': f'{vw}x{vh}', 'hash': fp}] + (p.get('renders') or [])
     shorts.save_plan(v['id'], pid, renders=renders, length=round(total, 2))
+    try:
+        export(v['id'], pid)
+    except Exception as e:
+        log.warning('could not copy short %s into its project folder: %s', pid, e)
+
+
+# ── the project folder and the upload package ─────────────────────────────────
+# Every rendered report short is also kept in its report's project folder in the K-Ai-Repo checkout:
+# reports/<date>-<videoId>-<en|ml>-r<run>/shorts/. That subfolder is gitignored there, and StudioMate's publisher
+# leaves it in place when it rebuilds a report, so the videos never reach the public repo. Beside each video goes
+# its package: the chosen title and the description with hashtags, for uploading to YouTube and Instagram by hand.
+
+STANDARD_TAGS = ['#KaippsCafe', '#NishadKaippally']
+
+
+def project_dir(run_id):
+    """The report's own folder (the same name StudioMate's publisher gives it), and its shorts/ inside."""
+    run = db.get_run(int(run_id))
+    rec = db.get_record(run['record_id'], full=False) or {}
+    vid = analysis.youtube_id(rec.get('url') or '') or 'video'
+    lang = 'ml' if (run.get('usage') or {}).get('language') == 'Malayalam' else 'en'
+    day = time.strftime('%Y-%m-%d', time.gmtime(run['created_at']))
+    return REPORTS_REPO / 'reports' / f'{day}-{vid}-{lang}-r{run["id"]}' / 'shorts'
+
+
+def _stem(p):
+    r = p['report']
+    title = ((r.get('package') or {}).get('title') or p['title'] or 'short')
+    lang = 'ML' if (r.get('lang') or r.get('language')) == 'Malayalam' else 'EN'
+    return f'{videos._safe_name(title)[:70].strip()} - {lang} - {p["id"]}'
+
+
+def _owned(d, pid):
+    """This short's files in the folder: they all end in its plan id (the title part may have changed since)."""
+    return [f for f in d.glob(f'* - {pid}.*')] if d.exists() else []
+
+
+def export(vid, pid):
+    """Copies the short's newest render, and writes its package, into the report's project folder. The previous
+    copy under another title is replaced. Returns the video's path there ('' when there is no render yet)."""
+    p = shorts.get_plan(db.get_video(vid), pid)
+    r = p.get('report')
+    if not r:
+        return ''
+    d = project_dir(r['runId'])
+    d.mkdir(parents=True, exist_ok=True)
+    stem = _stem(p)
+    for f in _owned(d, pid):
+        if f.stem != stem:
+            f.unlink(missing_ok=True)
+    saved = ''
+    render = (p.get('renders') or [None])[0]
+    if render and _media(render['url']) and _media(render['url']).exists():
+        dest = d / f'{stem}.mp4'
+        src = _media(render['url'])
+        if not dest.exists() or dest.stat().st_size != src.stat().st_size or dest.stat().st_mtime < src.stat().st_mtime:
+            shutil.copy2(src, dest)
+        saved = str(dest)
+        if render.get('saved') != saved:
+            renders = [{**render, 'saved': saved}] + (p.get('renders') or [])[1:]
+            shorts.save_plan(vid, pid, renders=renders)
+    pk = r.get('package') or {}
+    if pk.get('title') or pk.get('description'):
+        tags = ' '.join(pk.get('hashtags') or STANDARD_TAGS)
+        (d / f'{stem}.txt').write_text(
+            f'TITLE\n{pk.get("title") or ""}\n\nDESCRIPTION\n{pk.get("description") or ""}\n\n{tags}\n'
+            + (f'\nOTHER TITLES\n' + '\n'.join(t for t in pk.get('titles') or [] if t != pk.get('title')) + '\n' if pk.get('titles') else ''),
+            encoding='utf-8')
+    return saved
+
+
+def unexport(p):
+    r = p.get('report')
+    if r:
+        for f in _owned(project_dir(r['runId']), p['id']):
+            f.unlink(missing_ok=True)
+
+
+def export_all():
+    """Every report short already rendered, into its project folder (once, for shorts made before this existed)."""
+    n = 0
+    for v in db.list_videos():
+        for p in v.get('plans') or []:
+            if p.get('report') and p.get('renders'):
+                try:
+                    if export(v['id'], p['id']):
+                        n += 1
+                except Exception as e:
+                    log.info('export of short %s failed: %s', p['id'], e)
+    return n
+
+
+def _context(p):
+    """What the short says, for writing its title and description: each point's verdict, heading and body."""
+    r = p['report']
+    lang = r.get('lang') or r.get('language') or 'English'
+    rows = []
+    for g in _groups(p):
+        try:
+            sc = script(r['runId'], g['itemId'], lang)
+        except analysis.AnalysisError:
+            continue
+        rows.append(f'- [{g["tag"]}] {g["speaker"]}: {sc.get("heading") or ""} — {(sc.get("body") or "")[:600]}')
+    run = db.get_run(r['runId'])
+    rec = db.get_record(run['record_id'], full=False) or {}
+    return lang, rec, '\n'.join(rows)
+
+
+def package_state(vid, pid):
+    p = shorts.get_plan(db.get_video(vid), pid)
+    r = p.get('report') or {}
+    pk = r.get('package') or {}
+    d = project_dir(r['runId']) if r else None
+    return {'titles': pk.get('titles') or [], 'title': pk.get('title') or '', 'description': pk.get('description') or '',
+            'hashtags': pk.get('hashtags') or STANDARD_TAGS, 'standard': STANDARD_TAGS, 'lang': r.get('lang') or r.get('language') or '',
+            'folder': str(d) if d else '', 'file': str(d / f'{_stem(p)}.txt') if d and (d / f'{_stem(p)}.txt').exists() else '',
+            'video': ((p.get('renders') or [{}])[0]).get('saved') or ''}
+
+
+def _save_package(vid, pid, **fields):
+    p = shorts.get_plan(db.get_video(vid), pid)
+    r = p['report']
+    shorts.save_plan(vid, pid, report={**r, 'package': {**(r.get('package') or {}), **fields}})
+
+
+def package_titles(vid, pid):
+    """Three titles, each from a different angle, in the short's language."""
+    p = shorts.get_plan(db.get_video(vid), pid)
+    lang, rec, ctx = _context(p)
+    raw = shorts._ask(
+        f'You title vertical videos for "Kaipps Cafe", a fact-checking channel, for YouTube and Instagram. Write THREE titles in '
+        f'{lang} (for Malayalam, write it the way Kerala viewers talk; common English terms may stay in English; call a contradiction '
+        '"ഇരട്ടത്താപ്പ്"). Each at most 70 '
+        'characters, each from a different angle: (1) the verdict stated plainly, (2) a curiosity hook that makes people want to '
+        'watch, (3) a sharp short quote or contrast from the video. Name the speaker in at least one. No hashtags, no emojis, no '
+        'clickbait that the video does not deliver. Respond ONLY with JSON {"titles":["...","...","..."]}.\n\n'
+        f'Original video: {rec.get("title") or ""}\nWhat the short shows:\n{ctx}', 0.7)
+    titles = [' '.join(str(t).split())[:100] for t in raw.get('titles') or [] if str(t).strip()][:3]
+    if not titles:
+        raise ReportShortError('Gemini wrote no titles.')
+    _save_package(vid, pid, titles=titles, title=(p['report'].get('package') or {}).get('title') or titles[0])
+    return package_state(vid, pid)
+
+
+def package_description(vid, pid, title=None):
+    """The description and hashtags for the chosen title, in the short's language. The two standard tags always lead."""
+    p = shorts.get_plan(db.get_video(vid), pid)
+    lang, rec, ctx = _context(p)
+    title = title or (p['report'].get('package') or {}).get('title') or p['title']
+    raw = shorts._ask(
+        f'Write the description for a vertical video titled "{title}" on the fact-checking channel "Kaipps Cafe" by Nishad '
+        f'Kaippally, for YouTube and Instagram, in {lang} (for Malayalam, the way Kerala viewers talk; common English terms may '
+        'stay in English; call a contradiction "ഇരട്ടത്താപ്പ്"). 60-120 words in 2-4 short paragraphs: a first line that hooks, what the video shows and the verdict on '
+        'each point, a fair one-line note that the clip is quoted for commentary and fact-checking, and an invitation to follow '
+        'Kaipps Cafe. Plain text, no hashtags inside the text, no links, no emojis except at most one. Then 6-10 topical hashtags '
+        '(no spaces inside a tag; English or Malayalam), not including #KaippsCafe or #NishadKaippally. '
+        'Respond ONLY with JSON {"description":"...","hashtags":["#...","#..."]}.\n\n'
+        f'Original video: {rec.get("title") or ""} ({rec.get("url") or ""})\nWhat the short shows:\n{ctx}', 0.6)
+    desc = str(raw.get('description') or '').strip()
+    if not desc:
+        raise ReportShortError('Gemini wrote no description.')
+    yt = analysis.youtube_id(rec.get('url') or '')
+    if yt or rec.get('url'):
+        desc += f'\n\nOriginal video: {f"https://www.youtube.com/watch?v={yt}" if yt else rec["url"]}'
+    tags = _tags(raw.get('hashtags') or [], short=float(p.get('length') or 0) <= shorts.LIMIT)
+    _save_package(vid, pid, title=title, description=desc, hashtags=tags)
+    return package_state(vid, pid)
+
+
+def _tags(tags, short=False):
+    out = list(STANDARD_TAGS) + (['#Shorts'] if short else [])
+    for t in tags:
+        t = '#' + re.sub(r'\s+', '', str(t)).lstrip('#')
+        if len(t) > 1 and t.lower() not in {x.lower() for x in out}:
+            out.append(t)
+    return out[:15]
+
+
+def save_package(vid, pid, title=None, description=None, hashtags=None, titles=None):
+    """The operator's edits, then the package (and the video) into the project folder."""
+    fields = {}
+    if title is not None:
+        fields['title'] = ' '.join(str(title).split())[:100]
+    if description is not None:
+        fields['description'] = str(description).strip()[:5000]
+    if hashtags is not None:
+        items = hashtags.split() if isinstance(hashtags, str) else hashtags
+        fields['hashtags'] = _tags(items)
+    if isinstance(titles, list):
+        fields['titles'] = [' '.join(str(t).split())[:100] for t in titles if str(t).strip()][:3]
+    if fields:
+        _save_package(vid, pid, **fields)
+    export(vid, pid)
+    return package_state(vid, pid)

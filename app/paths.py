@@ -30,6 +30,8 @@ MODELS = BASE / 'models'
 # StudioMate's outro library and music folder: the report shorts pick their outro and score from these.
 STUDIOMATE = Path(r'C:\KC_Assets\StudioMate')
 SHORT_ASSETS = DATA / 'short-assets'
+# The reports' project folders (the K-Ai-Repo checkout StudioMate publishes from): each report short is kept there too.
+REPORTS_REPO = Path(r'C:\KC_Assets\K-Ai-Repo')
 DB_FILE = DATA / 'slidebook.db'
 PORT = 8780
 

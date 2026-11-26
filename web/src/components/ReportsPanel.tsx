@@ -95,5 +95,5 @@ export function ReportsPanel({ selected, onSelect }: { selected: number | null; 
 }
 
 export function ReportView({ runId }: { runId: number }) {
-  return <iframe key={runId} src={`/api/runs/${runId}/report.html?screen=1`} className="absolute inset-0 z-20 w-full h-full bg-white" title="Report" />;
+  return <iframe key={runId} src={`/api/runs/${runId}/report.html?screen=1&app=1`} className="absolute inset-0 z-20 w-full h-full bg-white" title="Report" />;
 }
