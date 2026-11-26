@@ -7,6 +7,7 @@ import { SlidesPanel } from './components/SlidesPanel';
 import { ReportView, ReportsPanel } from './components/ReportsPanel';
 import { ShortDefaultsPanel, type ShortLang } from './components/ShortDefaultsPanel';
 import { ThumbDialog, type MakeRequest } from './components/ThumbDialog';
+import { ClipTray } from './components/ClipTray';
 import { getUiSetting, setUiSetting } from './lib/uiSettings';
 import { ClipPanel } from './components/ClipPanel';
 import { Inspector, type InspectorActions, type VideoActions } from './components/Inspector';
@@ -55,6 +56,13 @@ export function App() {
   const [reportItem, setReportItem] = useState<string | null>(null);
   const [reportLang, setReportLang] = useState<ShortLang>('English');
   const [makeReq, setMakeReq] = useState<MakeRequest | null>(null);
+  // Report points ticked with Select, in play order: the clip collection along the bottom of the report.
+  const [collect, setCollect] = useState<string[]>([]);
+  const setCollection = (ids: string[]) => {
+    setCollect(ids);
+    document.querySelectorAll('iframe').forEach(f => f.contentWindow?.postMessage({ type: 'slidebook-report-select', items: ids }, '*'));
+  };
+  useEffect(() => { setCollect([]); }, [reportId]);
   useEffect(() => {
     setReportItem(null);
     if (reportId) void api<{ usage?: { language?: string } }>(`/api/runs/${reportId}`)
@@ -68,6 +76,7 @@ export function App() {
         if (e.data.lang === 'English' || e.data.lang === 'Malayalam') setReportLang(e.data.lang);
       }
       if (e.data?.type === 'slidebook-preview-short') previewShort(String(e.data.url));
+      if (e.data?.type === 'slidebook-report-selection' && Array.isArray(e.data.items)) setCollect(e.data.items.map(String));
       if (e.data?.type === 'slidebook-make-short' && (e.data.lang === 'English' || e.data.lang === 'Malayalam'))
         setMakeReq({ runId: Number(e.data.runId), itemId: String(e.data.itemId), lang: e.data.lang, force: !!e.data.force });
     };
@@ -440,7 +449,11 @@ export function App() {
         </div>
         <div className="relative flex-1 min-w-0 min-h-0 flex flex-col bg-[#08090c]">
           {leftTab === 'reports' && (reportId
-            ? <ReportView runId={reportId} />
+            ? <div className="absolute inset-0 z-20 flex flex-col">
+                <div className="relative flex-1 min-h-0"><ReportView runId={reportId} /></div>
+                {collect.length > 0 && <ClipTray runId={reportId} order={collect} onOrder={setCollection}
+                  onRender={lang => setMakeReq({ runId: reportId, itemId: collect.join('+'), lang, force: false })} />}
+              </div>
             : <div className="absolute inset-0 z-20 grid place-items-center bg-[#08090c] text-[12px] text-slate-500">Pick a report on the left, or write a new one.</div>)}
           <div className="flex items-center gap-2 px-3 py-1.5 border-b border-slate-800 text-[12px]">
             <span className="font-semibold text-slate-100 truncate">{book?.title ?? 'No book open'}</span>
@@ -483,12 +496,15 @@ export function App() {
         </div>
         {leftTab === 'reports'
           ? <div className="w-[360px] shrink-0 border-l border-slate-800 min-h-0"><ShortDefaultsPanel runId={reportId} itemId={reportItem} lang={reportLang} onLang={setReportLang} onPreview={previewShort}
-              onMake={(itemId, lang, force) => reportId && setMakeReq({ runId: reportId, itemId, lang, force })} /></div>
+              locked={collect.length > 0} onMake={(itemId, lang, force) => reportId && setMakeReq({ runId: reportId, itemId, lang, force })} /></div>
           : <Inspector book={book} page={page} state={slideState} onState={setSlideState} a={actions} hasVideo={hasVideo}
               stage={book?.source?.video && canvasMode === 'edit' ? stageSel : 'slide'} va={videoActions} fetching={fetching === book?.id} />}
       </div>
       {makeReq && <ThumbDialog req={makeReq} onClose={() => setMakeReq(null)}
-        onStarted={() => document.querySelectorAll('iframe').forEach(f => f.contentWindow?.postMessage({ type: 'slidebook-report-refresh' }, '*'))} />}
+        onStarted={() => {
+          if (makeReq.itemId.includes('+')) setCollection([]);
+          document.querySelectorAll('iframe').forEach(f => f.contentWindow?.postMessage({ type: 'slidebook-report-refresh' }, '*'));
+        }} />}
       {settingsOpen && <SettingsDialog onClose={() => setSettingsOpen(false)} onSaved={setSettings} bot={botStatus} onBot={() => setBotOpen(true)} />}
       {botOpen && <BotDialog status={botStatus} onClose={() => { setBotOpen(false); setBotDismissed(botKey); }} />}
       {confirmDel && book && (

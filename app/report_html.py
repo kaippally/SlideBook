@@ -76,9 +76,7 @@ h2 { font-size: 20px; margin: 22px 0 10px; padding-bottom: 4px; border-bottom: 3
 .mksel { display: inline-flex; align-items: center; gap: 4px; font: 600 12px 'Segoe UI', sans-serif; color: #475569; cursor: pointer; padding: 3px 6px; border-radius: 6px; border: 1.5px solid #cbd5e1 }
 .mksel:has(input:checked) { border-color: #d97706; background: #fffbeb; color: #92400e }
 .item.picked { box-shadow: inset 4px 0 0 #d97706 }
-.mkbar { position: fixed; left: 50%; transform: translateX(-50%); bottom: 12px; display: none; align-items: center; gap: 8px; padding: 8px 12px; border-radius: 12px; background: #0f172a; color: #f8fafc; font: 600 13px 'Segoe UI', sans-serif; box-shadow: 0 8px 30px rgba(0,0,0,.35); z-index: 10 }
-.mkbar.on { display: flex } .mkbar button { padding: 5px 10px; border-radius: 8px; border: 0; font: 700 12px 'Segoe UI', sans-serif; cursor: pointer }
-.mkbar .go { background: #c026d3; color: #fff } .mkbar .clear { background: transparent; color: #94a3b8 }
+.mks:disabled { opacity: .35; cursor: not-allowed }
 body.screen { padding-bottom: 90px }
 .mks { display: inline-block; padding: 3px 10px; border-radius: 6px; border: 1.5px solid #c026d3; background: #fff; color: #a21caf; font: 700 12px 'Segoe UI', sans-serif; cursor: pointer }
 .mks:hover { background: #fdf4ff } .mks.busy { border-color: #0369a1; color: #0369a1 } .mks.done { border-color: #16a34a; color: #15803d }
@@ -145,6 +143,7 @@ SHORTS_JS = '''<script>
       b.title = s && s.error || '';
       if (s && !['done', 'failed'].includes(s.state)) active = true;
     }
+    btns.forEach(b => { b.disabled = order.length > 0; });
     clearTimeout(timer);
     if (active) timer = setTimeout(load, 2500);
   };
@@ -154,33 +153,35 @@ SHORTS_JS = '''<script>
     el.classList.add('sel');
     parent.postMessage({ type: 'slidebook-report-item', runId: run, itemId: item, lang }, '*');
   };
-  // Several points into one short: tick them, then make the combined short from the bar.
-  const bar = document.createElement('div');
-  bar.className = 'mkbar';
-  bar.innerHTML = '<span class="n"></span><button class="go" data-lang="English">Combined English short</button>'
-    + '<button class="go" data-lang="Malayalam">Combined മലയാളം short</button><button class="clear">Clear</button>';
-  document.body.appendChild(bar);
-  const picked = () => [...document.querySelectorAll('.mksel input:checked')].map(x => x.dataset.item);
-  const paintBar = () => {
-    const ids = picked();
-    document.querySelectorAll('.item[data-item]').forEach(x => x.classList.toggle('picked', ids.includes(x.dataset.item)));
-    bar.querySelector('.n').textContent = `${ids.length} point${ids.length === 1 ? '' : 's'} selected`;
-    bar.classList.toggle('on', ids.length > 1);
+  // Several points into one short: ticked points go, in the order ticked, to the app's clip collection panel,
+  // which renders them. While any are ticked, the single-point buttons are off so the two cannot clash.
+  let order = [];
+  const lock = () => {
+    const on = order.length > 0;
+    document.body.classList.toggle('collecting', on);
+    btns.forEach(b => { b.disabled = on; });
+    document.querySelectorAll('.item[data-item]').forEach(x => x.classList.toggle('picked', order.includes(x.dataset.item)));
   };
-  document.addEventListener('change', e => { if (e.target.closest('.mksel')) paintBar(); });
-  bar.addEventListener('click', e => {
-    const b = e.target.closest('button');
-    if (!b) return;
-    if (b.classList.contains('clear')) { document.querySelectorAll('.mksel input').forEach(x => { x.checked = false; }); paintBar(); return; }
-    parent.postMessage({ type: 'slidebook-make-short', runId: run, itemId: picked().join('+'), lang: b.dataset.lang, force: false }, '*');
+  const tell = () => { lock(); parent.postMessage({ type: 'slidebook-report-selection', runId: run, items: order.slice() }, '*'); };
+  const setOrder = ids => {
+    order = ids.slice();
+    document.querySelectorAll('.mksel input').forEach(x => { x.checked = order.includes(x.dataset.item); });
+    lock();
+  };
+  document.addEventListener('change', e => {
+    const x = e.target.closest('.mksel input');
+    if (!x) return;
+    order = x.checked ? [...order.filter(i => i !== x.dataset.item), x.dataset.item] : order.filter(i => i !== x.dataset.item);
+    tell();
   });
+  window.addEventListener('message', e => { if (e.data && e.data.type === 'slidebook-report-select') setOrder(e.data.items || []); });
   document.addEventListener('click', e => {
-    if (e.target.closest('.mksel') || e.target.closest('.mkbar')) return;
+    if (e.target.closest('.mksel')) return;
     const it = e.target.closest('.item[data-item]');
     if (!it || e.target.closest('a')) return;
     const b = e.target.closest('.mks');
     pick(it, it.dataset.item, b ? b.dataset.lang : null);
-    if (!b) return;
+    if (!b || b.disabled) return;
     if (b.dataset.state === 'done' && b.dataset.url) { parent.postMessage({ type: 'slidebook-preview-short', url: b.dataset.url }, '*'); return; }
     if (b.dataset.state && b.dataset.state !== 'failed') return;
     // The app asks for the thumbnail first, then queues the short and tells this page to refresh.

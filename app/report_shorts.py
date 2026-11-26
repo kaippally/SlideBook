@@ -181,7 +181,8 @@ def items(run_id):
     if not run or run['kind'] != 'report':
         raise ReportShortError('No such report.')
     rep = json.loads(run['result'])
-    return [{'id': f'{si}.{ii}', 'tag': it.get('tag') or '', 'headline': it.get('headline') or '', 't': it.get('t') or ''}
+    return [{'id': f'{si}.{ii}', 'tag': it.get('tag') or '', 'headline': it.get('headline') or '', 't': it.get('t') or '',
+             'tEnd': it.get('tEnd') or '', 'speaker': it.get('speaker') or '', 'image': it.get('image') or ''}
             for si, s in enumerate(rep.get('sections') or []) for ii, it in enumerate(s.get('items') or [])]
 
 

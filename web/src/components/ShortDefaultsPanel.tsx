@@ -37,10 +37,12 @@ function Row({ label, children }: { label: string; children: React.ReactNode }) 
   return <label className="flex items-center gap-2 text-[11px] text-slate-400"><span className="w-20 shrink-0">{label}</span>{children}</label>;
 }
 
-export function ShortDefaultsPanel({ runId, itemId, lang, onLang, onPreview, onMake }: {
+export function ShortDefaultsPanel({ runId, itemId, lang, onLang, onPreview, onMake, locked }: {
   runId: number | null; itemId: string | null; lang: ShortLang; onLang: (l: ShortLang) => void; onPreview: (url: string) => void;
   /** Opens the thumbnail dialog, which queues the short when it is done. */
   onMake: (itemId: string, lang: ShortLang, force: boolean) => void;
+  /** Points are being collected into one short at the bottom of the report: single-point making is off. */
+  locked?: boolean;
 }) {
   const videos = useVideos();
   const [d, setD] = useState<ShortDefaults | null>(null);
@@ -162,8 +164,8 @@ export function ShortDefaultsPanel({ runId, itemId, lang, onLang, onPreview, onM
             <div className="flex flex-wrap gap-1">
               <button className={btn} disabled={!dirty} onClick={() => void saveScript()}>Save script</button>
               <button className={`${btn} border-sky-700 text-sky-200`} disabled={voicing} onClick={() => void playVoice()}>{voicing ? 'Making the voice…' : '▶ Play voice-over'}</button>
-              <button className={`${btn} border-fuchsia-600 text-fuchsia-100`} onClick={() => void make(false)}>Make {lang === 'Malayalam' ? 'മലയാളം' : 'English'} short</button>
-              <button className={btn} title="Render this point again with the current defaults and script" onClick={() => void make(true)}>Remake</button>
+              <button className={`${btn} border-fuchsia-600 text-fuchsia-100`} disabled={locked} onClick={() => void make(false)}>Make {lang === 'Malayalam' ? 'മലയാളം' : 'English'} short</button>
+              <button className={btn} disabled={locked} title="Render this point again with the current defaults and script" onClick={() => void make(true)}>Remake</button>
             </div>
             {voiceUrl && <audio ref={audio} src={voiceUrl} controls className="w-full h-8" />}
           </>}
@@ -176,7 +178,7 @@ export function ShortDefaultsPanel({ runId, itemId, lang, onLang, onPreview, onM
               <option value="">Every timed point</option>
               {tags.map(t => <option key={t} value={t}>All {t}</option>)}
             </select>
-            <button className={`${btn} shrink-0 border-fuchsia-600 text-fuchsia-100`} onClick={() => void makeAll()}>Make all</button>
+            <button className={`${btn} shrink-0 border-fuchsia-600 text-fuchsia-100`} disabled={locked} onClick={() => void makeAll()}>Make all</button>
           </div>
         </Section>
       )}
