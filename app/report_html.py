@@ -77,6 +77,7 @@ h2 { font-size: 20px; margin: 22px 0 10px; padding-bottom: 4px; border-bottom: 3
 .mksel:has(input:checked) { border-color: #d97706; background: #fffbeb; color: #92400e }
 .item.picked { box-shadow: inset 4px 0 0 #d97706 }
 .mks:disabled { opacity: .35; cursor: not-allowed }
+.used { margin-top: 6px; padding: 4px 8px; border-radius: 6px; background: #fffbeb; border: 1px solid #f59e0b; color: #92400e; font: 600 12px 'Segoe UI', 'Noto Sans Malayalam', sans-serif }
 body.screen { padding-bottom: 90px }
 .mks { display: inline-block; padding: 3px 10px; border-radius: 6px; border: 1.5px solid #c026d3; background: #fff; color: #a21caf; font: 700 12px 'Segoe UI', sans-serif; cursor: pointer }
 .mks:hover { background: #fdf4ff } .mks.busy { border-color: #0369a1; color: #0369a1 } .mks.done { border-color: #16a34a; color: #15803d }
@@ -144,6 +145,23 @@ SHORTS_JS = '''<script>
       if (s && !['done', 'failed'].includes(s.state)) active = true;
     }
     btns.forEach(b => { b.disabled = order.length > 0; });
+    // A point already used in a short (on its own or in a combined one) says so, so it is not used again by
+    // mistake. It is only a note: the point can still be ticked or made again.
+    const used = {};
+    for (const s of list) for (const id of (s.itemIds || [s.itemId])) (used[id] = used[id] || []).push(s);
+    document.querySelectorAll('.item[data-item]').forEach(it => {
+      let note = it.querySelector('.used');
+      const u = used[it.dataset.item];
+      if (!u) { if (note) note.remove(); return; }
+      if (!note) { note = document.createElement('div'); note.className = 'used'; it.appendChild(note); }
+      note.textContent = '\\u26a0 Already used in ' + u.map(s => {
+        const many = (s.itemIds || []).length > 1;
+        const lang = s.lang === 'Malayalam' ? '\\u0d2e\\u0d32\\u0d2f\\u0d3e\\u0d33\\u0d02' : 'English';
+        return `${many ? `a combined ${lang} short (${s.itemIds.length} points)` : `the ${lang} short`}${s.state === 'done' ? '' : ' (' + (s.state || 'not rendered') + ')'}`;
+      }).join(', ');
+      note.title = u.map(s => s.title).join('\\n');
+      it.classList.add('isused');
+    });
     clearTimeout(timer);
     if (active) timer = setTimeout(load, 2500);
   };

@@ -523,7 +523,9 @@ def status(run_id):
             r = p.get('report') or {}
             if r.get('runId') == int(run_id):
                 rr = (p.get('renders') or [None])[0]
-                out.append({'itemId': r.get('itemId'), 'lang': r.get('lang') or r.get('language'), 'videoId': v['id'], 'planId': p['id'],
+                out.append({'itemId': r.get('itemId'), 'itemIds': r.get('itemIds') or ids_of(r.get('itemId') or ''),
+                            'lang': r.get('lang') or r.get('language'), 'videoId': v['id'], 'planId': p['id'],
+                            'title': (r.get('package') or {}).get('title') or p['title'],
                             'state': (p.get('queue') or {}).get('state') or ('done' if rr else ''),
                             'error': (p.get('queue') or {}).get('error') or '', 'url': rr['url'] if rr else ''})
     return out

@@ -5,6 +5,7 @@ import { api } from '../lib/api';
 // report. Render ML / Render EN make them one short (through the thumbnail dialog).
 
 interface Item { id: string; tag: string; headline: string; t: string; tEnd: string; speaker: string; image: string }
+interface Made { itemId: string; itemIds?: string[]; lang: string; state: string; title: string }
 
 const TAG_HUE: [RegExp, string][] = [
   [/FALSE|DODGE|CONTRADICT|WRONG|ERROR|OMISSION/i, 'bg-red-600'], [/MISLEAD/i, 'bg-orange-600'], [/PARTLY|PARTIAL|UNEVEN|WEAK/i, 'bg-yellow-600'],
@@ -17,7 +18,11 @@ export function ClipTray({ runId, order, onOrder, onRender }: {
   runId: number; order: string[]; onOrder: (ids: string[]) => void; onRender: (lang: 'English' | 'Malayalam') => void;
 }) {
   const [items, setItems] = useState<Item[]>([]);
+  const [made, setMade] = useState<Made[]>([]);
   useEffect(() => { void api<Item[]>(`/api/runs/${runId}/items`).then(setItems).catch(() => {}); }, [runId]);
+  // Which picked points are already in a short: a warning on the card, never a block.
+  useEffect(() => { void api<Made[]>(`/api/runs/${runId}/shorts`).then(setMade).catch(() => {}); }, [runId, order.length]);
+  const usedIn = (id: string) => made.filter(m => (m.itemIds?.length ? m.itemIds : [m.itemId]).includes(id));
   const byId = Object.fromEntries(items.map(i => [i.id, i]));
   const move = (i: number, d: -1 | 1) => {
     const next = order.slice();
@@ -36,6 +41,10 @@ export function ClipTray({ runId, order, onOrder, onRender }: {
                 <span className="absolute top-1 left-1 px-1.5 rounded-full bg-amber-400 text-[10px] font-bold text-black">{i + 1}</span>
                 {it?.tag && <span className={`absolute bottom-1 left-1 px-1 rounded text-[9px] font-bold text-white ${hue(it.tag)}`}>{it.tag}</span>}
                 {it?.t && <span className="absolute bottom-1 right-1 px-1 rounded bg-black/80 text-[10px] tabular-nums text-sky-200">{clock(it.t)}</span>}
+                {usedIn(id).length > 0 && (
+                  <span className="absolute top-1 left-8 px-1 rounded bg-amber-500 text-[9px] font-bold text-black"
+                    title={['Already used in:', ...usedIn(id).map(m => `${m.lang === 'Malayalam' ? 'ML' : 'EN'} · ${m.title}${m.state === 'done' ? '' : ` (${m.state || 'not rendered'})`}`)].join(String.fromCharCode(10))}>⚠ used ×{usedIn(id).length}</span>
+                )}
                 <button title="Take out of the collection" onClick={() => onOrder(order.filter(x => x !== id))}
                   className="absolute top-1 right-1 hidden group-hover:block px-1 rounded bg-black/80 text-[11px] text-rose-300">✕</button>
               </div>
