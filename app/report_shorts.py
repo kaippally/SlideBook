@@ -611,6 +611,52 @@ def _cached(lst, rng):
     return next((x for x in lst or [] if x.get('range') == rng), None)
 
 
+def pins(vid):
+    """The faces the operator picked to follow in this video: [{t, x, y}], t in the video's seconds."""
+    return db.get_setting(f'facePins:{vid}') or []
+
+
+def _seg_pins(vid, rng):
+    return [[round(q['t'] - rng[0], 3), q['x'], q['y']] for q in pins(vid) if rng[0] <= q['t'] <= rng[1]]
+
+
+def set_pins(vid, rng, new):
+    """Replaces the picks inside one clip's range with `new`."""
+    keep = [q for q in pins(vid) if not (rng[0] <= q['t'] <= rng[1])]
+    add = [{'t': round(float(q['t']), 3), 'x': float(q['x']), 'y': float(q['y'])} for q in new if rng[0] <= float(q['t']) <= rng[1]]
+    db.set_setting(f'facePins:{vid}', sorted(keep + add, key=lambda q: q['t']))
+    return _seg_pins(vid, rng)
+
+
+def framing(run_id, iid, lang=None):
+    """The clips a short of this point (or "+"-joined points) would play, each with the faces picked in it, so the
+    operator can choose who the crop follows before or after it is made."""
+    ids = ids_of(iid)
+    found = [report_item(run_id, x) for x in ids]
+    run = found[0][0]
+    v, rec = video_for(run)
+    opts = defaults()
+    duration = v['duration'] or rec.get('duration') or 0
+    budget = MAX_CLIP_TIME if len(ids) == 1 else MULTI_CLIP_TIME
+    segs = [sg for _, _, it in found for sg in segments(run, it, rec, opts, duration, budget)]
+    _, made = find_plan(run_id, '+'.join(sequence_of(iid)), _lang(run, lang))
+    return {'videoId': v['id'], 'made': bool(made), 'ready': v['status'] == 'ready',
+            'segments': [{'range': sg['range'], 'at': sg.get('at'), 'pins': [{'t': round(t + sg['range'][0], 3), 'x': x, 'y': y}
+                                                                            for t, x, y in _seg_pins(v['id'], sg['range'])]} for sg in segs]}
+
+
+def faces_at(vid, t):
+    v = db.get_video(int(vid))
+    if not v or v['status'] != 'ready':
+        raise ReportShortError('The video is not downloaded yet.')
+    src = videos._file(v)
+    vw, vh = shorts._dims(src)
+    jpg = MEDIA / 'frames' / f'faces-{v["id"]}-{int(round(float(t) * 10))}.jpg'
+    jpg.parent.mkdir(parents=True, exist_ok=True)
+    found = facetrack.faces(src, float(t), vw, vh, jpg)
+    return {'url': f'/media/frames/{jpg.name}', 'faces': found}
+
+
 def _stage_framing(v, pid, progress):
     p = shorts.get_plan(v, pid)
     track = p['report'].get('opts', {}).get('track', True)
@@ -619,15 +665,16 @@ def _stage_framing(v, pid, progress):
     out = []
     for sg in _segs(p):
         rng = sg['range']
+        sp = _seg_pins(v['id'], rng)
         have = _cached(p.get('tracks'), rng)
-        if have and (have.get('path') or not track):
+        if have and (have.get('pins') or []) == sp and (have.get('path') or not (track or sp)):
             out.append(have)
             continue
         path = []
-        if track:
-            progress('Finding the speaker')
-            path = facetrack.track(src, rng[0], rng[1] - rng[0], vw, vh)
-        out.append({'range': rng, 'path': path, 'noFace': track and not path})
+        if track or sp:
+            progress('Following the face you picked' if sp else 'Finding the speaker')
+            path = facetrack.track(src, rng[0], rng[1] - rng[0], vw, vh, sp)
+        out.append({'range': rng, 'path': path, 'pins': sp, 'noFace': not path})
     shorts.save_plan(v['id'], pid, tracks=out)
 
 

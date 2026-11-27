@@ -3,6 +3,7 @@ import { api } from '../lib/api';
 import { useVideos } from '../lib/videos';
 import { Dialog, attempt, notify } from './Dialog';
 import { RenderQueue } from './RenderQueue';
+import { FramingDialog } from './FramingDialog';
 
 // The Reports tab's right panel: what every report short is made with (outro, background score, AI voice, look),
 // the selected point's script and voice-over, and the queue of report shorts being made.
@@ -57,6 +58,7 @@ export function ShortDefaultsPanel({ runId, itemId, lang, onLang, onPreview, onM
   const [voiceUrl, setVoiceUrl] = useState('');
   const [tag, setTag] = useState('');
   const [adding, setAdding] = useState<Kind | null>(null);
+  const [framing, setFraming] = useState(false);
   const audio = useRef<HTMLAudioElement>(null);
   const saveTimer = useRef<number>();
 
@@ -176,7 +178,9 @@ export function ShortDefaultsPanel({ runId, itemId, lang, onLang, onPreview, onM
               <button className={`${btn} border-sky-700 text-sky-200`} disabled={voicing} onClick={() => void playVoice()}>{voicing ? 'Making the voice…' : '▶ Play voice-over'}</button>
               <button className={`${btn} border-fuchsia-600 text-fuchsia-100`} disabled={locked} onClick={() => void make(false)}>Make {lang === 'Malayalam' ? 'മലയാളം' : 'English'} short</button>
               <button className={btn} disabled={locked} title="Render this point again with the current defaults and script" onClick={() => void make(true)}>Remake</button>
+              <button className={btn} disabled={locked} title="Pick the face the 9:16 crop follows, instead of whoever is talking" onClick={() => setFraming(true)}>Who to follow…</button>
             </div>
+            {framing && runId && <FramingDialog runId={runId} itemId={itemId} lang={lang} onClose={() => setFraming(false)} onMake={onMake} />}
             {voiceUrl && <audio ref={audio} src={voiceUrl} controls className="w-full h-8" />}
           </>}
       </Section>

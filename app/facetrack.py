@@ -33,8 +33,49 @@ def _mouth(gray, box):
     return cv2.resize(gray[y0:y1, x0:x1], (32, 16)).astype('float32')
 
 
-def track(src, start, dur, vw, vh):
-    """→ [(t, cx, cy)] with cx, cy as fractions of the frame, t from the clip's start; [] when no face is seen."""
+def faces(src, t, vw, vh, jpg):
+    """Every face in the frame at `t` as {x, y, w, h} fractions of the frame; the frame itself is written to `jpg`."""
+    import cv2
+    frames, sh = _frames(src, t, 1 / FPS, vw, vh)
+    if not len(frames):
+        return []
+    cv2.imwrite(str(jpg), frames[0], [cv2.IMWRITE_JPEG_QUALITY, 85])
+    if not MODEL.exists():
+        return []
+    _, found = cv2.FaceDetectorYN.create(str(MODEL), '', (SW, sh), 0.6, 0.3, 50).detect(frames[0])
+    return [{'x': round(float(f[0]) / SW, 4), 'y': round(float(f[1]) / sh, 4), 'w': round(float(f[2]) / SW, 4), 'h': round(float(f[3]) / sh, 4)}
+            for f in (found if found is not None else []) if f[3] >= sh * 0.08]
+
+
+def _follow(tracks, n, pins):
+    """The operator's choice instead of the mouth-motion guess: from each pin's time on, the face it was put on is
+    followed. When that face is lost, a face that turns up where it was takes over; until one does, the crop holds."""
+    def nearest(i, x, y):
+        best, bd = None, 0.2
+        for t in tracks:
+            for k in range(i - FPS, i + FPS + 1):
+                if k in t['pts']:
+                    d = abs(t['pts'][k][0] - x) + abs(t['pts'][k][1] - y) + abs(k - i) * 0.02
+                    if d < bd:
+                        best, bd = t, d
+        return best
+    state = [{'track': nearest(i, x, y), 'pos': (x, y)} for i, x, y in pins]
+    out = []
+    for i in range(n):
+        st = state[max((k for k, p in enumerate(pins) if p[0] <= i), default=0)]
+        t = st['track']
+        if not (t and i in t['pts']):
+            here = [c for c in tracks if i in c['pts'] and abs(c['pts'][i][0] - st['pos'][0]) < 0.12 and abs(c['pts'][i][1] - st['pos'][1]) < 0.2]
+            t = st['track'] = min(here, key=lambda c: abs(c['pts'][i][0] - st['pos'][0]), default=t)
+        if t and i in t['pts']:
+            st['pos'] = t['pts'][i][:2]
+        out.append((i / FPS, *st['pos']))
+    return out
+
+
+def track(src, start, dur, vw, vh, pins=None):
+    """→ [(t, cx, cy)] with cx, cy as fractions of the frame, t from the clip's start; [] when no face is seen.
+    `pins`: [(t, x, y)] from the clip's start — follow the face at (x, y) from t on, whoever is talking."""
     import cv2
     import numpy as np
     if not MODEL.exists():
@@ -62,6 +103,8 @@ def track(src, start, dur, vw, vh):
                 best['motion'][i] = float(np.mean(np.abs(m - best['mouth'])))
             best.update(last=(cx, cy), lastI=i, mouth=m)
             best['pts'][i] = (cx / SW, cy / sh, h / sh)
+    if pins:
+        return smooth(_follow(tracks, len(frames), sorted((int(round(t * FPS)), x, y) for t, x, y in pins)))
     tracks = [t for t in tracks if len(t['pts']) >= max(2, len(frames) // 10)]
     if not tracks:
         return []

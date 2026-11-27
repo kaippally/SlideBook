@@ -853,6 +853,25 @@ async def report_item_short(req, rs):
     return ok(await _queue_report_short(rs, req.match_info['id'], req.match_info['iid'], bool(body.get('force')), body.get('lang')))
 
 
+@routes.get('/api/runs/{id}/items/{iid}/framing')
+@_rs_bad
+async def report_item_framing(req, rs):
+    return ok(await asyncio.to_thread(rs.framing, req.match_info['id'], req.match_info['iid'], req.query.get('lang')))
+
+
+@routes.get('/api/videos/{id}/faces')
+@_rs_bad
+async def video_faces(req, rs):
+    return ok(await asyncio.to_thread(rs.faces_at, req.match_info['id'], req.query.get('t', '0')))
+
+
+@routes.put('/api/videos/{id}/pins')
+@_rs_bad
+async def video_pins(req, rs):
+    body = await req.json()
+    return ok(rs.set_pins(int(req.match_info['id']), [float(x) for x in body['range']], body.get('pins') or []))
+
+
 @routes.post('/api/runs/{id}/shorts')
 @_rs_bad
 async def report_shorts_many(req, rs):
