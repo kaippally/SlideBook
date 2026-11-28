@@ -211,7 +211,7 @@ def _key(run, iid, lang):
 def _translate(sc, lang):
     raw = shorts._ask(f'Translate this fact-check card into {lang} for a narrator to read aloud on a YouTube Short for a Kerala '
                       'audience. Natural spoken language in the speakers\' own usage; keep names, numbers and the verdict exact; '
-                      'common English technical terms may stay in English. No timestamps. '
+                      'English names and technical terms stay in English, written in English letters, never respelled in Malayalam script. No timestamps. '
                       f'Respond ONLY with JSON {{"heading":"...","body":"..."}}.\n\nHeading: {sc["heading"]}\n\nBody: {sc["body"]}', 0.3)
     h, b = ' '.join(str(raw.get('heading') or '').split()), ' '.join(str(raw.get('body') or '').split())
     if not b:
@@ -254,7 +254,8 @@ def set_script(run_id, iid, heading, body, lang=None, edited=True):
 
 def _condense(body, language):
     raw = shorts._ask(f'Shorten this analysis to at most 75 words in {language}, keeping its verdict, its key facts and its '
-                      f'tone; plain sentences for a narrator, no timestamps, no lists. Respond ONLY with JSON {{"text":"..."}}.\n\n{body}', 0.3)
+                      f'tone; plain sentences for a narrator, no timestamps, no lists; English names and technical terms stay in English '
+                      f'letters, never respelled in Malayalam script. Respond ONLY with JSON {{"text":"..."}}.\n\n{body}', 0.3)
     return ' '.join(str(raw.get('text') or '').split()) or body
 
 
@@ -274,7 +275,7 @@ def voice(run_id, iid, opts=None, lang=None):
         sc = set_script(run_id, iid, sc['heading'], _condense(sc['body'], sc['lang']), sc['lang'], edited=False)
     text, style = spoken(sc), ''
     if sc['lang'] == 'Malayalam':
-        text = tts.malayalam_numbers(text)   # read in lakh/crore, not as the TTS guesses digits
+        text = tts.pronounce(tts.malayalam_numbers(text))   # lakh/crore numbers; words the voice gets wrong
         style = tts.MALAYALAM_STYLE          # English words closer to American English
     v = tts.speak(text, opts.get('voice'), opts.get('pace'), style)
     return {**v, 'heading': sc['heading'], 'body': sc['body'], 'lang': sc['lang'], 'nHeading': len(sc['heading'].split())}
@@ -1570,7 +1571,7 @@ def package_titles(vid, pid):
     lang, rec, ctx = _context(p)
     raw = shorts._ask(
         f'You title vertical videos for "Kaipps Cafe", a fact-checking channel, for YouTube and Instagram. Write THREE titles in '
-        f'{lang} (for Malayalam, write it the way Kerala viewers talk; common English terms may stay in English; call a contradiction '
+        f'{lang} (for Malayalam, write it the way Kerala viewers talk; English names and technical terms stay in English, written in English letters, never respelled in Malayalam script; call a contradiction '
         '"ഇരട്ടത്താപ്പ്"). Each at most 70 '
         'characters, each from a different angle: (1) the verdict stated plainly, (2) a curiosity hook that makes people want to '
         'watch, (3) a sharp short quote or contrast from the video. Name the speaker in at least one. No hashtags, no emojis, no '
@@ -1590,8 +1591,8 @@ def package_description(vid, pid, title=None):
     title = title or (p['report'].get('package') or {}).get('title') or p['title']
     raw = shorts._ask(
         f'Write the description for a vertical video titled "{title}" on the fact-checking channel "Kaipps Cafe" by Nishad '
-        f'Kaippally, for YouTube and Instagram, in {lang} (for Malayalam, the way Kerala viewers talk; common English terms may '
-        'stay in English; call a contradiction "ഇരട്ടത്താപ്പ്"). 60-120 words in 2-4 short paragraphs: a first line that hooks, what the video shows and the verdict on '
+        f'Kaippally, for YouTube and Instagram, in {lang} (for Malayalam, the way Kerala viewers talk; English names and technical terms '
+        'stay in English, written in English letters, never respelled in Malayalam script; call a contradiction "ഇരട്ടത്താപ്പ്"). 60-120 words in 2-4 short paragraphs: a first line that hooks, what the video shows and the verdict on '
         'each point, a fair one-line note that the clip is quoted for commentary and fact-checking, and an invitation to follow '
         'Kaipps Cafe. Plain text, no hashtags inside the text, no links, no emojis except at most one. Then 6-10 topical hashtags '
         '(no spaces inside a tag; English or Malayalam), not including #KaippsCafe or #NishadKaippally. '

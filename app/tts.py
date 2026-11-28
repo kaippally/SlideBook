@@ -130,6 +130,21 @@ def _ml_amount(whole, frac, k=False):
     return f'{w} ദശാംശം {" ".join(_ML_UNITS[int(d)] for d in frac)}' if frac else w
 
 
+# Words the voice gets wrong, written the way they should sound, for a Malayalam voice-over. Keys are matched as whole
+# words (English case-insensitively); a Malayalam ending joined with a hyphen stays (Steppe-ൽ → സ്റ്റെപ്പ്-ൽ).
+# Add a word here when Nishad hears it wrong.
+PRONOUNCE = {
+    'steppes': 'സ്റ്റെപ്സ്', 'steppe': 'സ്റ്റെപ്പ്',
+    'സ്റ്റെപ്പികൾ': 'സ്റ്റെപ്സ്', 'സ്റ്റെപ്പി': 'സ്റ്റെപ്പ്',   # the translation's own spelling of Steppe
+}
+_PRON_RE = re.compile('|'.join(rf'(?<![\wഀ-ൿ]){re.escape(k)}(?![\wഀ-ൿ])'
+                               for k in sorted(PRONOUNCE, key=len, reverse=True)), re.I)
+
+
+def pronounce(text):
+    return _PRON_RE.sub(lambda m: PRONOUNCE[m.group().lower()], text)
+
+
 def malayalam_numbers(text):
     """Every number in a Malayalam script as Malayalam words: 1,35,000 → ഒരു ലക്ഷത്തി മുപ്പത്തിയയ്യായിരം, 65% → അറുപത്തിയഞ്ച്
     ശതമാനം, 4.2 → നാല് ദശാംശം രണ്ട്, 4.2k → നാല് ദശാംശം രണ്ട് ആയിരം, 3300–1900 → … മുതൽ … വരെ, 2019-ൽ → …പത്തൊമ്പതിൽ."""
