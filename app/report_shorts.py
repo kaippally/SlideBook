@@ -290,7 +290,7 @@ def narrate(text, lang, opts):
     if lang == 'Malayalam':
         # The voice says lakh/crore numbers and fixed pronunciations; the card still shows the script's digits and English.
         said, shown, counts = tts.malayalam_spoken(text)
-        v = tts.speak(said, opts.get('voice'), opts.get('pace'), tts.MALAYALAM_STYLE)
+        v = tts.speak(said, opts.get('voice'), opts.get('pace'))
         return {**v, 'words': tts.regroup(v['words'], shown, counts)}
     return tts.speak(text, opts.get('voice'), opts.get('pace'))
 

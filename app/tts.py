@@ -16,10 +16,9 @@ VOICES = ['Charon', 'Kore', 'Orus', 'Fenrir', 'Puck', 'Zephyr', 'Aoede', 'Leda',
 # Pace is applied to the finished audio (atempo keeps the pitch). Nothing but the script is ever sent to the model:
 # any instruction in the text, even a style tag, is sometimes read out loud.
 PACES = {'slow': 0.9, 'normal': 1.0, 'brisk': 1.12}
-# The one exception, chosen by ear (2026-11-28, BUG-1972): a bracketed style line in front of a Malayalam script makes
-# the English words in it come out closer to American English. It was not read aloud in testing (same length as without);
-# a longer, sentence-like instruction WAS slowed and padded, so keep it this short. Part of the voice cache key.
-MALAYALAM_STYLE = 'Malayalam narration. English words in an American accent.'
+# No exceptions: a bracketed accent cue tried for English words (BUG-1972) was read out loud in real voice-overs
+# ("Malayalam narration, American accent…", BUG-1986). English words are kept in English letters and fixed through
+# PRONOUNCE instead.
 VOICE_DIR = MEDIA / 'voice'
 NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 
@@ -246,7 +245,7 @@ def word_times(text, path, dur):
 
 def speak(text, voice='Charon', pace='normal', style=''):
     """→ {url, dur, words}: the voice-over of `text`, made once and kept under media/voice. `style` goes in front as
-    one bracketed line (see MALAYALAM_STYLE); it is not part of the words timed for captions."""
+    one bracketed line; it is not part of the words timed for captions. Nothing passes one now (BUG-1986)."""
     text = ' '.join(text.split())
     if not text:
         raise TTSError('There is nothing to read.')
