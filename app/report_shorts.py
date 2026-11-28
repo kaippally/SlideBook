@@ -276,14 +276,18 @@ def narrate(text, lang, opts):
     return tts.speak(text, opts.get('voice'), opts.get('pace'))
 
 
-def voice(run_id, iid, opts=None, lang=None):
+def voice(run_id, iid, opts=None, lang=None, closing=False):
     """The point's voice-over in one language (made once per text/voice/pace). A long point is condensed first, and the
-    condensed text is kept as the point's script so the card shows exactly what is read."""
+    condensed text is kept as the point's script so the card shows exactly what is read. `closing`: the short's last
+    point ends by saying the studies it quotes are in the description (shown on the card too)."""
     opts = opts or defaults()
     sc = script(run_id, iid, lang, make=True)
     if not sc.get('edited') and len(sc['body'].split()) > 85:
         sc = set_script(run_id, iid, sc['heading'], _condense(sc['body'], sc['lang']), sc['lang'], edited=False)
-    v = narrate(spoken(sc), sc['lang'], opts)
+    text = spoken(sc)
+    if closing:
+        text = f'{text} {CLOSING.get(sc["lang"], CLOSING["English"])}'
+    v = narrate(text, sc['lang'], opts)
     return {**v, 'heading': sc['heading'], 'body': sc['body'], 'lang': sc['lang'], 'nHeading': len(sc['heading'].split())}
 
 
@@ -613,10 +617,13 @@ def _stage_voice(v, pid, progress):
     p = shorts.get_plan(v, pid)
     r = p['report']
     ids = r.get('itemIds') or [r['itemId']]
+    progress('Looking up the studies it quotes')
+    refs = references(v['id'], pid)
+    r = shorts.get_plan(db.get_video(v['id']), pid)['report']
     voices = []
     for n, x in enumerate(ids, 1):
         progress('Writing the voice-over' + (f' {n} of {len(ids)}' if len(ids) > 1 else ''))
-        voices.append(voice(r['runId'], x, r.get('opts'), r.get('lang') or r.get('language')))
+        voices.append(voice(r['runId'], x, r.get('opts'), r.get('lang') or r.get('language'), closing=bool(refs) and n == len(ids)))
     shorts.save_plan(v['id'], pid, report={**r, 'voice': voices[0], 'voices': voices})
 
 
@@ -680,14 +687,14 @@ def _stage_framing(v, pid, progress):
         rng = sg['range']
         sp = _seg_pins(v['id'], rng)
         have = _cached(p.get('tracks'), rng)
-        if have and (have.get('pins') or []) == sp and (have.get('path') or not (track or sp)):
+        if have and have.get('v') == facetrack.TRACK_V and (have.get('pins') or []) == sp and (have.get('path') or not (track or sp)):
             out.append(have)
             continue
         path = []
         if track or sp:
             progress('Following the face you picked' if sp else 'Finding the speaker')
             path = facetrack.track(src, rng[0], rng[1] - rng[0], vw, vh, sp)
-        out.append({'range': rng, 'path': path, 'pins': sp, 'noFace': not path})
+        out.append({'range': rng, 'path': path, 'pins': sp, 'noFace': not path, 'v': facetrack.TRACK_V})
     shorts.save_plan(v['id'], pid, tracks=out)
 
 
@@ -1546,6 +1553,127 @@ def export_all():
     return n
 
 
+# ── the studies a short quotes ────────────────────────────────────────────────
+# Every citation in the short's points ("(Shinde et al. 2019, Cell)", "(Clarkson 2017)") gets a DOI proposed by Gemini,
+# and is kept only when Crossref's record for that DOI has the cited first author and year. A proposal that does not
+# check out is dropped: no reference reaches a description from a model's memory alone.
+
+CLOSING = {'Malayalam': 'ഈ വീഡിയോയിൽ ഉദ്ധരിച്ചിരിക്കുന്ന എല്ലാ പഠനങ്ങളും description-ൽ നൽകിയിട്ടുണ്ട്.',
+           'English': 'All the studies quoted in this video are listed in the description.'}
+REF_HEAD = {'Malayalam': 'ഈ വീഡിയോയിൽ ഉദ്ധരിച്ച പഠനങ്ങൾ:', 'English': 'Studies quoted in this video:'}
+_CITE = re.compile(r"([A-Z][A-Za-z'\-]+)(?:\s+et\s+al\.?|\s+(?:and|&)\s+[A-Z][A-Za-z'\-]+)?,?\s+((?:19|20)\d{2})[a-z]?(?:\s*,\s*([A-Za-z][^;,)\]]{1,60}))?")
+
+
+def citations(text):
+    """[(surname, year, journal or '', the words before it)] for every citation in brackets in `text`."""
+    out = []
+    for m in re.finditer(r'\(([^()]*\b(?:19|20)\d{2}\b[^()]*)\)', text or ''):
+        before = text[max(0, m.start() - 160):m.start()]
+        for part in m.group(1).split(';'):
+            c = _CITE.search(part)
+            if c:
+                out.append((c.group(1), int(c.group(2)), (c.group(3) or '').strip(), before))
+    return out
+
+
+def _crossref_doi(doi):
+    """Crossref's record for one DOI (None when Crossref does not know it), at most one request a second."""
+    import time as _t
+    import urllib.error
+    import urllib.parse
+    import urllib.request
+    global _last_crossref
+    wait = 1.0 - (_t.time() - _last_crossref)
+    if wait > 0:
+        _t.sleep(wait)
+    _last_crossref = _t.time()
+    req = urllib.request.Request(f'https://api.crossref.org/works/{urllib.parse.quote(doi)}',
+                                 headers={'User-Agent': 'SlideBook/1.0 (reference check)'})
+    try:
+        with urllib.request.urlopen(req, timeout=25) as resp:
+            return json.load(resp)['message']
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            return None
+        raise
+
+
+_last_crossref = 0.0
+
+
+def _verified(cite, doi):
+    """The reference for `doi` when Crossref's record really is the cited paper: its first author (or a group author)
+    has the cited surname and its year is the cited year (or one either side, for online-first)."""
+    surname, year = cite[0], cite[1]
+    m = _crossref_doi(doi)
+    if not m or not (m.get('title') or []):
+        return None
+    authors = m.get('author') or []
+    names = [(a.get('family') or a.get('name') or '') for a in authors]
+    if not names or surname.lower() not in names[0].lower():
+        return None
+    years = {p[0][0] for k in ('published-print', 'published-online', 'issued') for p in [(m.get(k) or {}).get('date-parts') or [[None]]] if p and p[0] and p[0][0]}
+    if not any(abs(y - year) <= 1 for y in years):
+        return None
+    return {'cite': f'{names[0]}{" et al." if len(authors) > 1 else ""} {year}', 'title': ' '.join(m['title'][0].split()),
+            'journal': ' '.join(m.get('container-title') or []), 'year': year, 'doi': m['DOI'], 'url': f'https://doi.org/{m["DOI"]}'}
+
+
+def _propose_dois(cites):
+    """Gemini's DOI for each citation (blank when it is not sure). Only a proposal: _verified() checks every one."""
+    rows = '\n'.join(f'{n}. {a} {y}{", " + j if j else ""} — context: {" ".join(ctx.split())[-160:]}'
+                     for n, (a, y, j, ctx) in enumerate(cites, 1))
+    raw = shorts._ask('These citations appear in a fact-check of a debate. For each one give the DOI of the peer-reviewed '
+                      'paper it refers to (first author, year and journal as cited; the context says what it is about). '
+                      'If you are not certain of the exact DOI, give "" — never guess. '
+                      'Respond ONLY with JSON {"dois":["10....", "", ...]} in the same order.\n\n' + rows, 0.0)
+    out = [str(d or '').strip() for d in raw.get('dois') or []]
+    return (out + [''] * len(cites))[:len(cites)]
+
+
+def references(vid, pid):
+    """The peer-reviewed studies the short quotes, each confirmed against its DOI's Crossref record, kept on the short
+    as report.references. Checked citations are cached, so a study is looked up once."""
+    p = shorts.get_plan(db.get_video(vid), pid)
+    r = p['report']
+    lang = r.get('lang') or r.get('language')
+    cites, seen = [], set()
+    for x in r.get('itemIds') or [r['itemId']]:
+        try:
+            text = report_item(r['runId'], x)[2].get('text') or ''
+            text += ' ' + (script(r['runId'], x, lang).get('body') or '')
+        except analysis.AnalysisError:
+            continue
+        for c in citations(text):
+            if (c[0].lower(), c[1]) not in seen:
+                seen.add((c[0].lower(), c[1]))
+                cites.append(c)
+    cache = db.get_setting('referenceCache') or {}
+    key = lambda c: f'{c[0]}|{c[1]}|{c[2]}'.lower()
+    todo = [c for c in cites if key(c) not in cache]
+    if todo:
+        for c, doi in zip(todo, _propose_dois(todo)):
+            try:
+                cache[key(c)] = _verified(c, doi) if doi else None
+            except Exception as e:
+                log.info('crossref check failed for %s %s (%s): %s', c[0], c[1], doi, e)
+        db.set_setting('referenceCache', cache)
+    found = []
+    for c in cites:
+        ref = cache.get(key(c))
+        if ref and ref['doi'] not in {f['doi'] for f in found}:
+            found.append(ref)
+    shorts.save_plan(vid, pid, report={**shorts.get_plan(db.get_video(vid), pid)['report'], 'references': found})
+    return found
+
+
+def _ref_lines(refs, lang):
+    if not refs:
+        return ''
+    rows = [f'{n}. {x["cite"]}. {x["title"]}. {x["journal"]}. {x["url"]}' for n, x in enumerate(refs, 1)]
+    return f'\n\n{REF_HEAD.get(lang, REF_HEAD["English"])}\n' + '\n'.join(rows)
+
+
 def _context(p):
     """What the short says, for writing its title and description: each point's verdict, heading and body."""
     r = p['report']
@@ -1618,6 +1746,8 @@ def package_description(vid, pid, title=None):
     yt = analysis.youtube_id(rec.get('url') or '')
     if yt or rec.get('url'):
         desc += f'\n\nOriginal video: {f"https://www.youtube.com/watch?v={yt}" if yt else rec["url"]}'
+    refs = p['report'].get('references')
+    desc += _ref_lines(references(vid, pid) if refs is None else refs, lang)
     tags = _tags(raw.get('hashtags') or [], short=float(p.get('length') or 0) <= shorts.LIMIT)
     _save_package(vid, pid, title=title, description=desc, hashtags=tags)
     return package_state(vid, pid)

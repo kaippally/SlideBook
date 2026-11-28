@@ -134,10 +134,10 @@ def _ml_amount(whole, frac, k=False):
 # words (English case-insensitively); a Malayalam ending joined with a hyphen stays (Steppe-ൽ → സ്റ്റെപ്പ്-ൽ).
 # Add a word here when Nishad hears it wrong.
 PRONOUNCE = {
-    'steppes': 'സ്റ്റെപ്സ്', 'steppe': 'സ്റ്റെപ്പ്',
+    'steppes': 'Steps', 'steppe': 'Step',   # Nishad picked "Step" by ear; സ്റ്റെപ്പ് still came out സ്റ്റെപ്പി
     'isro': 'ഐ എസ് ആർ ഒ',   # the voice read the I as L
     'ഐഎസ്ആർഒ': 'ഐ എസ് ആർ ഒ',
-    'സ്റ്റെപ്പികൾ': 'സ്റ്റെപ്സ്', 'സ്റ്റെപ്പി': 'സ്റ്റെപ്പ്',   # the translation's own spelling of Steppe
+    'സ്റ്റെപ്പികൾ': 'Steps', 'സ്റ്റെപ്പി': 'Step', 'സ്റ്റെപ്പ്': 'Step',   # the translation's own spelling of Steppe
 }
 _PRON_RE = re.compile('|'.join(rf'(?<![\wഀ-ൿ]){re.escape(k)}(?![\wഀ-ൿ])'
                                for k in sorted(PRONOUNCE, key=len, reverse=True)), re.I)

@@ -143,16 +143,22 @@ def track(src, start, dur, vw, vh, pins=None):
     return smooth(out)
 
 
-def smooth(pts, window=1.0, dead=0.05, settle=0.75):
-    """A centred moving average, then a dead zone: the crop holds still and only re-centres once the face has stayed
-    off-centre for `settle` seconds, so a nod or a gesture never moves the frame."""
+# Raise when the way a track is made changes: report shorts recompute a cached track of another version.
+TRACK_V = 2
+
+
+def smooth(pts, window=0.5, dead=0.05, settle=0.75):
+    """A centred running median (it drops detection jitter but keeps a jump a jump: the source's own camera cuts move
+    the face in one frame, and an average turned that into a two-second slide), then a dead zone: the framing holds
+    and only moves once the face has stayed off it for `settle` seconds, so a nod or a gesture never moves it."""
     n = max(1, int(window * FPS))
-    avg = []
+    med = []
     for i in range(len(pts)):
         seg = pts[max(0, i - n): i + n + 1]
-        avg.append((pts[i][0], sum(p[1] for p in seg) / len(seg), sum(p[2] for p in seg) / len(seg)))
+        xs, ys = sorted(p[1] for p in seg), sorted(p[2] for p in seg)
+        med.append((pts[i][0], xs[len(xs) // 2], ys[len(ys) // 2]))
     out, hold, away = [], None, 0
-    for t, x, y in avg:
+    for t, x, y in med:
         if hold is None:
             hold = x
         away = away + 1 if abs(x - hold) > dead else 0
@@ -162,28 +168,29 @@ def smooth(pts, window=1.0, dead=0.05, settle=0.75):
     return out
 
 
-def shots(path, vw, cw, move=0.12, hold=0.5, min_len=1.2):
+def shots(path, vw, cw, move=0.12, hold=0.5, min_len=1.2, give_up=3.0):
     """The crop as held shots, cut and never panned: [(t0, left)]. A shot holds its framing while the face stays within
-    `move` of the crop width; when the face sits away from it for `hold` seconds (a new speaker, a big move), the next shot
-    starts there, framed on where the face settles over the following second. A shot lasts at least `min_len`."""
+    `move` of the crop width. Once the face has left it, the cut waits until the face has settled again (its last `hold`
+    seconds all within `move` of each other; or `give_up` seconds have passed) and frames that settled spot. The cut is
+    placed where the face first left, so the new shot does not start on the face sliding out. A shot lasts at least `min_len`."""
     def left(cx):
         return round(max(0.0, min(vw - cw, cx * vw - cw / 2)), 1)
 
     pts = [(t, left(x)) for t, x, _ in path]
-
-    def settle(j):
-        w = sorted(l for t, l in pts[j:] if t < pts[j][0] + 1.0)
-        return w[len(w) // 2]
-
-    out = [(pts[0][0], settle(0))]
+    head = sorted(l for t, l in pts if t < pts[0][0] + 1.0)
+    out = [(pts[0][0], head[len(head) // 2])]
     away = None
     for j, (t, l) in enumerate(pts):
         if abs(l - out[-1][1]) <= move * cw:
             away = None
-        elif away is None:
+            continue
+        if away is None:
             away = j
-        elif t - pts[away][0] >= hold and pts[away][0] - out[-1][0] >= min_len:
-            out.append((pts[away][0], settle(away)))
+        recent = [x for tt, x in pts[:j + 1] if tt >= t - hold]
+        settled = max(recent) - min(recent) <= move * cw
+        if t - pts[away][0] >= hold and (settled or t - pts[away][0] >= give_up):
+            frame = sorted(recent)[len(recent) // 2]
+            out.append((max(pts[away][0], out[-1][0] + min_len), frame))
             away = None
     return out
 
