@@ -1,4 +1,4 @@
-import asyncio, json, logging, mimetypes, re, time
+import asyncio, json, logging, mimetypes, re, subprocess, time
 from pathlib import Path
 
 from aiohttp import WSMsgType, web
@@ -1389,6 +1389,19 @@ async def queue_retry(req):
     asyncio.ensure_future(shorts.queue_worker())
     await videos.publish(v['id'])
     return ok()
+
+
+@routes.post('/api/videos/{id}/plans/{pid}/telegram-copy')
+async def plan_telegram_copy(req):
+    """The short's under-50MB copy for Telegram (made now if it was rendered before copies were made automatically)."""
+    v = video_or_404(req)
+    try:
+        tg = await asyncio.to_thread(shorts.telegram_copy, v['id'], int(req.match_info['pid']))
+    except analysis.AnalysisError as e:
+        return bad(str(e))
+    except subprocess.CalledProcessError as e:
+        return bad(f'Making the Telegram copy failed: {(e.stderr or b"").decode(errors="replace").strip()[-300:]}', 500)
+    return ok({'url': tg, 'path': str((MEDIA / tg[len('/media/'):]).resolve())})
 
 
 @routes.get('/api/activity')

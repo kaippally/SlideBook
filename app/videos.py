@@ -132,7 +132,7 @@ def files_of(v):
     urls += [x.get('url') for x in v.get('shorts') or []]
     for sub in v.get('subtitles') or []:
         urls += [sub.get('srt'), sub.get('vtt')]
-    urls += [r.get('url') for p in v.get('plans') or [] for r in p.get('renders') or []]
+    urls += [u for p in v.get('plans') or [] for r in p.get('renders') or [] for u in (r.get('url'), r.get('tg'))]
     urls += [im.get('url') for p in v.get('plans') or [] for im in p.get('images') or []]
     book = db.book_video_for(v['url'])
     keep = {book['video']} if book else set()

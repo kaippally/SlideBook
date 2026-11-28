@@ -1095,12 +1095,58 @@ def confirm(v, ids):
     return kept
 
 
+def _short_file(url):
+    f = (MEDIA / url[len('/media/'):]).resolve() if (url or '').startswith('/media/shorts/') else None
+    return f if f and (MEDIA / 'shorts').resolve() in f.parents else None
+
+
 def drop_render(v, pid, url):
     p = get_plan(v, pid)
-    f = (MEDIA / url[len('/media/'):]).resolve() if url.startswith('/media/shorts/') else None
-    if f and (MEDIA / 'shorts').resolve() in f.parents:
-        f.unlink(missing_ok=True)
+    gone = next((r for r in p.get('renders') or [] if r['url'] == url), {})
+    for u in {url, gone.get('tg')}:
+        if (f := _short_file(u)):
+            f.unlink(missing_ok=True)
     save_plan(v['id'], pid, renders=[r for r in p.get('renders') or [] if r['url'] != url])
+
+
+TELEGRAM_MAX = 50 * 1024 * 1024
+_tg_lock = threading.Lock()
+
+
+def telegram_copy(vid, pid):
+    # One at a time: the copy made after a render and a tap in the Telegram app must not encode the same file twice.
+    with _tg_lock:
+        return _telegram_copy(vid, pid)
+
+
+def _telegram_copy(vid, pid):
+    """The newest render of a short, under Telegram's 50MB bot-upload cap, for review in the chat: the render itself
+    when it already fits, else a copy at 720 on the short side with the bitrate set for ~46MB (the cover picture
+    dropped). Made once and kept beside the render as render['tg']; deleted with it. Returns that url."""
+    p = get_plan(db.get_video(vid), pid)
+    r = (p.get('renders') or [None])[0]
+    src = r and _short_file(r['url'])
+    if not src or not src.exists():
+        raise analysis.AnalysisError('This short has no render on disk.')
+    have = _short_file(r.get('tg'))
+    if have and have.is_file():
+        return r['tg']
+    if src.stat().st_size <= TELEGRAM_MAX:
+        tg = r['url']
+    else:
+        out = src.with_name(f'{src.stem}-tg.mp4')
+        part = src.with_name(f'{src.stem}-tg.part.mp4')
+        vk = max(200, int(46 * 1024 * 1024 * 8 / max(1.0, r.get('length') or 60) / 1000) - 96)
+        subprocess.run([tool('ffmpeg'), '-y', '-v', 'error', '-i', str(src), '-map', '0:v:0', '-map', '0:a?',
+                        '-c:v', 'libx264', '-preset', 'veryfast', '-b:v', f'{vk}k', '-maxrate', f'{vk}k', '-bufsize', f'{vk * 2}k',
+                        '-vf', "scale='if(gt(ih,iw),min(720,iw),-2)':'if(gt(ih,iw),-2,min(720,ih))'",
+                        '-c:a', 'aac', '-b:a', '96k', '-movflags', '+faststart', str(part)],
+                       check=True, capture_output=True, creationflags=NO_WINDOW)
+        part.replace(out)
+        tg = f'/media/shorts/{out.name}'
+    p = get_plan(db.get_video(vid), pid)
+    save_plan(vid, pid, renders=[{**x, 'tg': tg} if x['url'] == r['url'] else x for x in p.get('renders') or []])
+    return tg
 
 
 async def confirm_and_render(v, ids):

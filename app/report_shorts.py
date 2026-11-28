@@ -756,6 +756,13 @@ async def work(vid, pid):
         return
     log('stage', 'Rendered')
     shorts.set_queue(vid, pid, 'done')
+    await videos.publish(vid)
+    # The under-50MB copy the Telegram app sends for review, made now so a tap there sends at once.
+    try:
+        tg = await asyncio.to_thread(shorts.telegram_copy, vid, pid)
+        log('step', f'Telegram copy ready ({(MEDIA / tg[len("/media/"):]).stat().st_size / 1048576:.1f} MB)')
+    except Exception as e:
+        log('stage', 'Telegram copy', ok=False, error=shorts.plain_os_error(e) if isinstance(e, OSError) else str(e)[-400:])
     # The points collected for this short stay saved until it has rendered; now they can go.
     r = shorts.get_plan(db.get_video(vid), pid).get('report') or {}
     if len(r.get('sequence') or r.get('itemIds') or []) > 1 and selection(r['runId']) == (r.get('sequence') or r['itemIds']):
