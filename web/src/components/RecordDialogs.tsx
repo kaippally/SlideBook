@@ -20,10 +20,22 @@ export function ReanalyseDialog({ recordId, onClose }: { recordId: number; onClo
   const analyses = rec?.runs.filter(r => r.kind === 'analyse') ?? [];
   const [base, setBase] = useState<number | 'fresh' | null>(null);
   const [prompt, setPrompt] = useState('');
+  const [context, setContext] = useState('');
+  const [speakers, setSpeakers] = useState('');
+  const [expectation, setExpectation] = useState('');
   const chosen = base ?? analyses[0]?.id ?? 'fresh';
+  const job = rec?.lastJob;
+
+  useEffect(() => {
+    const q = rec?.request;
+    if (!q) return;
+    setPrompt(q.prompt ?? ''); setContext(q.context ?? ''); setSpeakers(q.speakers ?? ''); setExpectation(q.expectation ?? '');
+  }, [rec]);
 
   const run = async () => {
-    const r = await attempt(api(`/api/records/${recordId}/reanalyse`, { method: 'POST', json: { prompt: prompt.trim(), baseRun: chosen === 'fresh' ? undefined : chosen } }), 'Re-analyse');
+    const r = await attempt(api(`/api/records/${recordId}/reanalyse`, { method: 'POST', json: {
+      prompt: prompt.trim(), context: context.trim(), speakers: speakers.trim(), expectation: expectation.trim(),
+      baseRun: chosen === 'fresh' ? undefined : chosen } }), 'Re-analyse');
     if (r) { notify('Queued — Claude is analysing the record. The new version opens as a new book.'); onClose(); }
   };
 
@@ -48,7 +60,21 @@ export function ReanalyseDialog({ recordId, onClose }: { recordId: number; onClo
               <span className="text-slate-200">Fresh analysis</span><span className="text-slate-500">— ignores earlier versions</span>
             </label>
           </div>
-          <textarea autoFocus value={prompt} onChange={e => setPrompt(e.target.value)} rows={5} className={field}
+          {job && job.status !== 'done' && (
+            <p className={job.status === 'failed' ? 'text-rose-300' : 'text-amber-300'}>
+              Last request ({day(job.createdAt)}, {rec.requests} in all): {job.status === 'failed' ? job.error || job.step : job.step}
+            </p>
+          )}
+          <label className="flex flex-col gap-1 text-slate-400">Background
+            <textarea value={context} onChange={e => setContext(e.target.value)} rows={3} className={field} placeholder="Who is in it and what is it about?" />
+          </label>
+          <label className="flex flex-col gap-1 text-slate-400">Who is speaking?
+            <input value={speakers} onChange={e => setSpeakers(e.target.value)} className={field} placeholder="e.g. A = host, B = guest" />
+          </label>
+          <label className="flex flex-col gap-1 text-slate-400">What do you expect from it?
+            <textarea value={expectation} onChange={e => setExpectation(e.target.value)} rows={2} className={field} placeholder="e.g. Only the scientific errors by the guest" />
+          </label>
+          <textarea autoFocus value={prompt} onChange={e => setPrompt(e.target.value)} rows={4} className={field}
             placeholder={chosen === 'fresh' ? 'Brief for this analysis (optional) — the house rules always apply' : 'What should change? e.g. "Too soft on the fine-tuning claim at 41:00; add the moral-realism dodge."'} />
         </div>
       )}

@@ -28,18 +28,18 @@ function Cover({ b, w }: { b: BookSummary; w: number }) {
 }
 
 function JobRow({ j, onOpen }: { j: Job; onOpen: (id: string) => void }) {
-  const col = j.status === 'done' ? 'text-emerald-300' : j.status === 'failed' ? 'text-rose-300' : 'text-sky-300';
+  const col = j.status === 'done' ? 'text-emerald-300' : j.status === 'failed' ? 'text-rose-300' : j.status === 'held' ? 'text-amber-300' : 'text-sky-300';
   return (
     <div className="px-2 py-1 border-b border-slate-800/60 text-[11px]">
       <div className="flex items-center gap-1.5">
-        <span className={`${col} shrink-0`}>{j.status === 'done' ? '✓' : j.status === 'failed' ? '✕' : j.status === 'awaiting' ? '…' : '⟳'}</span>
+        <span className={`${col} shrink-0`}>{j.status === 'done' ? '✓' : j.status === 'failed' ? '✕' : j.status === 'awaiting' ? '…' : j.status === 'held' ? '⏸' : '⟳'}</span>
         <span className="truncate text-slate-300 flex-1" title={j.url}>{j.url.replace(/^https?:\/\/(www\.)?/, '')}</span>
         {j.origin !== 'app' && <span className="text-[9px] text-sky-400" title="Sent from Telegram">TG</span>}
       </div>
       <div className="flex items-center gap-1.5 pl-4">
         <span className={`truncate flex-1 ${j.status === 'failed' ? 'text-rose-300/80' : 'text-slate-500'}`} title={j.error}>{j.status === 'failed' ? j.error || j.step : j.step}</span>
         {j.status === 'done' && j.book_id && <button onClick={() => onOpen(j.book_id!)} className="text-sky-300 hover:text-sky-200">open</button>}
-        {j.status === 'failed' && <button onClick={() => attempt(api(`/api/jobs/${j.id}/retry`, { method: 'POST' }), 'Retry')} className="text-slate-300 hover:text-white">retry</button>}
+        {(j.status === 'failed' || j.status === 'held') && <button onClick={() => attempt(api(`/api/jobs/${j.id}/retry`, { method: 'POST' }), 'Retry')} className="text-slate-300 hover:text-white">{j.status === 'held' ? 'run now' : 'retry'}</button>}
       </div>
     </div>
   );

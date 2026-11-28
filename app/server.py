@@ -541,6 +541,15 @@ async def job_retry(req):
     return ok()
 
 
+@routes.post('/api/jobs/{id}/drop')
+async def job_drop(req):
+    """A held request the sender no longer wants. What they typed stays, for the next menu."""
+    jid = int(req.match_info['id'])
+    db.update_job(jid, status='failed', step='Dropped by you')
+    await core.broadcast({'type': 'job', 'job': db.get_job(jid)})
+    return ok()
+
+
 # ── records: the text record of each video, and the Claude runs made from it ──
 
 def record_or_404(rid, full=True):
@@ -553,7 +562,9 @@ def record_or_404(rid, full=True):
 def _record_summary(r):
     runs = db.list_runs(r['vkey'])
     analyses = [x for x in runs if x['kind'] == 'analyse']
-    return {**r, 'videoId': analysis.youtube_id(r['url']), 'analyses': len(analyses),
+    jobs = core.video_jobs(r['vkey'])
+    return {**r, 'videoId': analysis.youtube_id(r['url']), 'analyses': len(analyses), 'requests': len(jobs),
+            'lastJob': core.job_summary(jobs[0] if jobs else None),
             'asks': sum(1 for x in runs if x['kind'] == 'ask'), 'reports': sum(1 for x in runs if x['kind'] == 'report'),
             'lastBookId': next((x['book_id'] for x in analyses if x['book_id']), None)}
 
@@ -566,7 +577,21 @@ async def records_list(_):
 @routes.get('/api/records/{id}')
 async def record_get(req):
     r = record_or_404(req.match_info['id'])
-    return ok({**_record_summary({k: v for k, v in r.items() if k != 'lines'}), 'lines': r['lines'], 'runs': db.list_runs(r['vkey'])})
+    return ok({**_record_summary({k: v for k, v in r.items() if k != 'lines'}), 'lines': r['lines'], 'runs': db.list_runs(r['vkey']),
+               'request': core.last_request(r['vkey'])})
+
+
+@routes.get('/api/requests/last')
+async def request_last(req):
+    """What was typed last time for this link (any menu, any device), to fill the next menu with."""
+    url = (req.query.get('url') or '').strip()
+    if not url:
+        return bad('need url')
+    vkey = core.video_key(url)
+    jobs = core.video_jobs(vkey)
+    rec = db.latest_record(vkey)
+    return ok({'request': core.last_request(vkey), 'lastJob': core.job_summary(jobs[0] if jobs else None),
+               'requests': len(jobs), 'recordId': rec['id'] if rec else None})
 
 
 @routes.get('/api/records/{id}/transcript.txt')
@@ -590,7 +615,10 @@ async def record_reanalyse(req):
     body = await req.json()
     if body.get('baseRun') and not db.get_run(int(body['baseRun'])):
         return bad('no such earlier analysis')
-    opts = {'recordId': r['id'], **{k: body[k] for k in ('prompt', 'baseRun', 'examine', 'language', 'notify') if body.get(k)}}
+    # A field the menu left out keeps what was typed before for this video, so a bare re-run never drops it.
+    prev = {k: v for k, v in core.last_request(r['vkey']).items() if k in ('kind', 'examine', 'speakers', 'context', 'expectation', 'language')}
+    given = {k: body[k] for k in ('prompt', 'baseRun', 'examine', 'language', 'notify', 'kind', 'speakers', 'context', 'expectation') if k in body}
+    opts = {k: v for k, v in {'recordId': r['id'], **prev, **given}.items() if v}
     jid = db.enqueue(r['url'], body.get('origin') or 'app', chat_id=(body.get('notify') or {}).get('chatId'), options=opts)
     job = db.get_job(jid)
     await core.broadcast({'type': 'job', 'job': job})

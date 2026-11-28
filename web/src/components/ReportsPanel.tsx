@@ -1,12 +1,13 @@
 import { useEffect, useMemo, useState } from 'react';
 import { api } from '../lib/api';
 import { attempt, notify } from './Dialog';
+import type { JobSummary } from '../lib/types';
 
 // The Reports tab: every transcript (video record) with the reports Claude wrote from it, and a box to
 // ask for a new one in your own words. Each request also teaches the learned report preferences.
 
 export interface ReportItem { id: number; version: number; request: string; title: string; language: string; createdAt: number; recordId: number; recordTitle: string; url: string; cover: string }
-interface RecordItem { id: number; title: string; url: string; kind: string; reports: number; lineCount: number; created_at: number }
+interface RecordItem { id: number; title: string; url: string; kind: string; reports: number; lineCount: number; created_at: number; requests?: number; lastJob?: JobSummary | null }
 
 const field = 'w-full bg-[#0d1117] border border-slate-700 rounded px-2 py-1.5 text-[12px] text-slate-100 placeholder:text-slate-600';
 const day = (s: number) => new Date(s * 1000).toISOString().slice(0, 16).replace('T', ' ');
@@ -68,6 +69,11 @@ export function ReportsPanel({ selected, onSelect }: { selected: number | null; 
           <div key={rec.id}>
             <div className="px-2 pt-2 pb-1 text-[10px] font-semibold uppercase tracking-wider text-slate-400 bg-[#0e1118] truncate" title={rec.title}>{rec.title || rec.url}</div>
             {!items.length && <div className="px-3 py-1 text-[11px] text-slate-600">No reports yet</div>}
+            {rec.lastJob && rec.lastJob.status !== 'done' && (
+              <div className={`px-3 pb-1 text-[11px] truncate ${rec.lastJob.status === 'failed' ? 'text-rose-300/80' : 'text-amber-300/90'}`} title={rec.lastJob.error}>
+                {rec.lastJob.status === 'failed' ? '✕' : rec.lastJob.status === 'held' ? '⏸' : '⟳'} {rec.requests} request{rec.requests === 1 ? '' : 's'} · last: {rec.lastJob.status === 'failed' ? rec.lastJob.error || rec.lastJob.step : rec.lastJob.step}
+              </div>
+            )}
             {items.map(x => (
               <div key={x.id} onClick={() => onSelect(x.id)}
                 className={`group flex gap-2 px-2 py-1.5 border-l-2 cursor-pointer ${selected === x.id ? 'border-amber-500 bg-amber-950/30' : 'border-transparent hover:bg-slate-900'}`}>

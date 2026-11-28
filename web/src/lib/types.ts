@@ -105,7 +105,12 @@ export interface VideoRecord {
   id: number; vkey: string; version: number; kind: 'debate' | 'plain'; url: string; title: string; duration: number;
   speakers: string[]; names: Record<string, string>; lineCount: number; videoId: string | null;
   analyses: number; asks: number; runs: RecordRun[];
+  request?: RecordRequest; lastJob?: JobSummary | null; requests?: number;
 }
+
+/** What was typed for this video before, from any menu on any device — each field from the newest request that set it. */
+export interface RecordRequest { kind?: string; examine?: string[]; speakers?: string; context?: string; expectation?: string; prompt?: string; language?: string }
+export interface JobSummary { id: number; status: Job['status']; step: string; error: string; nextAt: number; createdAt: number; origin: string }
 
 /** `clip.hold`: "Card after video" — the cursor is parked on a segment's clip stop, before its card.
  *  `frozen`: that clip was already played (Prev back onto it) and shows its last frame. */
@@ -118,7 +123,7 @@ export interface Job {
   url: string;
   origin: 'app' | 'studiomate-bot' | 'telegram' | 'video';
   options?: { video?: number; range?: [number, number]; [k: string]: unknown };
-  status: 'awaiting' | 'pending' | 'running' | 'done' | 'failed';
+  status: 'awaiting' | 'pending' | 'running' | 'done' | 'failed' | 'held';
   step: string;
   error: string;
   book_id: string | null;

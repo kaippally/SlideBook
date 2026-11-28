@@ -3,7 +3,7 @@
 Navigation is server-authoritative: every surface (canvas, strip, keys, Telegram, the output page)
 sends a command, and the one broadcast that follows is the only way any of them moves.
 """
-import asyncio, hashlib, io, json, logging, subprocess, time, traceback
+import asyncio, hashlib, io, json, logging, re, subprocess, time, traceback
 from pathlib import Path
 
 from PIL import Image
@@ -459,6 +459,53 @@ def brief(opts):
 
 FULL_EXAMINE = ['claims', 'fallacies', 'answers', 'moderation', 'tally', 'contradictions']
 
+# What the operator typed for a video, remembered across every request for it (Telegram link menu, Mini App,
+# desktop) so the next menu opens filled in. Each field comes from the newest request that set it.
+REQUEST_FIELDS = ('kind', 'examine', 'speakers', 'context', 'expectation', 'prompt', 'language', 'stanceId')
+
+
+def video_jobs(vkey):
+    return [j for j in db.all_jobs() if video_key(j['url']) == vkey]
+
+
+def last_request(vkey):
+    out = {}
+    for j in video_jobs(vkey):
+        for k in REQUEST_FIELDS:
+            if k not in out and j['options'].get(k):
+                out[k] = j['options'][k]
+    return out
+
+
+def job_summary(j):
+    return j and {'id': j['id'], 'status': j['status'], 'step': j['step'], 'error': j['error'], 'nextAt': j['next_at'],
+                  'createdAt': j['created_at'], 'origin': j['origin']}
+
+
+# "Claude: You've hit your weekly limit · resets Nov 28, 4:30am (Asia/Kolkata)". Not a failure: the request
+# waits for the reset, then asks the sender whether to run it (they may have moved on).
+LIMIT = re.compile(r'hit your .*limit|out of usage credits', re.I)
+RESET = re.compile(r'resets\s+(?:([A-Z][a-z]{2})\s+(\d{1,2}),\s*)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)', re.I)
+
+
+def limit_reset_at(msg, now=None):
+    import datetime as dt
+    now = dt.datetime.fromtimestamp(now or time.time())
+    m = RESET.search(msg)
+    if not m:
+        return now.timestamp() + 3600
+    mon, day, h, mi, ap = m.groups()
+    h = int(h) % 12 + (12 if ap.lower() == 'pm' else 0)
+    at = now.replace(hour=h, minute=int(mi or 0), second=0, microsecond=0)
+    if mon:
+        months = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec']
+        at = at.replace(month=months.index(mon.lower()) + 1, day=int(day))
+        if at < now - dt.timedelta(days=180):
+            at = at.replace(year=at.year + 1)
+    elif at <= now:
+        at += dt.timedelta(days=1)
+    return at.timestamp() + 120
+
 
 class Stages:
     """A job's progress as the sender reads it: 'Step 3 of 5 — Transcribing: who said what, part 12 of 104 · 41%'.
@@ -543,7 +590,8 @@ def _reanalyse_job(opts, crit, progress):
     last_usage = (base or (prev[0] if prev else None) or {}).get('usage') or {}
     examine = opts.get('examine') or last_usage.get('examine') or (FULL_EXAMINE if rec['kind'] == 'debate' else ['claims', 'fallacies'])
     language = opts.get('language') or last_usage.get('language') or analysis.lang_for(crit.get('language'), rec['lang'])
-    res, cards, run = _claude_cards(rec, opts.get('prompt', ''), language, examine, base=base,
+    brief_text = '\n'.join(p for p in (brief(opts), opts.get('prompt', '')) if p)
+    res, cards, run = _claude_cards(rec, brief_text, language, examine, base=base,
                                     max_claims=int(crit.get('maxResults') or 25), stages=stages)
     stages('book', f'{len(cards)} cards')
     vid = analysis.youtube_id(rec['url'])
@@ -689,8 +737,25 @@ def _process_range_job(opts, crit, stance, progress):
     return source, analysis.build_cards(res, tr['lines'])
 
 
+async def _ask_held():
+    """A request held for the Claude limit, now past its reset: ask the sender (Telegram) whether to run it.
+    A desktop request has no chat; its row in the jobs list says so and carries Retry."""
+    import relay
+    for j in db.held_jobs_due():
+        if j['options'].get('asked'):
+            continue
+        db.update_job(j['id'], step='Claude is available again — tap Run to send it', options={**j['options'], 'asked': True})
+        rec = db.get_record(int(j['options']['recordId'])) if j['options'].get('recordId') else None
+        chat = (j['options'].get('notify') or {}).get('chatId') or j['chat_id']
+        if chat:
+            await relay.post({'type': 'slidebook-limit-reset', 'chatId': chat, 'jobId': j['id'], 'url': j['url'],
+                              'title': (rec or {}).get('title') or '', 'request': last_request(video_key(j['url']))})
+        await broadcast({'type': 'job', 'job': db.get_job(j['id'])})
+
+
 async def worker():
     while True:
+        await _ask_held()
         job = db.claim_job()
         if not job:
             await asyncio.sleep(1.5)
@@ -725,6 +790,13 @@ async def worker():
             db.update_job(job['id'], status='done', step=f'{source["claims"]} claims, {source["fallacies"]} fallacies', book_id=book_id, error='')
         except Exception as e:
             log.warning('job %s failed: %s', job['id'], traceback.format_exc())
+            if LIMIT.search(str(e)):
+                at = limit_reset_at(str(e))
+                db.update_job(job['id'], status='held', error=str(e)[:500], next_at=at,
+                              step=f'Claude usage limit — waits until {time.strftime("%d %b %H:%M", time.localtime(at))}, then asks you',
+                              options={**job['options'], 'asked': False})
+                await broadcast({'type': 'job', 'job': db.get_job(job['id'])})
+                continue
             attempts = job['attempts'] + 1
             permanent = isinstance(e, analysis.AnalysisError) or attempts >= MAX_ATTEMPTS
             db.update_job(job['id'], attempts=attempts, error=str(e)[:500],

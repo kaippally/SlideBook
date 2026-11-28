@@ -274,6 +274,18 @@ def list_jobs(limit=30):
     return [_job(r) for r in rows]
 
 
+def all_jobs():
+    with _lock:
+        rows = _con.execute('SELECT * FROM queue ORDER BY id DESC').fetchall()
+    return [_job(r) for r in rows]
+
+
+def held_jobs_due():
+    with _lock:
+        rows = _con.execute("SELECT * FROM queue WHERE status='held' AND next_at<=?", (time.time(),)).fetchall()
+    return [_job(r) for r in rows]
+
+
 # ── videos (links that arrived by Telegram, for the Videos window) ───────────
 
 _VIDEO_JSON = ('summaries', 'shorts', 'tg', 'subtitles', 'plans', 'senders')
