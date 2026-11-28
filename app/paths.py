@@ -43,3 +43,60 @@ def tool(name: str) -> str:
     """A bundled tool beside the exe if present, else whatever is on PATH."""
     p = TOOLS / f'{name}.exe'
     return str(p) if p.exists() else name
+
+
+# ── abortable child processes ─────────────────────────────────────────────────
+# A report short renders in a worker thread. `scoped` binds that work to a key for the thread; `run` (used in
+# place of subprocess.run by the report-short code) records each ffmpeg it starts under the key, so `abort`
+# can kill the one running now, and refuses to start another once the key is aborted.
+import subprocess as _sp
+import threading as _th
+
+_ctx = _th.local()
+_procs = {}
+aborted = set()
+
+
+class Aborted(Exception):
+    pass
+
+
+def scoped(key, fn, *args):
+    _ctx.key = key
+    try:
+        return fn(*args)
+    finally:
+        _ctx.key = None
+
+
+def check_abort():
+    if getattr(_ctx, 'key', None) in aborted:
+        raise Aborted('Aborted by you')
+
+
+def run(args, check=False, capture_output=False, input=None, timeout=None, text=False, **kw):
+    check_abort()
+    key = getattr(_ctx, 'key', None)
+    if capture_output:
+        kw['stdout'] = kw['stderr'] = _sp.PIPE
+    if input is not None:
+        kw['stdin'] = _sp.PIPE
+    with _sp.Popen(args, text=text, **kw) as p:
+        _procs.setdefault(key, set()).add(p)
+        try:
+            out, err = p.communicate(input, timeout=timeout)
+        except BaseException:
+            p.kill()
+            raise
+        finally:
+            _procs[key].discard(p)
+    check_abort()
+    if check and p.returncode:
+        raise _sp.CalledProcessError(p.returncode, args, out, err)
+    return _sp.CompletedProcess(args, p.returncode, out, err)
+
+
+def abort(key):
+    aborted.add(key)
+    for p in list(_procs.get(key, ())):
+        p.kill()

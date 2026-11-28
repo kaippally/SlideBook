@@ -66,6 +66,14 @@ export function RenderQueue({ videos, openId, onAdd, canAdd, rangeText, onOpen, 
                   void attempt(api(`/api/videos/${v.id}/plans/${p.id}/queue`, { method: 'DELETE' }), 'Remove from the queue');
                 }} className="self-start hidden group-hover:block px-1 text-slate-500 hover:text-rose-300">✕</button>
               </div>
+              {p.report && ['waiting', 'ready', 'voice', 'subtitles', 'framing', 'rendering'].includes(p.queue!.state) && (
+                <div className="mt-1 flex justify-end">
+                  <button title="Stop this short now; it ends as failed, and Retry makes it again" onClick={e => {
+                    e.stopPropagation();
+                    void attempt(api(`/api/videos/${v.id}/plans/${p.id}/queue/abort`, { method: 'POST' }), 'Abort');
+                  }} className="px-1.5 rounded border border-rose-500/70 text-rose-200 text-[10px] hover:bg-rose-500/15">■ Abort</button>
+                </div>
+              )}
               {p.queue!.state === 'failed' && (
                 <div className="mt-1 flex items-start gap-1.5 text-[10px]">
                   <span className="flex-1 text-rose-300/90 line-clamp-3" title={p.queue!.error}>{p.queue!.error}</span>

@@ -8,7 +8,7 @@ import subprocess
 import wave
 
 import analysis
-from paths import MEDIA, tool
+from paths import MEDIA, tool, run as paths_run
 
 MODEL = 'gemini-3.8-flash-tts'
 VOICES = ['Charon', 'Kore', 'Orus', 'Fenrir', 'Puck', 'Zephyr', 'Aoede', 'Leda', 'Iapetus', 'Algenib', 'Schedar', 'Gacrux',
@@ -42,14 +42,14 @@ def _to_wav(data, mime):
 
 
 def _duration(path):
-    out = subprocess.run([tool('ffprobe'), '-v', 'error', '-show_entries', 'format=duration', '-of', 'csv=p=0', str(path)],
+    out = paths_run([tool('ffprobe'), '-v', 'error', '-show_entries', 'format=duration', '-of', 'csv=p=0', str(path)],
                          capture_output=True, text=True, check=True, creationflags=NO_WINDOW)
     return float(out.stdout.strip() or 0)
 
 
 def _speech(path, dur):
     """The stretches of the file that are speech: everything between the pauses silencedetect hears."""
-    out = subprocess.run([tool('ffmpeg'), '-hide_banner', '-i', str(path), '-af', 'silencedetect=noise=-38dB:d=0.16', '-f', 'null', '-'],
+    out = paths_run([tool('ffmpeg'), '-hide_banner', '-i', str(path), '-af', 'silencedetect=noise=-38dB:d=0.16', '-f', 'null', '-'],
                          capture_output=True, text=True, creationflags=NO_WINDOW).stderr
     starts = [float(x) for x in re.findall(r'silence_start: ([\d.]+)', out)]
     ends = [float(x) for x in re.findall(r'silence_end: ([\d.]+)', out)]
@@ -110,7 +110,7 @@ def speak(text, voice='Charon', pace='normal'):
                     raw = f.with_suffix('.raw.wav')
                     raw.write_bytes(_to_wav(part.data, part.mime_type))
                     if PACES[pace] != 1.0:
-                        subprocess.run([tool('ffmpeg'), '-y', '-v', 'error', '-i', str(raw), '-af', f'atempo={PACES[pace]}', str(f)],
+                        paths_run([tool('ffmpeg'), '-y', '-v', 'error', '-i', str(raw), '-af', f'atempo={PACES[pace]}', str(f)],
                                        check=True, capture_output=True, creationflags=NO_WINDOW)
                         raw.unlink(missing_ok=True)
                     else:

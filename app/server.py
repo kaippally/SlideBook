@@ -1391,6 +1391,27 @@ async def queue_retry(req):
     return ok()
 
 
+@routes.post('/api/videos/{id}/plans/{pid}/queue/abort')
+async def queue_abort(req):
+    """Stop a short mid-render: the running ffmpeg is killed and no further stage starts. It ends as failed
+    ('Aborted by you'), so Retry makes it again."""
+    import paths
+    v = video_or_404(req)
+    pid = int(req.match_info['pid'])
+    plan = next((p for p in v['plans'] if p['id'] == pid), None)
+    state = ((plan or {}).get('queue') or {}).get('state')
+    if state not in ('waiting', 'ready', 'voice', 'subtitles', 'framing', 'rendering'):
+        return bad('That short is not rendering.')
+    if not plan.get('report'):
+        return bad('Abort works on report shorts; take this one out of the queue instead.')
+    if state in ('waiting', 'ready') or not videos.busy.get(v['id']):
+        shorts.set_queue(v['id'], pid, 'failed', 'Aborted by you')
+    else:
+        paths.abort((v['id'], pid))
+    await videos.publish(v['id'])
+    return ok()
+
+
 @routes.delete('/api/videos/{id}/plans/{pid}/queue')
 async def queue_remove(req):
     """Out of the queue; the short itself stays in the builder."""

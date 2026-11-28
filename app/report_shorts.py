@@ -9,7 +9,6 @@ import json
 import logging
 import re
 import shutil
-import subprocess
 import time
 from pathlib import Path
 
@@ -21,7 +20,8 @@ import report_html
 import shorts
 import tts
 import videos
-from paths import DATA, LOGO_PNG, MEDIA, REPORTS_REPO, SHORT_ASSETS, STUDIOMATE, tool
+import paths
+from paths import DATA, LOGO_PNG, MEDIA, REPORTS_REPO, SHORT_ASSETS, STUDIOMATE, tool, run as paths_run
 
 log = logging.getLogger('slidebook.reportshorts')
 NO_WINDOW = videos.NO_WINDOW
@@ -501,7 +501,7 @@ def add_insert(filename, data):
     dur = _seconds(f)
     thumb = MEDIA / 'frames' / f'ins-{xid}.jpg'
     thumb.parent.mkdir(parents=True, exist_ok=True)
-    subprocess.run([tool('ffmpeg'), '-y', '-v', 'error', '-ss', f'{min(1.0, dur / 3):.2f}', '-i', str(f), '-frames:v', '1', '-vf', 'scale=320:-2', str(thumb)],
+    paths_run([tool('ffmpeg'), '-y', '-v', 'error', '-ss', f'{min(1.0, dur / 3):.2f}', '-i', str(f), '-frames:v', '1', '-vf', 'scale=320:-2', str(thumb)],
                    capture_output=True, creationflags=NO_WINDOW)
     entry = {'id': f'v:{xid}', 'name': Path(name).stem[:80], 'path': str(f), 'dur': round(dur, 2), 'w': w, 'h': h,
              'thumb': f'/media/frames/{thumb.name}' if thumb.exists() else '', 'at': time.time()}
@@ -684,7 +684,7 @@ def _clip_lines(v, pid, rng):
     work.mkdir(parents=True)
     try:
         clip = work / 'clip.m4a'
-        subprocess.run([tool('ffmpeg'), '-y', '-v', 'error', '-ss', f'{rng[0]:.3f}', '-t', f'{rng[1] - rng[0]:.3f}', '-i', str(videos._file(v)),
+        paths_run([tool('ffmpeg'), '-y', '-v', 'error', '-ss', f'{rng[0]:.3f}', '-t', f'{rng[1] - rng[0]:.3f}', '-i', str(videos._file(v)),
                         '-vn', '-ac', '1', '-c:a', 'aac', '-b:a', '96k', str(clip)], check=True, capture_output=True, creationflags=NO_WINDOW)
         tr = analysis.gemini_transcribe(clip)
         return [{'t': round(float(l['t']) + rng[0], 3), 'd': l.get('d'), 'text': l['text']} for l in tr.get('lines') or [] if l.get('text')], ''
@@ -721,14 +721,29 @@ async def work(vid, pid):
             await asyncio.sleep(3)
         await videos.publish(vid)
         return
+    key = (vid, pid)
+
+    def abortable(fn):
+        # Each progress report is also a point where an Abort takes effect; the ffmpeg running now is killed by abort().
+        return lambda v, pid_, progress: paths.scoped(key, fn, v, pid_, lambda t: (paths.check_abort(), progress(t)))
+
     for state, kind, fn in (('voice', 'voice', _stage_voice), ('subtitles', 'subtitles', _stage_subs), ('framing', 'framing', _stage_framing),
                             ('rendering', 'reportrender', render)):
+        if key in paths.aborted:
+            break
         shorts.set_queue(vid, pid, state)
-        err = await shorts.run(db.get_video(vid), kind, fn, pid)
+        err = await shorts.run(db.get_video(vid), kind, abortable(fn), pid)
+        if key in paths.aborted:
+            break
         if err and not err.startswith('Already rendered'):
             shorts.set_queue(vid, pid, 'failed', f'{shorts.LABELS[kind]}: {err}')
             await videos.publish(vid)
             return
+    if key in paths.aborted:
+        paths.aborted.discard(key)
+        shorts.set_queue(vid, pid, 'failed', 'Aborted by you')
+        await videos.publish(vid)
+        return
     shorts.set_queue(vid, pid, 'done')
     # The points collected for this short stay saved until it has rendered; now they can go.
     r = shorts.get_plan(db.get_video(vid), pid).get('report') or {}
@@ -781,7 +796,7 @@ def _item_frame(run_id, iid):
     out = MEDIA / 'frames' / f'rs{run_id}-{str(iid).replace(".", "_")}.jpg'
     if not out.exists():
         out.parent.mkdir(parents=True, exist_ok=True)
-        subprocess.run([tool('ffmpeg'), '-y', '-v', 'error', '-ss', f'{t + 1:.2f}', '-i', str(src), '-frames:v', '1', '-q:v', '3', str(out)],
+        paths_run([tool('ffmpeg'), '-y', '-v', 'error', '-ss', f'{t + 1:.2f}', '-i', str(src), '-frames:v', '1', '-q:v', '3', str(out)],
                        capture_output=True, creationflags=NO_WINDOW)
     return f'/media/frames/{out.name}' if out.exists() else ''
 
@@ -973,7 +988,7 @@ def make_thumb(run_id, iid, lang=None, prompt=None, picks=None):
 # ── render ────────────────────────────────────────────────────────────────────
 
 def _has_audio(path):
-    out = subprocess.run([tool('ffprobe'), '-v', 'error', '-select_streams', 'a', '-show_entries', 'stream=index', '-of', 'csv=p=0', str(path)],
+    out = paths_run([tool('ffprobe'), '-v', 'error', '-select_streams', 'a', '-show_entries', 'stream=index', '-of', 'csv=p=0', str(path)],
                          capture_output=True, text=True, creationflags=NO_WINDOW)
     return bool(out.stdout.strip())
 
@@ -1199,7 +1214,7 @@ def _insert_chunk(g, gi, work, ff, norm):
     graph = (f'[0:v]split[b][f];[b]scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},gblur=sigma=30,eq=brightness=-0.15[bg];'
              f'[f]scale={W}:{H}:force_original_aspect_ratio=decrease[fg];[bg][fg]overlay=(W-w)/2:(H-h)/2,setsar=1,fps=30,format=yuv420p,'
              f'fade=t=in:d={FADE:.3f},fade=t=out:st={max(0.0, dur - FADE):.3f}:d={FADE:.3f}[vc];{audio}')
-    subprocess.run([*ff, '-i', str(src), '-filter_complex', graph, '-map', '[vc]', '-map', '[ac]', '-t', f'{dur:.3f}', '-c:v', 'libx264',
+    paths_run([*ff, '-i', str(src), '-filter_complex', graph, '-map', '[vc]', '-map', '[ac]', '-t', f'{dur:.3f}', '-c:v', 'libx264',
                     '-preset', 'veryfast', '-crf', '12', '-pix_fmt', 'yuv420p', '-r', '30', '-c:a', 'pcm_s16le', str(out)],
                    check=True, capture_output=True, cwd=str(work), creationflags=NO_WINDOW)
     return out
@@ -1320,7 +1335,7 @@ def render(v, pid, progress):
                 n += 1
         last = g['segments'][-1]['range']
         still = work / f'last{gi}.png'
-        subprocess.run([*ff, '-ss', f'{max(0.0, last[1] - 0.08):.3f}', '-i', str(src), '-frames:v', '1', str(still)],
+        paths_run([*ff, '-ss', f'{max(0.0, last[1] - 0.08):.3f}', '-i', str(src), '-frames:v', '1', str(still)],
                        check=True, capture_output=True, creationflags=NO_WINDOW)
         card = cards[gi]
         k = add('-loop', '1', '-framerate', '30', '-t', f'{card:.3f}', '-i', str(still))
@@ -1334,7 +1349,7 @@ def render(v, pid, progress):
         (work / f'chunk{gi}.txt').write_text(';\n'.join(gr), encoding='utf-8')
         out_c = work / f'chunk{gi}.mp4'
         # Chunks are kept near-lossless: the join encodes them once more.
-        subprocess.run([*ff, *inputs, '-/filter_complex', f'chunk{gi}.txt', '-map', '[vc]', '-map', '[ac]', '-c:v', 'libx264', '-preset', 'veryfast',
+        paths_run([*ff, *inputs, '-/filter_complex', f'chunk{gi}.txt', '-map', '[vc]', '-map', '[ac]', '-c:v', 'libx264', '-preset', 'veryfast',
                         '-crf', '12', '-pix_fmt', 'yuv420p', '-r', '30', '-c:a', 'pcm_s16le', str(out_c.with_suffix('.mov'))],
                        check=True, capture_output=True, cwd=str(work), creationflags=NO_WINDOW)
         chunks.append(out_c.with_suffix('.mov'))
@@ -1394,7 +1409,7 @@ def render(v, pid, progress):
     if thumb:
         k = add('-i', str(thumb))
         cover = ['-map', f'{k}:v', '-c:v:1', 'mjpeg', '-disposition:v:1', 'attached_pic']
-    subprocess.run([*ff, *inputs, '-/filter_complex', 'graph.txt',
+    paths_run([*ff, *inputs, '-/filter_complex', 'graph.txt',
                     '-map', vmap, '-map', amap, *cover, '-c:v:0', 'libx264', *(['-preset', 'medium', '-crf', '19'] if full else ['-preset', 'veryfast', '-crf', '21']),
                     '-pix_fmt:v:0', 'yuv420p', '-r:v:0', '30', '-c:a', 'aac', '-b:a', '192k', '-movflags', '+faststart', str(out)],
                    check=True, capture_output=True, cwd=str(work), creationflags=NO_WINDOW)

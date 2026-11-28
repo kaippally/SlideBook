@@ -4,7 +4,7 @@ The speaker's centre is smoothed into a path of keyframes the render turns into 
 import logging
 import subprocess
 
-from paths import MODELS, tool
+from paths import MODELS, tool, run as paths_run
 
 log = logging.getLogger('slidebook.facetrack')
 NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
@@ -15,7 +15,7 @@ MODEL = MODELS / 'face_detection_yunet_2023mar.onnx'
 
 def _frames(src, start, dur, vw, vh):
     sh = int(round(SW * vh / vw / 2)) * 2
-    p = subprocess.run([tool('ffmpeg'), '-v', 'error', '-ss', f'{start:.3f}', '-t', f'{dur:.3f}', '-i', str(src),
+    p = paths_run([tool('ffmpeg'), '-v', 'error', '-ss', f'{start:.3f}', '-t', f'{dur:.3f}', '-i', str(src),
                         '-vf', f'fps={FPS},scale={SW}:{sh}', '-f', 'rawvideo', '-pix_fmt', 'bgr24', '-'],
                        capture_output=True, check=True, creationflags=NO_WINDOW)
     import numpy as np

@@ -139,9 +139,12 @@ SHORTS_JS = '''<script>
       const s = by[b.dataset.item + '|' + b.dataset.lang], n = name[b.dataset.lang];
       b.dataset.url = s && s.url || '';
       b.dataset.state = s ? s.state : '';
+      b.dataset.vid = s ? s.videoId : ''; b.dataset.pid = s ? s.planId : '';
+      const busy = s && !['done', 'failed'].includes(s.state);
       b.className = 'mks' + (!s ? '' : s.state === 'done' ? ' done' : s.state === 'failed' ? ' failed' : ' busy');
-      b.textContent = s && label[s.state] ? `${n}: ${label[s.state]}` : `Make ${n}`;
-      b.title = s && s.error || '';
+      b.textContent = busy && Date.now() - (+b.dataset.armed || 0) < 3000 ? `${n}: click again to abort`
+        : s && label[s.state] ? `${n}: ${label[s.state]}${busy ? ' ■' : ''}` : `Make ${n}`;
+      b.title = busy ? 'Click twice to abort this short' : s && s.error || '';
       if (s && !['done', 'failed'].includes(s.state)) active = true;
     }
     btns.forEach(b => { b.disabled = order.length > 0; });
@@ -213,7 +216,19 @@ SHORTS_JS = '''<script>
     pick(it, it.dataset.item, b ? b.dataset.lang : null);
     if (!b || b.disabled) return;
     if (b.dataset.state === 'done' && b.dataset.url) { parent.postMessage({ type: 'slidebook-preview-short', url: b.dataset.url }, '*'); return; }
-    if (b.dataset.state && b.dataset.state !== 'failed') return;
+    if (b.dataset.state && b.dataset.state !== 'failed') {
+      // Abort is two clicks within 3 s, so a stray click on a busy button never throws a render away.
+      if (Date.now() - (+b.dataset.armed || 0) < 3000) {
+        b.dataset.armed = '';
+        b.textContent = 'Aborting…';
+        fetch(`/api/videos/${b.dataset.vid}/plans/${b.dataset.pid}/queue/abort`, { method: 'POST' }).then(() => load());
+      } else {
+        b.dataset.armed = String(Date.now());
+        b.textContent = `${name[b.dataset.lang]}: click again to abort`;
+        setTimeout(load, 3100);
+      }
+      return;
+    }
     // The app asks for the thumbnail first, then queues the short and tells this page to refresh.
     parent.postMessage({ type: 'slidebook-make-short', runId: run, itemId: b.dataset.item, lang: b.dataset.lang, force: b.dataset.state === 'failed' }, '*');
   });
