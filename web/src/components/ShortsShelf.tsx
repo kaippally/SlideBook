@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { api } from '../lib/api';
 import { fmtT } from '../lib/shorts';
 import type { ShortPlan, ShortRender, VideoItem } from '../lib/types';
-import { askConfirm, attempt } from './Dialog';
+import { askConfirm, attempt, notify } from './Dialog';
 import { usePublish } from './PublishPanel';
 
 export interface ShelfItem { video: VideoItem; plan: ShortPlan; render?: ShortRender }
@@ -25,6 +25,57 @@ export function shelfItems(videos: VideoItem[]): ShelfItem[] {
 }
 
 const titleOf = (p: ShortPlan) => p.report?.package?.title || p.title;
+
+// The debunk shorts made from news stories in Telegram (app/news.py). They are not plans on a library video, so
+// they get their own section; Instagram is posted by hand, so the card carries the file and the caption.
+interface NewsShort { title: string; length: number; at: number; url: string; description: string; hashtags: string[] }
+interface NewsRow { id: number; title: string; verdict: string; outlet: string; lang: string; thumb: string; short: NewsShort | null }
+const VERDICT_BG: Record<string, string> = { FALSE: 'bg-red-700', MISLEADING: 'bg-orange-600', 'PARTLY TRUE': 'bg-yellow-600', TRUE: 'bg-green-700', UNPROVEN: 'bg-slate-600' };
+
+function NewsShorts({ query }: { query: string }) {
+  const [rows, setRows] = useState<NewsRow[]>([]);
+  const [playing, setPlaying] = useState<number | null>(null);
+  useEffect(() => {
+    const load = () => void api<NewsRow[]>('/api/news').then(r => setRows(r.filter(x => x.short))).catch(() => {});
+    load();
+    const t = setInterval(load, 15000);
+    return () => clearInterval(t);
+  }, []);
+  const q = query.trim().toLowerCase();
+  const shown = rows.filter(n => !q || `${n.short!.title} ${n.title} ${n.outlet}`.toLowerCase().includes(q));
+  if (!shown.length) return null;
+  const caption = (s: NewsShort) => [s.title, s.description, s.hashtags.join(' ')].filter(Boolean).join('\n\n');
+  return (
+    <div>
+      <div className="sticky top-0 z-10 px-2 py-1 bg-[#0e1118] border-b border-slate-800 text-[10px] font-semibold uppercase tracking-wider text-slate-400">📰 News debunk shorts</div>
+      <div className="p-2 grid grid-cols-2 gap-2">
+        {shown.map(n => {
+          const s = n.short!;
+          return (
+            <div key={n.id} className="rounded overflow-hidden border border-slate-800 hover:border-slate-600">
+              <div className="relative block w-full aspect-[9/16] bg-slate-900">
+                {playing === n.id
+                  ? <video src={s.url} controls autoPlay className="w-full h-full object-cover" onEnded={() => setPlaying(null)} />
+                  : <button onClick={() => setPlaying(n.id)} className="w-full h-full" title="Play">
+                      {n.thumb ? <img src={n.thumb} alt="" className="w-full h-full object-cover" /> : <video src={`${s.url}#t=4`} preload="metadata" muted className="w-full h-full object-cover pointer-events-none" />}
+                    </button>}
+                <span className={`absolute top-1 left-1 px-1 rounded text-[9px] font-bold text-white ${VERDICT_BG[n.verdict] ?? 'bg-sky-700'}`}>{n.verdict || 'NEWS'} · {n.lang === 'Malayalam' ? 'ML' : 'EN'}</span>
+                <span className="absolute bottom-1 right-1 px-1 rounded bg-black/80 text-[10px] tabular-nums">{fmtT(s.length)}</span>
+              </div>
+              <div className="px-1.5 pt-1 pb-1 text-[11px] leading-tight line-clamp-2" title={s.title}>{s.title || n.title}</div>
+              <div className="px-1.5 pb-1.5 flex gap-x-2">
+                <button onClick={() => void attempt(navigator.clipboard.writeText(caption(s)).then(() => notify('Caption copied — title, description and hashtags.')), 'Copy the caption')}
+                  className="text-[10px] text-sky-300 hover:text-sky-200" title="Title, description and hashtags, for Instagram">copy caption</button>
+                <button onClick={() => void attempt(api('/api/reveal', { method: 'POST', json: { path: s.url } }), 'Show in folder')}
+                  className="text-[10px] text-slate-400 hover:text-slate-100">folder</button>
+              </div>
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
 
 /** The Shorts tab: the shorts made from report points, grouped by the report they came from. */
 export function ShortsShelf({ videos, current, onPlay }: {
@@ -65,6 +116,7 @@ export function ShortsShelf({ videos, current, onPlay }: {
         Activity — progress, AI calls and tokens for every short
       </button>
       <div className="flex-1 overflow-auto">
+        <NewsShorts query={query} />
         {groups.map(([runId, items]) => (
           <div key={runId}>
             <div className="sticky top-0 z-10 px-2 py-1 bg-[#0e1118] border-b border-slate-800 text-[10px] font-semibold uppercase tracking-wider text-slate-400 truncate" title={reports[runId]?.title}>

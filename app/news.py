@@ -14,6 +14,7 @@ import time
 import urllib.parse
 import urllib.request
 from html.parser import HTMLParser
+from pathlib import Path
 
 import analysis
 import reasoning
@@ -736,3 +737,45 @@ def answer_thumb(nid, action, note=''):
 
 def pick_title(nid, index):
     _background(nid, _make, int(index))
+
+
+def listing():
+    """Every story, newest first, for the reports lists (Mini App, public site): what it is and what was made of it."""
+    out = []
+    for f in sorted(NEWS.glob('*.json'), key=lambda p: int(p.stem) if p.stem.isdigit() else 0, reverse=True):
+        try:
+            it = json.loads(f.read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            continue
+        c, art, r = it.get('check') or {}, it.get('article') or {}, it.get('render') or {}
+        out.append({
+            'id': it['id'], 'url': it.get('url') or '', 'text': (it.get('text') or '')[:200],
+            'title': c.get('title') or art.get('title') or (it.get('text') or it.get('url') or '')[:90],
+            'verdict': c.get('verdict') or '', 'outlet': c.get('outlet') or art.get('site') or '',
+            'summary': (c.get('summary') or [''])[0], 'claims': len(c.get('claims') or []),
+            'hasReport': bool(c), 'checkedAt': it.get('checkedAt') or 0, 'createdAt': it.get('created') or 0,
+            'lang': it.get('lang') or '', 'status': it.get('status') or '', 'step': it.get('step') or '', 'error': it.get('error') or '',
+            'cover': (art.get('images') or [None])[0], 'thumb': it.get('thumb') or '',
+            'short': {'title': it.get('title') or '', 'length': r.get('length'), 'at': r.get('at'), 'url': r['url'],
+                      'description': it.get('description') or '', 'hashtags': it.get('hashtags') or []} if r.get('url') else None,
+        })
+    return out
+
+
+def send(nid, chat_id, short=False):
+    """The report PDF (printed by the bot) or the debunk short, to `chat_id`."""
+    it = get(nid)
+    if not chat_id:
+        raise NewsError('No chat to send it to.')
+    if short:
+        r = it.get('render') or {}
+        if not r.get('tg') or not Path(r['tg']).exists():
+            raise NewsError('This story has no rendered short.')
+        relay.post_sync({'type': 'slidebook-short-file', 'chatId': chat_id, 'filePath': r['tg'],
+                         'caption': f'🎬 {it.get("title") or ""}\n\n{" ".join(it.get("hashtags") or [])}'.strip()})
+        return
+    c = it.get('check')
+    if not c:
+        raise NewsError('This story has not been fact-checked yet.')
+    relay.post_sync({'type': 'slidebook-news', 'chatId': chat_id, 'newsId': nid, 'title': c['title'], 'report': True,
+                     'caption': f'📄 {c["title"]}\nVerdict: {c["verdict"]} · {len(c["claims"])} claims checked'})

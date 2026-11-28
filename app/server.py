@@ -779,6 +779,20 @@ def _news(fn):
     return handler
 
 
+@routes.get('/api/news')
+@_news
+async def news_list(req, news, body):
+    return ok(news.listing())
+
+
+@routes.post('/api/news/{id}/telegram')
+@_news
+async def news_to_telegram(req, news, body):
+    """The report PDF, or with `short` the debunk short, sent to `chatId` through the bot."""
+    news.send(int(req.match_info['id']), int(body.get('chatId') or 0), bool(body.get('short')))
+    return ok()
+
+
 @routes.post('/api/news')
 @_news
 async def news_create(req, news, body):
