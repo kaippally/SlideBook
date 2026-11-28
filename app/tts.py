@@ -16,12 +16,132 @@ VOICES = ['Charon', 'Kore', 'Orus', 'Fenrir', 'Puck', 'Zephyr', 'Aoede', 'Leda',
 # Pace is applied to the finished audio (atempo keeps the pitch). Nothing but the script is ever sent to the model:
 # any instruction in the text, even a style tag, is sometimes read out loud.
 PACES = {'slow': 0.9, 'normal': 1.0, 'brisk': 1.12}
+# The one exception, chosen by ear (2026-11-28, BUG-1972): a bracketed style line in front of a Malayalam script makes
+# the English words in it come out closer to American English. It was not read aloud in testing (same length as without);
+# a longer, sentence-like instruction WAS slowed and padded, so keep it this short. Part of the voice cache key.
+MALAYALAM_STYLE = 'Malayalam narration. English words in an American accent.'
 VOICE_DIR = MEDIA / 'voice'
 NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 
 
 class TTSError(analysis.AnalysisError):
     pass
+
+
+# ── numbers read the Malayalam way ────────────────────────────────────────────
+# The TTS reads digits as it likes (1,35,000 as "one hundred thirty-five thousand"). A Malayalam script has every
+# number written out in words before it is read, in the Indian system: ലക്ഷം, കോടി, and years as രണ്ടായിരത്തി പത്തൊമ്പത്.
+
+_ML_UNITS = ['പൂജ്യം', 'ഒന്ന്', 'രണ്ട്', 'മൂന്ന്', 'നാല്', 'അഞ്ച്', 'ആറ്', 'ഏഴ്', 'എട്ട്', 'ഒമ്പത്', 'പത്ത്', 'പതിനൊന്ന്',
+             'പന്ത്രണ്ട്', 'പതിമൂന്ന്', 'പതിനാല്', 'പതിനഞ്ച്', 'പതിനാറ്', 'പതിനേഴ്', 'പതിനെട്ട്', 'പത്തൊമ്പത്']
+_ML_TENS = {2: 'ഇരുപത്', 3: 'മുപ്പത്', 4: 'നാല്പത്', 5: 'അമ്പത്', 6: 'അറുപത്', 7: 'എഴുപത്', 8: 'എൺപത്', 9: 'തൊണ്ണൂറ്'}
+_ML_TENS_JOIN = {2: 'ഇരുപത്തി', 3: 'മുപ്പത്തി', 4: 'നാല്പത്തി', 5: 'അമ്പത്തി', 6: 'അറുപത്തി', 7: 'എഴുപത്തി', 8: 'എൺപത്തി', 9: 'തൊണ്ണൂറ്റി'}
+_ML_HUNDREDS = {1: 'നൂറ്', 2: 'ഇരുനൂറ്', 3: 'മുന്നൂറ്', 4: 'നാനൂറ്', 5: 'അഞ്ഞൂറ്', 6: 'അറുനൂറ്', 7: 'എഴുനൂറ്', 8: 'എണ്ണൂറ്', 9: 'തൊള്ളായിരം'}
+# The thousands of 3, 5 and 8 have their own forms; the rest are the number + ആയിരം.
+_ML_THOUSAND_OF = {1: 'ആയിരം', 3: 'മൂവായിരം', 5: 'അയ്യായിരം', 8: 'എണ്ണായിരം'}
+# An independent vowel after a word ending in ി takes the glide: ഇരുപത്തി + അഞ്ച് → ഇരുപത്തിയഞ്ച്.
+_GLIDE = {'അ': 'യ', 'ആ': 'യാ', 'ഇ': 'യി', 'ഈ': 'യീ', 'ഉ': 'യു', 'ഊ': 'യൂ', 'എ': 'യെ', 'ഏ': 'യേ', 'ഐ': 'യൈ', 'ഒ': 'യൊ', 'ഓ': 'യോ'}
+
+
+def _glue(a, b):
+    return a + (_GLIDE[b[0]] + b[1:] if a.endswith('ി') and b[0] in _GLIDE else b)
+
+
+def _joining(word):
+    """The form a number takes when more follows: ആയിരം → ആയിരത്തി, നൂറ് → നൂറ്റി, ലക്ഷം → ലക്ഷത്തി."""
+    if word.endswith('ം'):
+        return word[:-1] + 'ത്തി'
+    if word.endswith('റ്'):
+        return word[:-1] + '്റി'
+    return word
+
+
+def _ml_below_100(n):
+    if n < 20:
+        return _ML_UNITS[n]
+    t, u = divmod(n, 10)
+    return _ML_TENS[t] if not u else _glue(_ML_TENS_JOIN[t], _ML_UNITS[u])
+
+
+def _ml_thousands(n):
+    """n thousand, for n from 1 to 99: രണ്ടായിരം (2000), പതിനായിരം (10000), and the special forms of 3, 5 and 8."""
+    if n in _ML_THOUSAND_OF:
+        return _ML_THOUSAND_OF[n]
+    t, u = divmod(n, 10)
+    if n >= 20 and u in _ML_THOUSAND_OF and u != 1:
+        return _glue(_ML_TENS_JOIN[t], _ML_THOUSAND_OF[u])
+    w = _ml_below_100(n)
+    if w.endswith('ത്'):          # ഒമ്പത്, പത്ത്, ഇരുപത് → ഒമ്പതിനായിരം, പതിനായിരം, ഇരുപതിനായിരം
+        stem = w[:-1]
+        return (stem[:-2] if stem.endswith('്ത') else stem) + 'ിനായിരം'
+    return w[:-1] + 'ായിരം' if w.endswith('്') else w + 'ായിരം'
+
+
+def _ml_below_1000(n):
+    h, rest = divmod(n, 100)
+    if not h:
+        return _ml_below_100(rest)
+    word = _ML_HUNDREDS[h]
+    return word if not rest else f'{_joining(word)} {_ml_below_100(rest)}'
+
+
+def ml_number(n):
+    """An integer in Malayalam words, in the Indian system (lakh, crore)."""
+    if n == 0:
+        return _ML_UNITS[0]
+    crore, n = divmod(n, 10 ** 7)
+    lakh, n = divmod(n, 10 ** 5)
+    thousand, n = divmod(n, 1000)
+    parts = []
+    if crore:
+        parts.append(('ഒരു' if crore == 1 else ml_number(crore)) + ' കോടി')
+    if lakh:
+        parts.append(('ഒരു' if lakh == 1 else _ml_below_100(lakh)) + ' ലക്ഷം')
+    if thousand:
+        parts.append(_ml_thousands(thousand))
+    if n:
+        parts.append(_ml_below_1000(n))
+    return ' '.join(_joining(p) if i < len(parts) - 1 and not p.endswith('കോടി') else p for i, p in enumerate(parts))
+
+
+def _with_suffix(word, suffix):
+    """A case ending written onto a number (2019-ൽ, 1950-ലെ): രണ്ടായിരത്തി പത്തൊമ്പതിൽ, …അമ്പതിലെ."""
+    if not suffix:
+        return word
+    if suffix[0] in _GLIDE:
+        return f'{word} {suffix}'
+    if 'ാ' <= suffix[0] <= 'ൌ' and word.endswith('്'):   # an ordinal: 16-ാം → പതിനാറാം
+        return word[:-1] + suffix
+    if word.endswith('ം'):
+        return word[:-1] + 'ത്തി' + suffix.removeprefix('ി')
+    if word.endswith('്'):
+        return word[:-1] + ('' if suffix.startswith('ി') else 'ി') + suffix
+    return word + suffix
+
+
+_NUM = r'\d{1,3}(?:,\d{2,3})+|\d+'
+_NUMBER_RE = re.compile(rf'(?<![\w.])({_NUM})(?:\.(\d+))?(\s*[kK]\b)?(\s*%)?(?:\s*[–—-]\s*({_NUM})(?:\.(\d+))?(\s*%)?)?(?:-?([ഀ-ൿ]+))?')
+
+
+def _ml_amount(whole, frac, k=False):
+    if k:   # 4.2k is 4200: read as the whole number
+        return ml_number(round(float(f'{whole.replace(",", "")}.{frac or 0}') * 1000))
+    w = ml_number(int(whole.replace(',', '')))
+    return f'{w} ദശാംശം {" ".join(_ML_UNITS[int(d)] for d in frac)}' if frac else w
+
+
+def malayalam_numbers(text):
+    """Every number in a Malayalam script as Malayalam words: 1,35,000 → ഒരു ലക്ഷത്തി മുപ്പത്തിയയ്യായിരം, 65% → അറുപത്തിയഞ്ച്
+    ശതമാനം, 4.2 → നാല് ദശാംശം രണ്ട്, 4.2k → നാല് ദശാംശം രണ്ട് ആയിരം, 3300–1900 → … മുതൽ … വരെ, 2019-ൽ → …പത്തൊമ്പതിൽ."""
+    def one(m):
+        a, af, k, pct, b, bf, bpct, suffix = m.groups()
+        first = _ml_amount(a, af, bool(k)) + (' ശതമാനം' if pct else '')
+        if not b:
+            return _with_suffix(first, suffix or '')
+        second = _ml_amount(b, bf) + (' ശതമാനം' if bpct or pct else '')
+        said = m.string[m.end():].lstrip().startswith('വരെ')   # "3300–1900 വരെ" already says it
+        return f'{first} മുതൽ {_with_suffix(second, suffix or "")}' + ('' if suffix or said else ' വരെ')
+    return _NUMBER_RE.sub(one, re.sub(r'~\s*(?=\d)', 'ഏകദേശം ', text))
 
 
 def _key(text, voice, pace):
@@ -86,15 +206,17 @@ def word_times(text, path, dur):
     return out
 
 
-def speak(text, voice='Charon', pace='normal'):
-    """→ {url, dur, words}: the voice-over of `text`, made once and kept under media/voice."""
+def speak(text, voice='Charon', pace='normal', style=''):
+    """→ {url, dur, words}: the voice-over of `text`, made once and kept under media/voice. `style` goes in front as
+    one bracketed line (see MALAYALAM_STYLE); it is not part of the words timed for captions."""
     text = ' '.join(text.split())
     if not text:
         raise TTSError('There is nothing to read.')
     voice = voice if voice in VOICES else VOICES[0]
     pace = pace if pace in PACES else 'normal'
     VOICE_DIR.mkdir(parents=True, exist_ok=True)
-    f = VOICE_DIR / f'{_key(text, voice, pace)}.wav'
+    said = f'[{style}]\n{text}' if style else text
+    f = VOICE_DIR / f'{_key(said, voice, pace)}.wav'
     if not f.exists():
         from google.genai import types
         client = analysis.gemini_client()
@@ -102,7 +224,7 @@ def speak(text, voice='Charon', pace='normal'):
         for _ in range(2):
             try:
                 r = client.models.generate_content(
-                    model=MODEL, contents=text,
+                    model=MODEL, contents=said,
                     config=types.GenerateContentConfig(response_modalities=['AUDIO'], speech_config=types.SpeechConfig(
                         voice_config=types.VoiceConfig(prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=voice)))))
                 part = r.candidates[0].content.parts[0].inline_data if r.candidates and r.candidates[0].content else None

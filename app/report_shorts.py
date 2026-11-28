@@ -272,7 +272,11 @@ def voice(run_id, iid, opts=None, lang=None):
     sc = script(run_id, iid, lang, make=True)
     if not sc.get('edited') and len(sc['body'].split()) > 85:
         sc = set_script(run_id, iid, sc['heading'], _condense(sc['body'], sc['lang']), sc['lang'], edited=False)
-    v = tts.speak(spoken(sc), opts.get('voice'), opts.get('pace'))
+    text, style = spoken(sc), ''
+    if sc['lang'] == 'Malayalam':
+        text = tts.malayalam_numbers(text)   # read in lakh/crore, not as the TTS guesses digits
+        style = tts.MALAYALAM_STYLE          # English words closer to American English
+    v = tts.speak(text, opts.get('voice'), opts.get('pace'), style)
     return {**v, 'heading': sc['heading'], 'body': sc['body'], 'lang': sc['lang'], 'nHeading': len(sc['heading'].split())}
 
 
@@ -550,8 +554,9 @@ def make(run_id, iid, force=False, lang=None):
     start, end = min(sg['range'][0] for sg in segs), max(sg['range'][1] for sg in segs)
     if p0:
         for x in p0.get('renders') or []:
-            if x['url'].startswith('/media/shorts/'):
-                (MEDIA / x['url'][len('/media/'):]).unlink(missing_ok=True)
+            for u in {x['url'], x.get('tg') or x['url']}:
+                if u.startswith('/media/shorts/'):
+                    (MEDIA / u[len('/media/'):]).unlink(missing_ok=True)
         unexport(p0)
         db.update_video(v0['id'], plans=[p for p in db.get_video(v0['id'])['plans'] if p['id'] != p0['id']])
         v = db.get_video(v['id'])
