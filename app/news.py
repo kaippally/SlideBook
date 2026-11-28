@@ -458,6 +458,8 @@ def _with_logo(data):
 
 def _thumbnail(it, note=''):
     c, lang = it['check'], it['lang']
+    # The operator's title (a title in the redo note, else the title picked for the video) is drawn exactly as given.
+    title = rs.given_title(note) or it['title']
     imgs = [_media(u) for u in (it.get('article') or {}).get('images') or []][:3]
     imgs = [p for p in imgs if p and p.exists()]
     raw = shorts._ask(
@@ -466,7 +468,7 @@ def _thumbnail(it, note=''):
         + (f'{len(imgs)} photos from the story are attached; use them for the people, setting and colours. ' if imgs else '')
         + 'Write ONE prompt (English, 90-150 words): the idea in one sentence, then a bold composition with one simple visual '
           'metaphor that makes the verdict obvious at a glance, dramatic cinematic lighting and strong contrast, vertical 9:16. It must render a short bold '
-          f'title of at most 7 words in {lang}, taken from the video title, large in the upper-middle third and readable on a phone. '
+          f'title in {lang}: EXACTLY "{title}", character for character, never shortened, translated or reworded, large in the upper-middle third and readable on a phone. '
           'Keep the top-right corner plain (a logo goes there). No other text, logos or watermarks. '
         + (f'The operator rejected the last thumbnail (its prompt: "{it.get("thumbPrompt") or ""}"). Their direction, which wins '
            f'over everything above except the plain top-right corner: {note} ' if note else '')
@@ -475,6 +477,7 @@ def _thumbnail(it, note=''):
     prompt = ' '.join(str(raw.get('prompt') or '').split())
     if not prompt:
         raise NewsError('Gemini wrote no thumbnail prompt.')
+    prompt += rs.exact_title_line(title)
     return _store(_with_logo(_draw(prompt, imgs))), prompt
 
 

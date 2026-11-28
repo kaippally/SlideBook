@@ -1056,6 +1056,22 @@ def draft_thumb(run_id, iid, lang=None, picks=None):
     return save_thumb(run_id, iid, lang, prompt=prompt, picks=picks, draftedFor=[[u, who(run_id, u)['name']] for u in picks])
 
 
+# ── a thumbnail title the operator gives is drawn exactly as given ───────────
+_GIVEN = re.compile(r'(?:title|തലക്കെട്ട്|ടൈറ്റിൽ)\s*[:=\-–]?\s*["“”«‘\'](.+?)["“”»’\']', re.I | re.S)
+
+
+def given_title(text):
+    """The title the operator wrote into a prompt or a note ('title: "…"', 'title “…”'), else ''."""
+    m = _GIVEN.search(text or '')
+    return ' '.join(m.group(1).split()) if m else ''
+
+
+def exact_title_line(title):
+    """Added by code to the very end of an image prompt, after any rewriting, so the words cannot drift."""
+    return (f' THE TITLE TEXT, EXACTLY AS WRITTEN, CHARACTER FOR CHARACTER (do not shorten, translate, correct, re-spell or '
+            f'add to it): "{title}"') if title else ''
+
+
 def make_thumb(run_id, iid, lang=None, prompt=None, picks=None):
     """Draws the thumbnail with Gemini from the prompt and every picked photo, 9:16."""
     from google.genai import types
@@ -1079,7 +1095,7 @@ def make_thumb(run_id, iid, lang=None, prompt=None, picks=None):
         try:
             r = client.models.generate_content(
                 model=shorts.IMAGE_MODEL,
-                contents=[*photos, st['prompt']],
+                contents=[*photos, st['prompt'] + exact_title_line(given_title(st['prompt']))],
                 config=types.GenerateContentConfig(response_modalities=['IMAGE'], image_config=types.ImageConfig(aspect_ratio='9:16')))
             parts = r.candidates[0].content.parts if r.candidates and r.candidates[0].content else None
             data = next((x.inline_data.data for x in parts or [] if x.inline_data and x.inline_data.data), None)
