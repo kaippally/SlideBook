@@ -108,7 +108,8 @@ def track(src, start, dur, vw, vh, pins=None, seat=None):
             best['pts'][i] = (cx / SW, cy / sh, h / sh)
     if pins:
         return smooth(_follow(tracks, len(frames), sorted((int(round(t * FPS)), x, y) for t, x, y in pins)))
-    tracks = [t for t in tracks if len(t['pts']) >= max(2, len(frames) // 10)]
+    # A face seen for a second counts: a 3 s close-up in a 45 s clip is a real shot, not noise.
+    tracks = [t for t in tracks if len(t['pts']) >= max(2, FPS)]
     if not tracks:
         return []
     if seat is not None:
@@ -169,7 +170,7 @@ def track(src, start, dur, vw, vh, pins=None, seat=None):
 
 
 # Raise when the way a track is made changes: report shorts recompute a cached track of another version.
-TRACK_V = 3
+TRACK_V = 4
 
 
 def smooth(pts, window=0.5, dead=0.05, settle=0.75):
