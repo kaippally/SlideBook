@@ -117,7 +117,7 @@ export function PackageWizard({ videoId, planId, runId, itemId }: { videoId: num
         {pk.folder && <span className="text-[10px] text-slate-500 break-all" title={pk.folder}>{pk.folder}</span>}
       </section>
 
-      <PublishPanel videoId={videoId} planId={planId} ready={!!title.trim() && !!desc.trim() && !dirty} />
+      <PublishPanel videoId={videoId} planId={planId} saving={dirty} />
       {reuse && <DescriptionPicker onClose={() => setReuse(false)} onPick={(v, withTags) => {
         setDesc(v.description);
         if (withTags) setTags(t => [...new Set([...t.split(/\s+/).filter(Boolean), ...v.tags.map(x => '#' + x.replace(/\s+/g, ''))])].join(' '));

@@ -3,6 +3,7 @@ import { api } from '../lib/api';
 import { fmtT } from '../lib/shorts';
 import type { ShortPlan, ShortRender, VideoItem } from '../lib/types';
 import { askConfirm, attempt } from './Dialog';
+import { usePublish } from './PublishPanel';
 
 export interface ShelfItem { video: VideoItem; plan: ShortPlan; render?: ShortRender }
 const WORKING = ['waiting', 'ready', 'voice', 'subtitles', 'framing', 'rendering', 'pictures'];
@@ -98,6 +99,7 @@ export function ShortsShelf({ videos, current, onPlay }: {
                       {working && <button onClick={() => queueAct(i, 'abort')} className="text-[10px] text-rose-300 hover:text-rose-200" title="Stop this short now; Retry makes it again">■ abort</button>}
                       {q?.state === 'failed' && <button onClick={() => queueAct(i, 'retry')} className="text-[10px] text-sky-300 hover:text-sky-200">retry</button>}
                       {i.render && !q && <>
+                        <YouTubeButton videoId={i.video.id} planId={i.plan.id} />
                         <button onClick={() => void attempt(api('/api/reveal', { method: 'POST', json: { path: i.render!.saved || i.render!.url } }), 'Show in folder')}
                           className="text-[10px] text-slate-400 hover:text-slate-100" title={i.render.saved || ''}>folder</button>
                         <button onClick={() => drop(i)} className="ml-auto text-[10px] text-rose-400/80 hover:text-rose-300">delete</button>
@@ -112,5 +114,18 @@ export function ShortsShelf({ videos, current, onPlay }: {
         {!all.length && <p className="p-3 text-[11px] text-slate-500">No report shorts yet. In SlideBook's Analytics tab, press Make English short or Make മലയാളം short on a point.</p>}
       </div>
     </>
+  );
+}
+
+/** One click: the short to YouTube as Private, with its title, description, hashtags and thumbnail. */
+function YouTubeButton({ videoId, planId }: { videoId: number; planId: number }) {
+  const { pub, error, start, busy, label, done } = usePublish(videoId, planId);
+  if (done && pub.url) return <a href={pub.url} target="_blank" rel="noreferrer" className="text-[10px] text-emerald-300 hover:text-emerald-200" title="On YouTube as Private">▶ YouTube</a>;
+  const failed = error || (pub.state === 'failed' ? pub.error : '');
+  return (
+    <button onClick={() => void start()} disabled={busy} title={failed || 'Upload to YouTube as Private (writes a title and description first if there are none)'}
+      className={`text-[10px] disabled:opacity-60 ${failed ? 'text-rose-300' : 'text-sky-300 hover:text-sky-200'}`}>
+      {busy ? label.replace('Upload to YouTube (private)', '…') : failed ? '↑ YouTube (failed, retry)' : '↑ YouTube'}
+    </button>
   );
 }

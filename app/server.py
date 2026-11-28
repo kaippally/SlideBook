@@ -1047,6 +1047,15 @@ async def short_publish(req, rs):
     return ok(out)
 
 
+@routes.post('/api/videos/{id}/plans/{pid}/publish-private')
+@_rs_bad
+async def short_publish_private(req, rs):
+    """The one-click upload (Shorts tab, Telegram app): always Private; writes a missing title or description first."""
+    out = await asyncio.to_thread(rs.publish_private, int(req.match_info['id']), int(req.match_info['pid']))
+    await videos.publish(int(req.match_info['id']))
+    return ok(out)
+
+
 @routes.get('/api/videos/{id}/plans/{pid}/publish')
 @_rs_bad
 async def short_publish_status(req, rs):

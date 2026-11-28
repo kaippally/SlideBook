@@ -602,7 +602,8 @@ def status(run_id):
                             'lang': r.get('lang') or r.get('language'), 'videoId': v['id'], 'planId': p['id'],
                             'title': (r.get('package') or {}).get('title') or p['title'],
                             'state': (p.get('queue') or {}).get('state') or ('done' if rr else ''),
-                            'error': (p.get('queue') or {}).get('error') or '', 'url': rr['url'] if rr else ''})
+                            'error': (p.get('queue') or {}).get('error') or '', 'url': rr['url'] if rr else '',
+                            'youtube': {k: (r.get('publish') or {}).get(k) for k in ('state', 'videoId', 'error')}})
     return out
 
 
@@ -1652,7 +1653,8 @@ def save_package(vid, pid, title=None, description=None, hashtags=None, titles=N
 # ── publishing to YouTube (through StudioMate's stored Google account) ────────
 
 STUDIOMATE_API = 'https://localhost:4000'
-PRIVACIES = ('private', 'unlisted', 'public', 'scheduled')
+# Report shorts go to YouTube as Private only (Nishad, 2026-11-28); he makes them public on YouTube himself.
+PRIVACIES = ('private',)
 
 
 def _sm(path, body=None, timeout=60):
@@ -1693,7 +1695,7 @@ def publish(vid, pid, privacy, publish_at='', confirmed=False):
     """Uploads the short's video with its chosen title, description, hashtags and thumbnail. The visibility (and a
     scheduled time) is remembered for next time."""
     if privacy not in PRIVACIES:
-        raise ReportShortError('Pick a visibility.')
+        raise ReportShortError('Report shorts are uploaded as Private only.')
     p = shorts.get_plan(db.get_video(vid), pid)
     r = p.get('report') or {}
     saved = export(vid, pid)
@@ -1715,6 +1717,22 @@ def publish(vid, pid, privacy, publish_at='', confirmed=False):
     shorts.save_plan(vid, pid, report={**r, 'publish': {'uploadId': out['uploadId'], 'privacy': privacy, 'publishAt': publish_at,
                                                        'state': 'uploading', 'at': time.time()}})
     return publish_status(vid, pid)
+
+
+def publish_private(vid, pid):
+    """One click: upload the short as Private with its title, description, hashtags and thumbnail. A title or description
+    not written yet is written first (the first suggested title). An upload already made or under way is not repeated."""
+    p = shorts.get_plan(db.get_video(vid), pid)
+    pub = (p.get('report') or {}).get('publish') or {}
+    if pub.get('state') in ('uploading', 'verifying') or (pub.get('state') == 'done' and pub.get('videoId')):
+        return publish_status(vid, pid)
+    pk = (p.get('report') or {}).get('package') or {}
+    if not (pk.get('title') or '').strip():
+        package_titles(vid, pid)
+    pk = (shorts.get_plan(db.get_video(vid), pid).get('report') or {}).get('package') or {}
+    if not (pk.get('description') or '').strip():
+        package_description(vid, pid, pk.get('title'))
+    return publish(vid, pid, 'private')
 
 
 def publish_status(vid, pid):
