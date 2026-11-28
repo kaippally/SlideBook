@@ -162,33 +162,46 @@ def smooth(pts, window=1.0, dead=0.05, settle=0.75):
     return out
 
 
-def crop_x_expr(path, vw, cw, every=0.5, cap=60):
-    """The crop's left edge over time as one flat ffmpeg expression: linear between keyframes, flat stretches merged
-    into one term (ffmpeg's parser gives up near 90 terms, so a long clip is sampled more coarsely)."""
+def shots(path, vw, cw, move=0.12, hold=0.5, min_len=1.2):
+    """The crop as held shots, cut and never panned: [(t0, left)]. A shot holds its framing while the face stays within
+    `move` of the crop width; when the face sits away from it for `hold` seconds (a new speaker, a big move), the next shot
+    starts there, framed on where the face settles over the following second. A shot lasts at least `min_len`."""
     def left(cx):
         return round(max(0.0, min(vw - cw, cx * vw - cw / 2)), 1)
 
+    pts = [(t, left(x)) for t, x, _ in path]
+
+    def settle(j):
+        w = sorted(l for t, l in pts[j:] if t < pts[j][0] + 1.0)
+        return w[len(w) // 2]
+
+    out = [(pts[0][0], settle(0))]
+    away = None
+    for j, (t, l) in enumerate(pts):
+        if abs(l - out[-1][1]) <= move * cw:
+            away = None
+        elif away is None:
+            away = j
+        elif t - pts[away][0] >= hold and pts[away][0] - out[-1][0] >= min_len:
+            out.append((pts[away][0], settle(away)))
+            away = None
+    return out
+
+
+def crop_x_expr(path, vw, cw, cap=60):
+    """The crop's left edge over time as one flat ffmpeg expression of held shots, with hard cuts between them."""
     if not path:
         return str(int((vw - cw) / 2))
+    move = 0.12
     while True:
-        step = max(1, int(every * FPS))
-        keys = [(t, left(x)) for i, (t, x, _) in enumerate(path) if i % step == 0]
-        if keys[-1][0] != path[-1][0]:
-            keys.append((path[-1][0], left(path[-1][1])))
-        segs = []
-        for (t0, a), (t1, b) in zip(keys, keys[1:]):
-            if segs and a == b and segs[-1][2] == segs[-1][3] == a:
-                segs[-1][1] = t1
-            else:
-                segs.append([t0, t1, a, b])
-        if len(segs) <= cap:
+        cuts = shots(path, vw, cw, move)
+        if len(cuts) <= cap:
             break
-        every *= 1.5
-    if not segs:
-        return str(int(keys[0][1]))
-    terms = [f'gte(t,{t0:.3f})*lt(t,{t1:.3f})*' + (f'{a:.1f}' if a == b else f'({a:.1f}+{(b - a) / max(1e-3, t1 - t0):.3f}*(t-{t0:.3f}))')
-             for t0, t1, a, b in segs]
-    terms.append(f'gte(t,{segs[-1][1]:.3f})*{segs[-1][3]:.1f}')
+        move *= 1.5          # ffmpeg's parser gives up near 90 terms
+    if len(cuts) == 1:
+        return f'{cuts[0][1]:.1f}'
+    terms = [f'gte(t,{t0:.3f})*lt(t,{t1:.3f})*{l:.1f}' for (t0, l), (t1, _) in zip(cuts, cuts[1:])]
+    terms.append(f'gte(t,{cuts[-1][0]:.3f})*{cuts[-1][1]:.1f}')
     return f'min({vw - cw:.1f},{"+".join(terms)})'
 
 

@@ -135,6 +135,8 @@ def _ml_amount(whole, frac, k=False):
 # Add a word here when Nishad hears it wrong.
 PRONOUNCE = {
     'steppes': 'സ്റ്റെപ്സ്', 'steppe': 'സ്റ്റെപ്പ്',
+    'isro': 'ഐ എസ് ആർ ഒ',   # the voice read the I as L
+    'ഐഎസ്ആർഒ': 'ഐ എസ് ആർ ഒ',
     'സ്റ്റെപ്പികൾ': 'സ്റ്റെപ്സ്', 'സ്റ്റെപ്പി': 'സ്റ്റെപ്പ്',   # the translation's own spelling of Steppe
 }
 _PRON_RE = re.compile('|'.join(rf'(?<![\wഀ-ൿ]){re.escape(k)}(?![\wഀ-ൿ])'
@@ -143,6 +145,27 @@ _PRON_RE = re.compile('|'.join(rf'(?<![\wഀ-ൿ]){re.escape(k)}(?![\wഀ-ൿ])'
 
 def pronounce(text):
     return _PRON_RE.sub(lambda m: PRONOUNCE[m.group().lower()], text)
+
+
+def malayalam_spoken(text):
+    """What a Malayalam voice-over says, word by word: → (spoken text, the shown words, how many spoken words each shown
+    word became). The card shows the script's own words (digits, English in English) and lights each one while its
+    spoken form is read; regroup() turns the voice's word times into times for the shown words."""
+    shown = re.sub(r'(\d)\s+[–—-]\s+(?=\d)', r'\1–', text).split()   # "3300 - 1900" is one range
+    said = [pronounce(malayalam_numbers(w)) for w in shown]
+    for i in range(len(said) - 1):   # "3300–1900 വരെ" already says വരെ
+        if said[i].endswith(' വരെ') and shown[i + 1].startswith('വരെ'):
+            said[i] = said[i][:-len(' വരെ')]
+    return ' '.join(said), shown, [max(1, len(x.split())) for x in said]
+
+
+def regroup(words, shown, counts):
+    out, i = [], 0
+    for w, n in zip(shown, counts):
+        part = words[i:i + n] or words[-1:]
+        out.append({**part[0], 'w': w, 'e': part[-1]['e']})
+        i += n
+    return out
 
 
 def malayalam_numbers(text):
