@@ -333,6 +333,10 @@ def learn_guidance(request):
 Given the current list and his newest request, return the updated list:
 - Add what the request reveals about how he generally wants reports (structure, length, emphasis, tone, language, what to leave out).
 - Leave out details that only fit this one video (names, topics, timestamps).
+- NEVER record a subject, a group of people or a kind of video as a preference: not a named person (e.g. "Ashish"), not a
+  group (apologists, a religion, a party, scientists), not a topic (evolution, the Rigveda, aliens), not "debates" or
+  "interviews". Reports cover every kind of video and subject; a request about one subject is a one-off for that video.
+  Keep only HOW reports should be made (structure, length, emphasis, tone, what to leave out).
 - Leave out the report language: it is chosen separately for every report.
 - Merge duplicates; where the new request contradicts an older line, the new request wins.
 - At most 12 lines, each starting with "- ". Return only the list.'''
