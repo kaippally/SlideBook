@@ -56,17 +56,19 @@ def cli_path():
     return str(found[0])
 
 
-def run(system, prompt, model, schema=None, effort=None, timeout=900):
-    """One headless Claude turn: no tools, no project settings, no saved session. Returns
+def run(system, prompt, model, schema=None, effort=None, timeout=900, tools=()):
+    """One headless Claude turn: no tools (unless `tools` names some, e.g. WebSearch), no project settings, no saved session. Returns
     {text, data, usage, cost, model}; `data` is the parsed structured output when a schema is given."""
     work = DATA / 'claude'
     work.mkdir(parents=True, exist_ok=True)
     sys_file = work / 'system.txt'
     sys_file.write_text(system, encoding='utf-8')
-    args = [cli_path(), '-p', '--output-format', 'json', '--model', model, '--tools', '', '--setting-sources', '',
+    args = [cli_path(), '-p', '--output-format', 'json', '--model', model, '--tools', ','.join(tools), '--setting-sources', '',
             '--no-session-persistence', '--system-prompt-file', str(sys_file)]
     if schema:
         args += ['--json-schema', json.dumps(schema)]
+    if tools:
+        args += ['--allowedTools', ','.join(tools)]
     if effort:
         args += ['--effort', effort]
     # The subscription login, never a key that would bill per token instead.

@@ -1119,6 +1119,23 @@ def telegram_copy(vid, pid):
         return _telegram_copy(vid, pid)
 
 
+def telegram_file(src, length=None):
+    """`src` itself when it fits Telegram's bot-upload cap, else a copy beside it (`-tg.mp4`) at 720 on the short side
+    with the bitrate set for ~46MB, the cover picture dropped."""
+    if src.stat().st_size <= TELEGRAM_MAX:
+        return src
+    out = src.with_name(f'{src.stem}-tg.mp4')
+    part = src.with_name(f'{src.stem}-tg.part.mp4')
+    vk = max(200, int(46 * 1024 * 1024 * 8 / max(1.0, length or 60) / 1000) - 96)
+    subprocess.run([tool('ffmpeg'), '-y', '-v', 'error', '-i', str(src), '-map', '0:v:0', '-map', '0:a?',
+                    '-c:v', 'libx264', '-preset', 'veryfast', '-b:v', f'{vk}k', '-maxrate', f'{vk}k', '-bufsize', f'{vk * 2}k',
+                    '-vf', "scale='if(gt(ih,iw),min(720,iw),-2)':'if(gt(ih,iw),-2,min(720,ih))'",
+                    '-c:a', 'aac', '-b:a', '96k', '-movflags', '+faststart', str(part)],
+                   check=True, capture_output=True, creationflags=NO_WINDOW)
+    part.replace(out)
+    return out
+
+
 def _telegram_copy(vid, pid):
     """The newest render of a short, under Telegram's 50MB bot-upload cap, for review in the chat: the render itself
     when it already fits, else a copy at 720 on the short side with the bitrate set for ~46MB (the cover picture
@@ -1131,19 +1148,7 @@ def _telegram_copy(vid, pid):
     have = _short_file(r.get('tg'))
     if have and have.is_file():
         return r['tg']
-    if src.stat().st_size <= TELEGRAM_MAX:
-        tg = r['url']
-    else:
-        out = src.with_name(f'{src.stem}-tg.mp4')
-        part = src.with_name(f'{src.stem}-tg.part.mp4')
-        vk = max(200, int(46 * 1024 * 1024 * 8 / max(1.0, r.get('length') or 60) / 1000) - 96)
-        subprocess.run([tool('ffmpeg'), '-y', '-v', 'error', '-i', str(src), '-map', '0:v:0', '-map', '0:a?',
-                        '-c:v', 'libx264', '-preset', 'veryfast', '-b:v', f'{vk}k', '-maxrate', f'{vk}k', '-bufsize', f'{vk * 2}k',
-                        '-vf', "scale='if(gt(ih,iw),min(720,iw),-2)':'if(gt(ih,iw),-2,min(720,ih))'",
-                        '-c:a', 'aac', '-b:a', '96k', '-movflags', '+faststart', str(part)],
-                       check=True, capture_output=True, creationflags=NO_WINDOW)
-        part.replace(out)
-        tg = f'/media/shorts/{out.name}'
+    tg = f'/media/shorts/{telegram_file(src, r.get("length")).name}'
     p = get_plan(db.get_video(vid), pid)
     save_plan(vid, pid, renders=[{**x, 'tg': tg} if x['url'] == r['url'] else x for x in p.get('renders') or []])
     return tg

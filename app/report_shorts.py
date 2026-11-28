@@ -266,6 +266,16 @@ def spoken(sc):
     return ' '.join(x for x in (h, sc['body'].strip()) if x)
 
 
+def narrate(text, lang, opts):
+    """→ {url, dur, words}: `text` read by the AI voice, one timed word per word of `text`."""
+    if lang == 'Malayalam':
+        # The voice says lakh/crore numbers and fixed pronunciations; the card still shows the script's digits and English.
+        said, shown, counts = tts.malayalam_spoken(text)
+        v = tts.speak(said, opts.get('voice'), opts.get('pace'), tts.MALAYALAM_STYLE)
+        return {**v, 'words': tts.regroup(v['words'], shown, counts)}
+    return tts.speak(text, opts.get('voice'), opts.get('pace'))
+
+
 def voice(run_id, iid, opts=None, lang=None):
     """The point's voice-over in one language (made once per text/voice/pace). A long point is condensed first, and the
     condensed text is kept as the point's script so the card shows exactly what is read."""
@@ -273,11 +283,7 @@ def voice(run_id, iid, opts=None, lang=None):
     sc = script(run_id, iid, lang, make=True)
     if not sc.get('edited') and len(sc['body'].split()) > 85:
         sc = set_script(run_id, iid, sc['heading'], _condense(sc['body'], sc['lang']), sc['lang'], edited=False)
-    text, style = spoken(sc), ''
-    if sc['lang'] == 'Malayalam':
-        text = tts.pronounce(tts.malayalam_numbers(text))   # lakh/crore numbers; words the voice gets wrong
-        style = tts.MALAYALAM_STYLE          # English words closer to American English
-    v = tts.speak(text, opts.get('voice'), opts.get('pace'), style)
+    v = narrate(spoken(sc), sc['lang'], opts)
     return {**v, 'heading': sc['heading'], 'body': sc['body'], 'lang': sc['lang'], 'nHeading': len(sc['heading'].split())}
 
 
@@ -1218,6 +1224,10 @@ def _stat(p):
 
 
 TITLE_HOLD = 2.6    # the blackout carrying a contradiction's title
+# Every clip, title and card of a short is a saved module (named by what made it), so a change re-renders only the
+# modules it touches and the join. Raise MODULE_V when the way a module is drawn changes.
+MODULES = MEDIA / 'modules'
+MODULE_V = 1
 FADE = 0.45         # every part fades in from and out to black
 
 
@@ -1227,25 +1237,8 @@ def _groups(p):
     return p.get('groups') or [{'itemId': r['itemId'], 'tag': r.get('tag') or '', 'speaker': r.get('speaker') or '', 'segments': _segs(p)}]
 
 
-def _insert_chunk(g, gi, work, ff, norm):
-    """An inserted video as one chunk: fitted into 9:16 over a blurred copy of itself, fading in and out, its own sound
-    (silence when it has none)."""
-    src = Path(g['insert'])
-    dur = float(g['dur'])
-    out = work / f'chunk{gi}.mov'
-    audio = (f'[0:a]{norm},afade=t=in:d=0.12,afade=t=out:st={max(0.0, dur - 0.35):.3f}:d=0.35,apad=whole_dur={dur:.3f},atrim=duration={dur:.3f}[ac]'
-             if _has_audio(src) else f'anullsrc=r=48000:cl=stereo,atrim=duration={dur:.3f}[ac]')
-    graph = (f'[0:v]split[b][f];[b]scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},gblur=sigma=30,eq=brightness=-0.15[bg];'
-             f'[f]scale={W}:{H}:force_original_aspect_ratio=decrease[fg];[bg][fg]overlay=(W-w)/2:(H-h)/2,setsar=1,fps=30,format=yuv420p,'
-             f'fade=t=in:d={FADE:.3f},fade=t=out:st={max(0.0, dur - FADE):.3f}:d={FADE:.3f}[vc];{audio}')
-    paths_run([*ff, '-i', str(src), '-filter_complex', graph, '-map', '[vc]', '-map', '[ac]', '-t', f'{dur:.3f}', '-c:v', 'libx264',
-                    '-preset', 'veryfast', '-crf', '12', '-pix_fmt', 'yuv420p', '-r', '30', '-c:a', 'pcm_s16le', str(out)],
-                   check=True, capture_output=True, cwd=str(work), creationflags=NO_WINDOW)
-    return out
-
-
 def render(v, pid, progress):
-    """The short is made in chunks, then joined. Each point is one chunk: its clips (tracked crop, subtitles, and with
+    """The short is made of saved modules, then joined. Each point is its clips (tracked crop, subtitles, and with
     several clips each one's time; a contradiction gets a titled blackout after its first clip), then its analysis
     card, every part fading in from and out to black. The join puts the thumbnail first and the outro last, lays the
     score under everything but the outro and the Kaipps Cafe watermark over it all. One point is a Short and must stay
@@ -1329,52 +1322,67 @@ def render(v, pid, progress):
     full = bool(opts.get('fullRes'))
     ff = [tool('ffmpeg'), '-y', '-loglevel', 'error']
 
-    # ── one chunk per point: its clips, then its analysis ──
-    chunks = []
+    # ── the modules: every clip, title and card is its own saved file, reused while its inputs are unchanged ──
+    MODULES.mkdir(parents=True, exist_ok=True)
+    enc = ['-c:v', 'libx264', '-preset', 'veryfast', '-crf', '12', '-pix_fmt', 'yuv420p', '-r', '30', '-c:a', 'pcm_s16le']
+    made, reused = [], []
+
+    def module(kind, key, inputs, graph, before=None):
+        out = MODULES / f'{kind}-{_fingerprint({"key": key, "graph": graph, "v": MODULE_V})[:24]}.mov'
+        if out.is_file() and out.stat().st_size:
+            reused.append(out.name)
+            return out
+        if before:
+            before()
+        gf = work / f'{out.stem}.txt'
+        gf.write_text(graph, encoding='utf-8')
+        part = work / f'{out.stem}.part.mov'
+        paths_run([*ff, *inputs, '-/filter_complex', gf.name, '-map', '[vc]', '-map', '[ac]', *enc, str(part)],
+                  check=True, capture_output=True, cwd=str(work), creationflags=NO_WINDOW)
+        part.replace(out)
+        made.append(out.name)
+        return out
+
+    ass = lambda name: (work / name).read_text(encoding='utf-8')
+    parts_of = []
     for gi, g in enumerate(groups):
         progress(f'Rendering part {gi + 1} of {len(groups)}' if len(groups) > 1 else 'Rendering the report short')
         if g.get('insert'):
-            chunks.append(_insert_chunk(g, gi, work, ff, norm))
+            ins = Path(g['insert'])
+            dur = float(g['dur'])
+            audio = (f'[0:a]{norm},afade=t=in:d=0.12,afade=t=out:st={max(0.0, dur - 0.35):.3f}:d=0.35,apad=whole_dur={dur:.3f},atrim=duration={dur:.3f}[ac]'
+                     if _has_audio(ins) else f'anullsrc=r=48000:cl=stereo,atrim=duration={dur:.3f}[ac]')
+            graph = (f'[0:v]trim=duration={dur:.3f},split[b][f];[b]scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},gblur=sigma=30,eq=brightness=-0.15[bg];'
+                     f'[f]scale={W}:{H}:force_original_aspect_ratio=decrease[fg];[bg][fg]overlay=(W-w)/2:(H-h)/2,setsar=1,fps=30,format=yuv420p,'
+                     f'fade=t=in:d={FADE:.3f},fade=t=out:st={max(0.0, dur - FADE):.3f}:d={FADE:.3f}[vc];{audio}')
+            parts_of.append(module('insert', {'src': _stat(ins), 'dur': dur}, ['-i', str(ins)], graph))
             continue
-        inputs, gr, n = [], [], 0
-
-        def add(*args):
-            inputs.extend(args)
-            return sum(1 for x in inputs if x == '-i') - 1
-
         for si, sg in enumerate(g['segments']):
             s0, s1 = sg['range']
             sd = s1 - s0
-            k = add('-ss', f'{s0:.3f}', '-t', f'{sd:.3f}', '-i', str(src))
-            gr.append(f"[{k}:v]crop=w={cw}:h={ch}:x='{facetrack.crop_x_expr(path_of(sg), vw, cw)}':y={cy},scale={W}:{H},setsar=1,fps=30,"
-                      f"format=yuv420p,ass=filename=seg{gi}_{si}.ass:fontsdir=.:shaping=complex,"
-                      f"fade=t=in:d={FADE:.3f},fade=t=out:st={max(0.0, sd - FADE):.3f}:d={FADE:.3f}[v{n}]")
-            gr.append(f'[{k}:a]{norm},afade=t=in:d=0.12,afade=t=out:st={max(0.0, sd - 0.35):.3f}:d=0.35[a{n}]')
-            n += 1
+            graph = (f"[0:v]crop=w={cw}:h={ch}:x='{facetrack.crop_x_expr(path_of(sg), vw, cw)}':y={cy},scale={W}:{H},setsar=1,fps=30,"
+                     f"format=yuv420p,ass=filename=seg{gi}_{si}.ass:fontsdir=.:shaping=complex,"
+                     f"fade=t=in:d={FADE:.3f},fade=t=out:st={max(0.0, sd - FADE):.3f}:d={FADE:.3f}[vc];"
+                     f'[0:a]{norm},afade=t=in:d=0.12,afade=t=out:st={max(0.0, sd - 0.35):.3f}:d=0.35[ac]')
+            parts_of.append(module('clip', {'src': _stat(src), 'range': [s0, s1], 'ass': ass(f'seg{gi}_{si}.ass')},
+                                   ['-ss', f'{s0:.3f}', '-t', f'{sd:.3f}', '-i', str(src)], graph))
             if titled[gi] and si == 0:
-                gr.append(f'color=c=black:s={W}x{H}:r=30:d={TITLE_HOLD:.3f},format=yuv420p,ass=filename=title{gi}.ass:fontsdir=.:shaping=complex[v{n}]')
-                gr.append(f'anullsrc=r=48000:cl=stereo,atrim=duration={TITLE_HOLD:.3f}[a{n}]')
-                n += 1
+                graph = (f'color=c=black:s={W}x{H}:r=30:d={TITLE_HOLD:.3f},format=yuv420p,ass=filename=title{gi}.ass:fontsdir=.:shaping=complex[vc];'
+                         f'anullsrc=r=48000:cl=stereo,atrim=duration={TITLE_HOLD:.3f}[ac]')
+                parts_of.append(module('title', {'ass': ass(f'title{gi}.ass')}, [], graph))
         last = g['segments'][-1]['range']
         still = work / f'last{gi}.png'
-        paths_run([*ff, '-ss', f'{max(0.0, last[1] - 0.08):.3f}', '-i', str(src), '-frames:v', '1', str(still)],
-                       check=True, capture_output=True, creationflags=NO_WINDOW)
         card = cards[gi]
-        k = add('-loop', '1', '-framerate', '30', '-t', f'{card:.3f}', '-i', str(still))
-        kv = add('-i', str(voice_fs[gi]))
-        gr.append(f'[{k}:v]crop={cw}:{ch}:{int(facetrack.left_at(path_of(g["segments"][-1]), last[1] - last[0], vw, cw))}:{cy},scale={W}:{H},'
-                  f'setsar=1,gblur=sigma=30,eq=brightness=-0.30:saturation=0.7,fps=30,format=yuv420p,ass=filename=card{gi}.ass:fontsdir=.:'
-                  f'shaping=complex,fade=t=in:d={FADE:.3f},fade=t=out:st={card - FADE:.3f}:d={FADE:.3f}[v{n}]')
-        gr.append(f'[{kv}:a]{norm},adelay={int(LEAD * 1000)}:all=1,apad=whole_dur={card:.3f},atrim=duration={card:.3f}[a{n}]')
-        n += 1
-        gr.append(''.join(f'[v{i}][a{i}]' for i in range(n)) + f'concat=n={n}:v=1:a=1[vc][ac]')
-        (work / f'chunk{gi}.txt').write_text(';\n'.join(gr), encoding='utf-8')
-        out_c = work / f'chunk{gi}.mp4'
-        # Chunks are kept near-lossless: the join encodes them once more.
-        paths_run([*ff, *inputs, '-/filter_complex', f'chunk{gi}.txt', '-map', '[vc]', '-map', '[ac]', '-c:v', 'libx264', '-preset', 'veryfast',
-                        '-crf', '12', '-pix_fmt', 'yuv420p', '-r', '30', '-c:a', 'pcm_s16le', str(out_c.with_suffix('.mov'))],
-                       check=True, capture_output=True, cwd=str(work), creationflags=NO_WINDOW)
-        chunks.append(out_c.with_suffix('.mov'))
+        at = max(0.0, last[1] - 0.08)
+        left = int(facetrack.left_at(path_of(g['segments'][-1]), last[1] - last[0], vw, cw))
+        graph = (f'[0:v]crop={cw}:{ch}:{left}:{cy},scale={W}:{H},setsar=1,gblur=sigma=30,eq=brightness=-0.30:saturation=0.7,fps=30,'
+                 f'format=yuv420p,ass=filename=card{gi}.ass:fontsdir=.:shaping=complex,fade=t=in:d={FADE:.3f},fade=t=out:st={card - FADE:.3f}:d={FADE:.3f}[vc];'
+                 f'[1:a]{norm},adelay={int(LEAD * 1000)}:all=1,apad=whole_dur={card:.3f},atrim=duration={card:.3f}[ac]')
+        parts_of.append(module('card', {'src': _stat(src), 'still': at, 'voice': _stat(voice_fs[gi]), 'ass': ass(f'card{gi}.ass')},
+                               ['-loop', '1', '-framerate', '30', '-t', f'{card:.3f}', '-i', str(still), '-i', str(voice_fs[gi])], graph,
+                               before=lambda at=at, still=still: paths_run([*ff, '-ss', f'{at:.3f}', '-i', str(src), '-frames:v', '1', str(still)],
+                                                                           check=True, capture_output=True, creationflags=NO_WINDOW)))
+    log.info('report short %s: %d modules made, %d reused', pid, len(made), len(reused))
 
     # ── the join: thumbnail, every chunk, outro; score and watermark over it ──
     progress('Joining the parts' if len(groups) > 1 else 'Finishing the report short')
@@ -1391,7 +1399,7 @@ def render(v, pid, progress):
                   f'fade=t=out:st={THUMB_HOLD - FADE:.3f}:d={FADE:.3f}[v{parts}]')
         g_.append(f'anullsrc=r=48000:cl=stereo,atrim=duration={THUMB_HOLD:.3f}[a{parts}]')
         parts += 1
-    for c in chunks:
+    for c in parts_of:
         k = add('-i', str(c))
         g_.append(f'[{k}:v]setsar=1,fps=30,format=yuv420p[v{parts}]')
         g_.append(f'[{k}:a]{norm}[a{parts}]')
@@ -1438,8 +1446,13 @@ def render(v, pid, progress):
     shutil.rmtree(work, ignore_errors=True)
     p = shorts.get_plan(db.get_video(v['id']), pid)
     renders = [{'url': f'/media/shorts/{out.name}', 'length': round(total, 2), 'saved': '', 'at': time.time(), 'full': full,
-                'source': f'{vw}x{vh}', 'hash': fp}] + (p.get('renders') or [])
+                'source': f'{vw}x{vh}', 'hash': fp, 'modules': [x.name for x in parts_of]}] + (p.get('renders') or [])
     shorts.save_plan(v['id'], pid, renders=renders, length=round(total, 2))
+    # Modules no render uses any more are deleted (renders are made one at a time, so none is mid-use).
+    used = {m for vv in db.list_videos() for pp in vv.get('plans') or [] for rr in pp.get('renders') or [] for m in rr.get('modules') or []}
+    for f in MODULES.glob('*.mov'):
+        if f.name not in used:
+            f.unlink(missing_ok=True)
     try:
         export(v['id'], pid)
     except Exception as e:

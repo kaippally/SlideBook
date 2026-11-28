@@ -767,6 +767,61 @@ async def run_to_telegram(req):
     return ok()
 
 
+# ── news stories: fact-check report or debunk short, driven from StudioMate's bot (SLIDEBOOK_PLAN.md §14) ──
+
+def _news(fn):
+    async def handler(req):
+        import news
+        try:
+            return await fn(req, news, (await req.json()) if req.can_read_body else {})
+        except analysis.AnalysisError as e:
+            return bad(str(e))
+    return handler
+
+
+@routes.post('/api/news')
+@_news
+async def news_create(req, news, body):
+    return ok(news.create(body.get('url'), body.get('text'), body.get('notify')))
+
+
+@routes.get('/api/news/{id}')
+@_news
+async def news_get(req, news, body):
+    return ok(news.get(int(req.match_info['id'])))
+
+
+@routes.post('/api/news/{id}/run')
+@_news
+async def news_run(req, news, body):
+    news.start(int(req.match_info['id']), body.get('mode'), news.LANGS.get(body.get('lang'), body.get('lang') or ''), body.get('notify'))
+    return ok()
+
+
+@routes.post('/api/news/{id}/script')
+@_news
+async def news_script(req, news, body):
+    news.answer_script(int(req.match_info['id']), body.get('action'), body.get('note') or '')
+    return ok()
+
+
+@routes.post('/api/news/{id}/title')
+@_news
+async def news_title(req, news, body):
+    news.pick_title(int(req.match_info['id']), int(body.get('index', -1)))
+    return ok()
+
+
+@routes.get('/api/news/{id}/report.html')
+async def news_report_html(req):
+    import news
+    try:
+        page = news.report_page(int(req.match_info['id']))
+    except analysis.AnalysisError as e:
+        raise web.HTTPNotFound(text=str(e))
+    return web.Response(text=page, content_type='text/html', charset='utf-8', headers={'Cache-Control': 'no-store'})
+
+
 @routes.get('/api/runs/{id}')
 async def run_get(req):
     run = db.get_run(int(req.match_info['id']))
