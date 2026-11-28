@@ -750,9 +750,7 @@ def render(v, pid, folder, full, progress):
     lay = layout_of(p)
     texts = _sub_texts(v, p, lay['sub'].get('lang') or 'Original', lines, ends, progress) if lay['sub'].get('show') else {}
     progress('Rendering the short')
-    work = DATA / 'work' / f'short-{v["id"]}-{pid}'
-    shutil.rmtree(work, ignore_errors=True)
-    work.mkdir(parents=True)
+    work = fresh_work(f'short-{v["id"]}-{pid}')
     for stem in {lay['sub']['font'], lay['title']['font']}:
         f = _font_file(stem)
         if f:
@@ -1013,6 +1011,34 @@ def resume_queue():
 
 # ── runner ────────────────────────────────────────────────────────────────────
 
+def fresh_work(name):
+    """An empty work folder for one render. A file left open by an earlier attempt (an ffmpeg still running after
+    the app was closed mid-render) blocks the clean-up; it is retried for a few seconds, then said plainly."""
+    work = DATA / 'work' / name
+    for _ in range(6):
+        shutil.rmtree(work, ignore_errors=True)
+        if not work.exists():
+            break
+        time.sleep(1)
+    else:
+        raise analysis.AnalysisError(f'Files from an earlier attempt are still in use in {work}. Wait a minute and press Retry; '
+                                     'if it fails again, close SlideBook (that ends the old render) and open it again.')
+    work.mkdir(parents=True)
+    return work
+
+
+def plain_os_error(e):
+    """A Windows file error in words that say what to do."""
+    where = f' ({e.filename})' if getattr(e, 'filename', None) else ''
+    return {
+        32: f'A file is open in another program{where}. Close it (or wait for the other render) and press Retry.',
+        183: f'A file from an earlier attempt is in the way{where}. Press Retry; if it fails again, restart SlideBook.',
+        5: f'Windows refused access to a file{where}. Check it is not read-only or open elsewhere, then press Retry.',
+        112: f'The disk is full{where}. Free some space and press Retry.',
+        39: f'The disk is full{where}. Free some space and press Retry.',
+    }.get(getattr(e, 'winerror', None), f'{e.strerror or e}{where}. Press Retry.')
+
+
 LABELS = {'pictures': 'Making pictures', 'find': 'Finding shorts', 'virality': 'Checking virality', 'thumbprompt': 'Writing the thumbnail prompt',
           'render': 'Rendering the short', 'translate': 'Translating subtitles'}
 
@@ -1035,6 +1061,9 @@ async def run(v, kind, fn, *args, on_step=None):
         await asyncio.to_thread(fn, v, *args, progress)
     except subprocess.CalledProcessError as e:
         err = (e.stderr or b'').decode(errors='replace').strip()[-400:] or str(e)
+    except OSError as e:
+        log.warning('%s failed for video %s: %r', kind, vid, e)
+        err = plain_os_error(e)
     except Exception as e:
         if not isinstance(e, analysis.AnalysisError):
             log.exception('%s failed for video %s', kind, vid)

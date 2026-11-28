@@ -61,7 +61,56 @@ def gemini_client():
     if not key:
         raise AnalysisError('No Gemini API key — add it in Settings.')
     from google import genai
-    return genai.Client(api_key=key, http_options={'api_version': 'v1beta'})
+    client = genai.Client(api_key=key, http_options={'api_version': 'v1beta'})
+    client.models.generate_content = _logged(client.models.generate_content)
+    return client
+
+
+# What each Gemini call is for, by the function that made it — shown in the Videos window's Shorts activity feed.
+_PURPOSE = {'_translate': 'Translate the script', '_condense': 'Shorten the script', 'voice': 'Voice-over script',
+            'synthesize': 'Voice-over (speech)', 'speak': 'Voice-over (speech)', 'gemini_transcribe': 'Transcribe the clip',
+            'make_thumb': 'Thumbnail picture', 'draft_thumb': 'Thumbnail prompt', 'package_titles': 'Titles',
+            'package_description': 'Description', 'find': 'Find shorts', 'pictures': 'Pictures for the short',
+            'analyse_transcript': 'Fact-check a range', 'summarise': 'Summary'}
+
+
+def _caller():
+    """The function that asked for the call and which short (or report point) it was for, read from the stack."""
+    import inspect, paths
+    label, ctx = '', {}
+    key = getattr(paths._ctx, 'key', None)
+    if key:
+        ctx['vid'], ctx['pid'] = key
+    for f in inspect.stack()[2:18]:
+        mod = Path(f.filename).stem
+        if mod not in ('report_shorts', 'shorts', 'tts', 'videos', 'analysis', 'core'):
+            continue
+        if not label and f.function not in ('_ask', '_logged', 'call', 'gemini_client'):
+            label = _PURPOSE.get(f.function, f.function.strip('_').replace('_', ' '))
+        loc = f.frame.f_locals
+        for name, k in (('vid', 'vid'), ('pid', 'pid'), ('run_id', 'run'), ('iid', 'item')):
+            if k not in ctx and isinstance(loc.get(name), (int, str)) and str(loc.get(name)).replace('.', '').replace('+', '').isdigit():
+                ctx[k] = int(loc[name]) if k != 'item' else str(loc[name])
+    return label or 'Gemini', ctx
+
+
+def _logged(fn):
+    def call(*a, **kw):
+        import time as _t
+        label, ctx = _caller()
+        model = str(kw.get('model') or (a[0] if a else ''))
+        t0 = _t.time()
+        try:
+            r = fn(*a, **kw)
+        except Exception as e:
+            db.log_activity('ai', label, model=model, ok=False, error=str(e), ms=(_t.time() - t0) * 1000, **ctx)
+            raise
+        u = getattr(r, 'usage_metadata', None)
+        db.log_activity('ai', label, model=model, tin=getattr(u, 'prompt_token_count', 0) or 0,
+                        tout=(getattr(u, 'candidates_token_count', 0) or 0) + (getattr(u, 'thoughts_token_count', 0) or 0),
+                        ms=(_t.time() - t0) * 1000, **ctx)
+        return r
+    return call
 
 
 # ── source ────────────────────────────────────────────────────────────────────

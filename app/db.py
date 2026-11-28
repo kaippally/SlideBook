@@ -41,6 +41,13 @@ CREATE TABLE IF NOT EXISTS runs (
   kind TEXT NOT NULL, prompt TEXT NOT NULL DEFAULT '', base_run INTEGER, model TEXT NOT NULL DEFAULT '',
   result TEXT NOT NULL DEFAULT '', book_id TEXT, usage TEXT NOT NULL DEFAULT '{}', created_at REAL NOT NULL
 );
+CREATE TABLE IF NOT EXISTS activity (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, at REAL NOT NULL, kind TEXT NOT NULL, label TEXT NOT NULL DEFAULT '',
+  vid INTEGER, pid INTEGER, run INTEGER, item TEXT, model TEXT NOT NULL DEFAULT '',
+  tin INTEGER NOT NULL DEFAULT 0, tout INTEGER NOT NULL DEFAULT 0, ok INTEGER NOT NULL DEFAULT 1,
+  error TEXT NOT NULL DEFAULT '', ms INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS activity_short ON activity(vid, pid);
 ''')
 if 'subtitles' not in {r[1] for r in _con.execute('PRAGMA table_info(videos)')}:
     _con.execute("ALTER TABLE videos ADD COLUMN subtitles TEXT NOT NULL DEFAULT '[]'")
@@ -272,6 +279,29 @@ def list_jobs(limit=30):
     with _lock:
         rows = _con.execute('SELECT * FROM queue ORDER BY id DESC LIMIT ?', (limit,)).fetchall()
     return [_job(r) for r in rows]
+
+
+def log_activity(kind, label, vid=None, pid=None, run=None, item=None, model='', tin=0, tout=0, ok=True, error='', ms=0):
+    with _lock:
+        _con.execute('INSERT INTO activity(at,kind,label,vid,pid,run,item,model,tin,tout,ok,error,ms) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                     (time.time(), kind, label[:300], vid, pid, run, item, model, int(tin or 0), int(tout or 0), 1 if ok else 0, (error or '')[:600], int(ms)))
+        _con.commit()
+
+
+def list_activity(vid=None, pid=None, run=None, item=None, after=0, limit=300):
+    where, args = ['id > ?'], [after]
+    if pid is not None:
+        where.append('((vid = ? AND pid = ?) OR (run = ? AND item = ?))')
+        args += [vid, pid, run, item]
+    with _lock:
+        rows = _con.execute(f'SELECT * FROM activity WHERE {" AND ".join(where)} ORDER BY id DESC LIMIT ?', args + [limit]).fetchall()
+        tot = _con.execute("SELECT COALESCE(SUM(tin),0), COALESCE(SUM(tout),0), SUM(kind='ai' AND ok=1), SUM(kind='ai' AND ok=0), "
+                           f"SUM(kind='stage' AND ok=0) FROM activity WHERE {' AND '.join(where[1:]) or '1'}", args[1:]).fetchone()
+        day = _con.execute('SELECT COALESCE(SUM(tin),0), COALESCE(SUM(tout),0) FROM activity WHERE at >= ?',
+                           (time.time() - 86400,)).fetchone()
+    return {'rows': [dict(r) for r in rows],
+            'totals': {'tin': tot[0], 'tout': tot[1], 'aiOk': tot[2] or 0, 'aiFailed': tot[3] or 0, 'stageFailed': tot[4] or 0},
+            'last24h': {'tin': day[0], 'tout': day[1]}}
 
 
 def all_jobs():

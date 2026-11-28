@@ -17,13 +17,15 @@ const STATE: Record<QueueState, [string, string]> = {
 
 /** Shorts waiting to be rendered, from every video, worked first come, first served: each gets its pictures,
  *  then renders at full resolution, with nothing to press. */
-export function RenderQueue({ videos, openId, onAdd, canAdd, rangeText, onOpen, reportOnly }: {
+export function RenderQueue({ videos, openId, onAdd, canAdd, rangeText, onOpen, reportOnly, rangeOnly }: {
   videos: VideoItem[]; openId: number | null; onAdd?: () => void; canAdd?: boolean; rangeText?: string;
   onOpen: (videoId: number, planId: number) => void;
   /** The Reports tab's queue: only shorts made from report points, and no range to add. */
   reportOnly?: boolean;
+  /** The Videos tab's queue: only shorts built from a range; report shorts are followed in the Shorts tab. */
+  rangeOnly?: boolean;
 }) {
-  const items = videos.flatMap(v => (v.plans || []).filter(p => p.queue && (!reportOnly || p.report)).map(p => ({ v, p })))
+  const items = videos.flatMap(v => (v.plans || []).filter(p => p.queue && (!reportOnly || p.report) && (!rangeOnly || !p.report)).map(p => ({ v, p })))
     .sort((a, b) => (b.p.queue!.at || 0) - (a.p.queue!.at || 0));
   const active = items.filter(x => !['done', 'failed'].includes(x.p.queue!.state)).length;
   return (
@@ -38,6 +40,7 @@ export function RenderQueue({ videos, openId, onAdd, canAdd, rangeText, onOpen, 
           + Add current range <span className="font-normal text-fuchsia-200/70 tabular-nums">{rangeText}</span>
         </button>}
         {active > 0 && <span className="text-[10px] text-slate-500">{active} in line · oldest first</span>}
+        {rangeOnly && <span className="text-[10px] text-slate-500">Report shorts: follow them in the Shorts tab.</span>}
       </div>
       <div className="flex-1 overflow-auto p-1.5 flex flex-col gap-1.5">
         {items.map(({ v, p }) => {

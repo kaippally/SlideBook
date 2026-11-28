@@ -21,7 +21,21 @@ $out = Join-Path $env:TEMP 'slidebook_pbuild'
   --distpath "$out\dist" --workpath "$out\work" --specpath "$out"
 if ($LASTEXITCODE) { exit $LASTEXITCODE }
 
-Get-Process 'SlideBook' -ErrorAction SilentlyContinue | Stop-Process -Force
+# Never close SlideBook under a running render or analysis: wait for the queue to go quiet. Then close it with
+# its whole process tree, so no ffmpeg is left holding a render's work files.
+$busyStates = 'waiting','ready','voice','subtitles','framing','rendering','pictures'
+while ($true) {
+  try {
+    $vids = Invoke-RestMethod http://127.0.0.1:8780/api/videos -TimeoutSec 3
+    $jobs = Invoke-RestMethod http://127.0.0.1:8780/api/jobs -TimeoutSec 3
+  } catch { break }
+  $renders = @($vids | ForEach-Object { $_.plans } | Where-Object { $_.queue -and $busyStates -contains $_.queue.state }).Count
+  $running = @($jobs | Where-Object { $_.status -in 'running','pending' }).Count
+  if (-not $renders -and -not $running) { break }
+  "Waiting for SlideBook: $renders short(s) in the render queue, $running analysis job(s)..."
+  Start-Sleep -Seconds 15
+}
+Get-Process 'SlideBook' -ErrorAction SilentlyContinue | ForEach-Object { taskkill /F /T /PID $_.Id 2>$null | Out-Null }
 Start-Sleep -Milliseconds 500
 Copy-Item "$out\dist\SlideBook.exe" . -Force
 

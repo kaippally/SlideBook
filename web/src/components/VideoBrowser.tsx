@@ -11,7 +11,8 @@ import { AssetBin } from './AssetBin';
 import { ShortTracks, type ClipSel } from './ShortTracks';
 import { Splitter, usePanelSize } from './Splitter';
 import { useSoundFx, useSoundLengths } from '../lib/soundfx';
-import { ShortsShelf, shelfItems } from './ShortsShelf';
+import { ShortsShelf, inQueue, shelfItems } from './ShortsShelf';
+import { ShortsActivity } from './ShortsActivity';
 import { PackageWizard } from './PackageWizard';
 import { openWindow } from '../lib/windows';
 import { useVideos } from '../lib/videos';
@@ -210,9 +211,16 @@ export function VideoBrowser() {
   const [planId, setPlanId] = useState<number | null>(null);
   const [draft, setDraft] = useState<ShortPlan | null>(null);
   const [leftTab, setLeftTab] = useState<'videos' | 'shorts'>(() => getUiSetting('videos:leftTab') === 'shorts' ? 'shorts' : 'videos');
-  const [shortUrl, setShortUrl] = useState<string | null>(null);
+  const [shortPid, setShortPid] = useState<number | null>(null);
   const shortsMode = leftTab === 'shorts';
-  const shortItem = useMemo(() => shelfItems(videos).find(x => x.render.url === shortUrl) ?? null, [videos, shortUrl]);
+  const shelf = useMemo(() => shelfItems(videos), [videos]);
+  const shortItem = useMemo(() => shelf.find(x => x.plan.id === shortPid) ?? null, [shelf, shortPid]);
+  // A picked short plays once it is rendered and out of the queue; until then the centre shows its activity.
+  const shortUrl = shortItem && !inQueue(shortItem.plan) ? shortItem.render?.url ?? null : null;
+  const shortTitles = useMemo(() => Object.fromEntries(videos.flatMap(v => (v.plans || []).filter(p => p.report)
+    .map(p => [`${v.id}:${p.id}`, p.report?.package?.title || p.title]))), [videos]);
+  const pendingPlay = useRef<string | null>(null);
+  const [playTick, setPlayTick] = useState(0);
   const openPlan = useRef<number | null>(null);
   const [clipSel, setClip] = useState<ClipSel>(null);
   const [lib, reloadLib] = useSoundFx();
@@ -232,14 +240,19 @@ export function VideoBrowser() {
   useEffect(() => { if (selId) setUiSetting('videos:selected', String(selId)); }, [selId]);
   useEffect(() => { setRange([0, sel?.duration || 0]); setTime(0); setPlayRange(false); setPlayEdit(false); }, [selId, sel?.duration]);
   useEffect(() => { setShownSub(null); setPlanId(openPlan.current); openPlan.current = null; setPaused(true); }, [selId]);
-  useEffect(() => { setUiSetting('videos:leftTab', leftTab); if (leftTab === 'videos') setShortUrl(null); }, [leftTab]);
+  useEffect(() => { setUiSetting('videos:leftTab', leftTab); if (leftTab === 'videos') setShortPid(null); }, [leftTab]);
   // A short previewed from the Reports tab: waiting here when this window was just opened for it, or sent live when it was open.
   useEffect(() => {
-    const play = (url: string) => { setLeftTab('shorts'); setShortUrl(url); };
+    const play = (url: string) => { setLeftTab('shorts'); pendingPlay.current = url; setPlayTick(t => t + 1); };
     const waiting = getUiSetting('videos:play');
     if (waiting) { setUiSetting('videos:play', ''); play(waiting); }
     return subscribe(msg => { if (msg.type === 'videosPlay') { setUiSetting('videos:play', ''); play(msg.url); } });
   }, []);
+  useEffect(() => {
+    const url = pendingPlay.current;
+    const hit = url && shelf.find(x => x.render?.url === url);
+    if (hit) { pendingPlay.current = null; setShortPid(hit.plan.id); }
+  }, [shelf, leftTab, playTick]);
   useEffect(() => { setUiSetting('videos:subLang', subLang); }, [subLang]);
   useEffect(() => { setUiSetting('videos:builder', builder ? '1' : '0'); }, [builder]);
   const newestSub = sel?.subtitles[0]?.vtt;
@@ -467,7 +480,7 @@ export function VideoBrowser() {
           ))}
         </div>
         {leftTab === 'shorts' ? (
-          <ShortsShelf videos={videos} current={shortItem?.plan.id ?? null} onPlay={i => setShortUrl(i.render.url)} />
+          <ShortsShelf videos={videos} current={shortItem?.plan.id ?? null} onPlay={i => setShortPid(i?.plan.id ?? null)} />
         ) : <>
         <div className="p-2 flex gap-1 border-b border-slate-800">
           <input value={link} onChange={e => setLink(e.target.value)} onKeyDown={e => { if (e.key === 'Enter') void add(); }}
@@ -530,12 +543,12 @@ export function VideoBrowser() {
         <div className="flex-1 min-h-0 relative grid place-items-center">
           {shortsMode ? (shortUrl ? (
             <video key={shortUrl} src={shortUrl} controls autoPlay className="absolute inset-0 w-full h-full object-contain" />
-          ) : <div className="text-slate-500 text-sm">Pick a short on the left to play it, and write its title and description on the right.</div>
+          ) : <ShortsActivity item={shortItem} titles={shortTitles} />
           ) : ready && sel ? (
             <div className="absolute inset-0 flex min-w-0">
               <div style={{ width: queueW }} className="shrink-0 min-w-0 bg-[#0b0e13] border-r border-slate-800">
                 <RenderQueue videos={videos} openId={planId} onAdd={() => void addToQueue()} canAdd={ready && end - start >= 1}
-                  rangeText={`${fmt(start)}–${fmt(end)}`} onOpen={openShort} />
+                  rangeText={`${fmt(start)}–${fmt(end)}`} onOpen={openShort} rangeOnly />
               </div>
               <Splitter dir="col" size={queueW} onSize={setQueueW} onReset={resetQueueW} />
               <div className="flex-1 min-w-0 relative">
@@ -567,7 +580,7 @@ export function VideoBrowser() {
       {!shortsMode && builder && sel && <Splitter dir="col" size={rightW} onSize={setRightW} onReset={resetRightW} sign={-1} />}
       {shortsMode && (
         <aside className="min-h-0 border-l border-slate-800 bg-[#0b0d12]">
-          {shortItem ? <PackageWizard key={shortItem.plan.id} videoId={shortItem.video.id} planId={shortItem.plan.id} runId={shortItem.plan.report!.runId} itemId={shortItem.plan.report!.itemId} />
+          {shortItem?.render ? <PackageWizard key={shortItem.plan.id} videoId={shortItem.video.id} planId={shortItem.plan.id} runId={shortItem.plan.report!.runId} itemId={shortItem.plan.report!.itemId} />
             : <p className="p-3 text-[11px] text-slate-500">The title and description of the short you pick appear here.</p>}
         </aside>
       )}

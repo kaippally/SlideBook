@@ -679,9 +679,7 @@ def _stage_framing(v, pid, progress):
 
 
 def _clip_lines(v, pid, rng):
-    work = DATA / 'work' / f'rsubs-{v["id"]}-{pid}'
-    shutil.rmtree(work, ignore_errors=True)
-    work.mkdir(parents=True)
+    work = shorts.fresh_work(f'rsubs-{v["id"]}-{pid}')
     try:
         clip = work / 'clip.m4a'
         paths_run([tool('ffmpeg'), '-y', '-v', 'error', '-ss', f'{rng[0]:.3f}', '-t', f'{rng[1] - rng[0]:.3f}', '-i', str(videos._file(v)),
@@ -722,10 +720,20 @@ async def work(vid, pid):
         await videos.publish(vid)
         return
     key = (vid, pid)
+    rep = shorts.get_plan(v, pid).get('report') or {}
+    log = lambda kind, label, ok=True, error='': db.log_activity(kind, label, vid=vid, pid=pid, run=rep.get('runId'), item=rep.get('itemId'), ok=ok, error=error)
+    last = ['']
+
+    def step(t):
+        if t != last[0]:
+            last[0] = t
+            log('step', t)
 
     def abortable(fn):
         # Each progress report is also a point where an Abort takes effect; the ffmpeg running now is killed by abort().
-        return lambda v, pid_, progress: paths.scoped(key, fn, v, pid_, lambda t: (paths.check_abort(), progress(t)))
+        return lambda v, pid_, progress: paths.scoped(key, fn, v, pid_, lambda t: (paths.check_abort(), step(t), progress(t)))
+
+    log('stage', 'Started')
 
     for state, kind, fn in (('voice', 'voice', _stage_voice), ('subtitles', 'subtitles', _stage_subs), ('framing', 'framing', _stage_framing),
                             ('rendering', 'reportrender', render)):
@@ -736,14 +744,17 @@ async def work(vid, pid):
         if key in paths.aborted:
             break
         if err and not err.startswith('Already rendered'):
+            log('stage', shorts.LABELS[kind], ok=False, error=err)
             shorts.set_queue(vid, pid, 'failed', f'{shorts.LABELS[kind]}: {err}')
             await videos.publish(vid)
             return
     if key in paths.aborted:
         paths.aborted.discard(key)
+        log('stage', 'Aborted by you', ok=False)
         shorts.set_queue(vid, pid, 'failed', 'Aborted by you')
         await videos.publish(vid)
         return
+    log('stage', 'Rendered')
     shorts.set_queue(vid, pid, 'done')
     # The points collected for this short stay saved until it has rendered; now they can go.
     r = shorts.get_plan(db.get_video(vid), pid).get('report') or {}
@@ -1277,9 +1288,7 @@ def render(v, pid, progress):
     if len(groups) == 1 and total > shorts.LIMIT:
         raise ReportShortError(f'This short would run {total:.0f} s: shorten the script or the range (a Short is under 3:00).')
 
-    work = DATA / 'work' / f'rshort-{v["id"]}-{pid}'
-    shutil.rmtree(work, ignore_errors=True)
-    work.mkdir(parents=True)
+    work = shorts.fresh_work(f'rshort-{v["id"]}-{pid}')
     for stem in {SUB_FONT, HEAD_FONT, BODY_FONT}:
         f = shorts._font_file(stem)
         if f:

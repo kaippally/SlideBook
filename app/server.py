@@ -1391,6 +1391,15 @@ async def queue_retry(req):
     return ok()
 
 
+@routes.get('/api/activity')
+async def activity(req):
+    """The Shorts activity feed: every Gemini call (purpose, model, tokens, success or failure) and every render
+    stage and step, newest first. With vid/pid, only that short (and its report point's thumbnail calls)."""
+    q = req.query
+    num = lambda k: int(q[k]) if q.get(k, '').isdigit() else None
+    return ok(db.list_activity(num('vid'), num('pid'), num('run'), q.get('item') or None, num('after') or 0))
+
+
 @routes.post('/api/videos/{id}/plans/{pid}/queue/abort')
 async def queue_abort(req):
     """Stop a short mid-render: the running ffmpeg is killed and no further stage starts. It ends as failed

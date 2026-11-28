@@ -4,29 +4,36 @@ import { fmtT } from '../lib/shorts';
 import type { ShortPlan, ShortRender, VideoItem } from '../lib/types';
 import { askConfirm, attempt } from './Dialog';
 
-export interface ShelfItem { video: VideoItem; plan: ShortPlan; render: ShortRender }
+export interface ShelfItem { video: VideoItem; plan: ShortPlan; render?: ShortRender }
+const WORKING = ['waiting', 'ready', 'voice', 'subtitles', 'framing', 'rendering', 'pictures'];
+/** In the render queue now (or failed there): shown with its stage instead of as a finished short. */
+export const inQueue = (p: ShortPlan) => !!p.queue && (WORKING.includes(p.queue.state) || p.queue.state === 'failed');
+const STAGE: Record<string, string> = { waiting: 'Waiting', ready: 'Waiting', pictures: 'Pictures', voice: 'Voice-over', subtitles: 'Transcribing', framing: 'Finding the speaker', rendering: 'Rendering', failed: 'Failed' };
 interface ReportRow { id: number; title: string; language: string }
 
-/** Every rendered report short, newest render first. */
+/** Every report short that is rendered or in the render queue: the queue first (newest added first), then renders, newest first. */
 export function shelfItems(videos: VideoItem[]): ShelfItem[] {
   const out: ShelfItem[] = [];
   for (const video of videos) for (const plan of video.plans || []) {
-    const render = plan.report && plan.renders?.[0];
-    if (render) out.push({ video, plan, render });
+    if (!plan.report) continue;
+    const render = plan.renders?.[0];
+    if (render || inQueue(plan)) out.push({ video, plan, render });
   }
-  return out.sort((a, b) => b.render.at - a.render.at);
+  const at = (i: ShelfItem) => inQueue(i.plan) ? 1e12 + (i.plan.queue!.at || 0) : i.render!.at;
+  return out.sort((a, b) => at(b) - at(a));
 }
 
 const titleOf = (p: ShortPlan) => p.report?.package?.title || p.title;
 
 /** The Shorts tab: the shorts made from report points, grouped by the report they came from. */
 export function ShortsShelf({ videos, current, onPlay }: {
-  videos: VideoItem[]; current: number | null; onPlay: (item: ShelfItem) => void;
+  videos: VideoItem[]; current: number | null; onPlay: (item: ShelfItem | null) => void;
 }) {
   const [query, setQuery] = useState('');
   const [reports, setReports] = useState<Record<number, ReportRow>>({});
   useEffect(() => { void api<ReportRow[]>('/api/reports').then(rs => setReports(Object.fromEntries(rs.map(r => [r.id, r])))).catch(() => {}); }, []);
   const all = useMemo(() => shelfItems(videos), [videos]);
+  const working = all.filter(i => inQueue(i.plan) && i.plan.queue!.state !== 'failed').length;
   const groups = useMemo(() => {
     const q = query.trim().toLowerCase();
     const shown = q ? all.filter(i => `${titleOf(i.plan)} ${i.video.title} ${reports[i.plan.report!.runId]?.title ?? ''}`.toLowerCase().includes(q)) : all;
@@ -35,9 +42,12 @@ export function ShortsShelf({ videos, current, onPlay }: {
     return [...by.entries()];
   }, [all, query, reports]);
   const drop = async (i: ShelfItem) => {
+    if (!i.render) return;
     if (!await askConfirm(`Delete the render of “${titleOf(i.plan)}”?`, 'The video file is deleted from SlideBook. The copy in the report\'s project folder is kept.', { label: 'Delete', danger: true })) return;
     await attempt(api(`/api/videos/${i.video.id}/plans/${i.plan.id}/render`, { method: 'DELETE', json: { url: i.render.url } }), 'Delete the render');
   };
+  const queueAct = (i: ShelfItem, what: 'abort' | 'retry') =>
+    void attempt(api(`/api/videos/${i.video.id}/plans/${i.plan.id}/queue/${what}`, { method: 'POST' }), what === 'abort' ? 'Abort' : 'Retry');
   const count = groups.reduce((n, [, items]) => n + items.length, 0);
 
   return (
@@ -47,8 +57,12 @@ export function ShortsShelf({ videos, current, onPlay }: {
           <input value={query} onChange={e => setQuery(e.target.value)} placeholder="Search shorts" className="w-full bg-[#0d1117] border border-slate-700 rounded px-2 py-1 text-[12px]" />
           {query && <button onClick={() => setQuery('')} className="absolute right-1.5 top-1 text-slate-500 hover:text-slate-200 text-[12px]">✕</button>}
         </div>
+        {working > 0 && <span className="text-[10px] text-sky-300 animate-pulse">{working} rendering</span>}
         <span className="text-[11px] text-slate-500 tabular-nums">{query ? `${count}/${all.length}` : all.length}</span>
       </div>
+      <button onClick={() => onPlay(null)} className={`mx-2 mt-2 px-2 py-1 rounded border text-[11px] text-left ${current === null ? 'border-amber-400 text-amber-200' : 'border-slate-700 text-slate-300 hover:border-slate-500'}`}>
+        Activity — progress, AI calls and tokens for every short
+      </button>
       <div className="flex-1 overflow-auto">
         {groups.map(([runId, items]) => (
           <div key={runId}>
@@ -60,21 +74,34 @@ export function ShortsShelf({ videos, current, onPlay }: {
                 const r = i.plan.report!;
                 const lang = (r.lang || r.language) === 'Malayalam' ? 'ML' : 'EN';
                 const points = r.itemIds?.length ?? 1;
+                const q = inQueue(i.plan) ? i.plan.queue! : null;
+                const working = q && q.state !== 'failed';
                 return (
                   <div key={i.plan.id} className={`group rounded overflow-hidden border ${current === i.plan.id ? 'border-amber-400 ring-1 ring-amber-400' : 'border-slate-800 hover:border-slate-600'}`}>
                     <button onClick={() => onPlay(i)} className="relative block w-full aspect-[9/16] bg-slate-900">
-                      {r.thumb ? <img src={r.thumb} alt="" className="w-full h-full object-cover" />
-                        : <video src={`${i.render.url}#t=4`} preload="metadata" muted className="w-full h-full object-cover pointer-events-none" />}
+                      {r.thumb ? <img src={r.thumb} alt="" className={`w-full h-full object-cover ${q ? 'opacity-60' : ''}`} />
+                        : i.render ? <video src={`${i.render.url}#t=4`} preload="metadata" muted className="w-full h-full object-cover pointer-events-none" />
+                        : <span className="absolute inset-0 grid place-items-center text-[10px] text-slate-500">Thumbnail not made yet</span>}
+                      {q && (
+                        <span className={`absolute inset-x-0 top-1/2 -translate-y-1/2 mx-1 px-1 py-0.5 rounded text-[10px] font-semibold text-center ${working ? 'bg-sky-950/90 text-sky-200 animate-pulse' : 'bg-rose-950/90 text-rose-200'}`}>
+                          {STAGE[q.state] ?? q.state}{working && i.video.busy ? ` · ${i.video.busy}` : ''}
+                        </span>
+                      )}
                       <span className={`absolute top-1 left-1 px-1 rounded text-[9px] font-bold text-white ${lang === 'ML' ? 'bg-fuchsia-700' : 'bg-sky-700'}`}>{lang}</span>
                       {points > 1 && <span className="absolute top-1 right-1 px-1 rounded bg-black/80 text-[9px] text-amber-200">{points} points</span>}
-                      <span className="absolute bottom-1 right-1 px-1 rounded bg-black/80 text-[10px] tabular-nums">{fmtT(i.render.length)}</span>
+                      {i.render && <span className="absolute bottom-1 right-1 px-1 rounded bg-black/80 text-[10px] tabular-nums">{fmtT(i.render.length)}</span>}
                       {r.package?.description && <span className="absolute bottom-1 left-1 px-1 rounded bg-emerald-800/90 text-[9px] text-emerald-100" title="Title and description written">ready</span>}
                     </button>
                     <div className="px-1.5 pt-1 pb-1 text-[11px] leading-tight line-clamp-2" title={titleOf(i.plan)}>{titleOf(i.plan)}</div>
+                    {q?.state === 'failed' && <div className="px-1.5 pb-1 text-[10px] leading-snug text-rose-300/90 line-clamp-4" title={q.error}>{q.error}</div>}
                     <div className="px-1.5 pb-1.5 flex gap-x-2">
-                      <button onClick={() => void attempt(api('/api/reveal', { method: 'POST', json: { path: i.render.saved || i.render.url } }), 'Show in folder')}
-                        className="text-[10px] text-slate-400 hover:text-slate-100" title={i.render.saved || ''}>folder</button>
-                      <button onClick={() => drop(i)} className="ml-auto text-[10px] text-rose-400/80 hover:text-rose-300">delete</button>
+                      {working && <button onClick={() => queueAct(i, 'abort')} className="text-[10px] text-rose-300 hover:text-rose-200" title="Stop this short now; Retry makes it again">■ abort</button>}
+                      {q?.state === 'failed' && <button onClick={() => queueAct(i, 'retry')} className="text-[10px] text-sky-300 hover:text-sky-200">retry</button>}
+                      {i.render && !q && <>
+                        <button onClick={() => void attempt(api('/api/reveal', { method: 'POST', json: { path: i.render!.saved || i.render!.url } }), 'Show in folder')}
+                          className="text-[10px] text-slate-400 hover:text-slate-100" title={i.render.saved || ''}>folder</button>
+                        <button onClick={() => drop(i)} className="ml-auto text-[10px] text-rose-400/80 hover:text-rose-300">delete</button>
+                      </>}
                     </div>
                   </div>
                 );
