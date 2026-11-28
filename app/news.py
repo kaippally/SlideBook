@@ -16,7 +16,6 @@ import urllib.request
 from html.parser import HTMLParser
 
 import analysis
-import core
 import reasoning
 import relay
 import report_html
@@ -34,6 +33,10 @@ HOLD = 1.0                       # the thumbnail still the short opens with
 BOX_X, BOX_Y, BOX_W, BOX_H = 40, 220, 1000, 820
 BEAT_FADE = 0.25
 LOGO_W, LOGO_MARGIN = 230, 40    # the Kaipps Cafe logo on the thumbnail, full strength
+# A TRUE or FALSE verdict is stamped onto the last beat's picture with its sound: (stamp, sound, gain dB).
+STAMPS = {'TRUE': (LOGO_PNG.parent / 'stamp-true.png', LOGO_PNG.parent / 'sfx-true.mp3', 0),
+          'FALSE': (LOGO_PNG.parent / 'stamp-false.png', LOGO_PNG.parent / 'sfx-false.mp3', 9)}
+STAMP_W, STAMP_DROP, STAMP_AFTER = 760, 0.2, 0.35
 UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36'
 
 
@@ -79,6 +82,18 @@ def create(url='', text='', notify=None):
         it = {'id': nid, 'url': url, 'text': text, 'notify': notify or {}, 'created': time.time(), 'status': 'new'}
         _write(it)
     return it
+
+
+def _store(data):
+    """A news picture into media/news, content-hashed. Not media/images: SlideBook's start-up clean-up deletes every
+    image there that no book uses."""
+    import hashlib
+    d = MEDIA / 'news'
+    d.mkdir(parents=True, exist_ok=True)
+    f = d / f'{hashlib.sha1(data).hexdigest()}.jpg'
+    if not f.exists():
+        f.write_bytes(data)
+    return f'/media/news/{f.name}'
 
 
 def _media(url):
@@ -190,8 +205,7 @@ def _keep_images(urls, most=6):
                     continue
                 buf = io.BytesIO()
                 im.convert('RGB').save(buf, 'JPEG', quality=90)
-            ref, _ = core.write_image(buf.getvalue(), 'jpg')
-            url = f'/media/{ref}'
+            url = _store(buf.getvalue())
             if url not in out:
                 out.append(url)
         except Exception as e:
@@ -439,7 +453,7 @@ def _with_logo(data):
     return buf.getvalue()
 
 
-def _thumbnail(it):
+def _thumbnail(it, note=''):
     c, lang = it['check'], it['lang']
     imgs = [_media(u) for u in (it.get('article') or {}).get('images') or []][:3]
     imgs = [p for p in imgs if p and p.exists()]
@@ -450,13 +464,15 @@ def _thumbnail(it):
         + 'Write ONE prompt (English, 90-150 words): the idea in one sentence, then a bold composition with one simple visual '
           'metaphor that makes the verdict obvious at a glance, dramatic cinematic lighting and strong contrast, vertical 9:16. It must render a short bold '
           f'title of at most 7 words in {lang}, taken from the video title, large in the upper-middle third and readable on a phone. '
-          'Keep the top-right corner plain (a logo goes there). No other text, logos or watermarks. Respond ONLY with JSON {"prompt":"..."}.',
+          'Keep the top-right corner plain (a logo goes there). No other text, logos or watermarks. '
+        + (f'The operator rejected the last thumbnail (its prompt: "{it.get("thumbPrompt") or ""}"). Their direction, which wins '
+           f'over everything above except the plain top-right corner: {note} ' if note else '')
+        + 'Respond ONLY with JSON {"prompt":"..."}.',
         0.6, images=[p.read_bytes() for p in imgs])
     prompt = ' '.join(str(raw.get('prompt') or '').split())
     if not prompt:
         raise NewsError('Gemini wrote no thumbnail prompt.')
-    ref, _ = core.write_image(_with_logo(_draw(prompt, imgs)), 'jpg')
-    return f'/media/{ref}', prompt
+    return _store(_with_logo(_draw(prompt, imgs))), prompt
 
 
 def _beat_images(it):
@@ -467,13 +483,14 @@ def _beat_images(it):
             out.append(imgs[b['image'] - 1])
             continue
         _step(it['id'], f'Drawing picture {n} of {len(it["script"]["beats"])}…')
-        ref, _ = core.write_image(_draw(f'{b["picture"]} Photorealistic editorial news illustration, 5:4, no text, no captions, no logos.',
-                                        aspect='5:4'), 'jpg')
-        out.append(f'/media/{ref}')
+        out.append(_store(_draw(f'{b["picture"]} Photorealistic editorial news illustration, 5:4, no text, no captions, no logos.',
+                                aspect='5:4')))
     return out
 
 
 def _make(nid, index):
+    """The picked title → description, the beat pictures and the voice-over, then the thumbnail, which waits for the
+    operator's ✅ before anything renders (it opens the video)."""
     it = get(nid)
     titles = it.get('titles') or []
     if not 0 <= index < len(titles):
@@ -483,15 +500,25 @@ def _make(nid, index):
     desc, tags = _description(it)
     it = save(nid, description=desc, hashtags=tags)
     _tell(it, text=f'🏷 {it["title"]}\n\n{desc}\n\n{" ".join(tags)}')
-    _step(nid, 'Drawing the thumbnail…')
-    thumb, tprompt = _thumbnail(it)
-    it = save(nid, thumb=thumb, thumbPrompt=tprompt)
-    _tell(it, photo=str(_media(thumb).resolve()), caption=f'🖼 Thumbnail — {it["title"]}')
     pics = _beat_images(it)
     _step(nid, 'Recording the voice-over…')
+    vo = rs.narrate(' '.join(b['say'] for b in it['script']['beats']), it['lang'], rs.defaults())
+    save(nid, images=pics, voice=vo)
+    _thumb(nid)
+
+
+def _thumb(nid, note=''):
+    it = get(nid)
+    _step(nid, 'Drawing the thumbnail…' if not note else 'Drawing a new thumbnail…')
+    url, prompt = _thumbnail(it, note)
+    it = save(nid, thumb=url, thumbPrompt=prompt, status='thumb')
+    _step(nid, '🖼 Thumbnail ready — use it, or ask for a better one.')
+    _tell(it, photo=str(_media(url).resolve()), ask='thumb', caption=f'🖼 Thumbnail — {it["title"]}')
+
+
+def _finish(nid):
+    it = get(nid)
     opts = rs.defaults()
-    vo = rs.narrate(' '.join(b['say'] for b in it['script']['beats']), it['lang'], opts)
-    it = save(nid, images=pics, voice=vo)
     _step(nid, 'Rendering the short…')
     out, length = paths_scoped_render(it, opts)
     tg = shorts.telegram_file(out, length)
@@ -607,10 +634,24 @@ def render(it, opts):
                  f"zoompan=z='min(1+0.0007*on,1.15)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=1:s={BOX_W}x{BOX_H}:fps=30[fg{n}];"
                  f'[bg{n}][fg{n}]overlay={BOX_X}:{BOX_Y},drawbox=x={BOX_X - 4}:y={BOX_Y - 4}:w={BOX_W + 8}:h={BOX_H + 8}:color=white@0.85:t=4,'
                  f'setsar=1,fps=30,format=yuv420p,trim=duration={d:.3f},setpts=PTS-STARTPTS[vb{n}]')
+    stamp = STAMPS.get(it['check']['verdict'])
+    at = spans[-1][0] + STAMP_AFTER     # the verdict beat
     g.append(''.join(f'[vb{n}]' for n in range(len(spans))) + f'concat=n={len(spans)}:v=1:a=0,'
-             'ass=filename=main.ass:fontsdir=.:shaping=complex[vm]')
+             'ass=filename=main.ass:fontsdir=.:shaping=complex' + ('[vs]' if stamp else '[vm]'))
+    if stamp:
+        # The stamp drops from three times its size onto the picture in 0.2 s, then shudders as it lands.
+        k = add('-loop', '1', '-framerate', '30', '-t', f'{main - at:.3f}', '-i', str(stamp[0]))
+        cx, cy = BOX_X + BOX_W // 2, BOX_Y + BOX_H // 2
+        g.append(f"[{k}:v]format=rgba,scale=w='{STAMP_W}*(1+2.2*pow(max(0,1-t/{STAMP_DROP}),2))':h=-2:eval=frame,"
+                 f'fade=t=in:d=0.08:alpha=1,setpts=PTS+{at:.3f}/TB[st]')
+        g.append(f"[vs][st]overlay=x='{cx}-overlay_w/2':y='{cy}-overlay_h/2+16*sin((t-{at + STAMP_DROP:.3f})*55)*exp(-(t-{at + STAMP_DROP:.3f})*9)*gte(t,{at + STAMP_DROP:.3f})'"
+                 ':eval=frame:eof_action=pass,format=yuv420p[vm]')
     k = add('-i', str(voice_f))
-    g.append(f'[{k}:a]{norm},adelay={int(rs.LEAD * 1000)}:all=1,apad=whole_dur={main:.3f},atrim=duration={main:.3f}[am]')
+    g.append(f'[{k}:a]{norm},adelay={int(rs.LEAD * 1000)}:all=1,apad=whole_dur={main:.3f},atrim=duration={main:.3f}' + ('[av]' if stamp else '[am]'))
+    if stamp:
+        k = add('-i', str(stamp[1]))
+        g.append(f'[{k}:a]{norm},volume={stamp[2]}dB,adelay={int((at + STAMP_DROP) * 1000)}:all=1[sx];'
+                 '[av][sx]amix=inputs=2:duration=first:normalize=0[am]')
     parts = ['[vt][at]', '[vm][am]']
     if outro:
         k = add('-i', str(outro))
@@ -678,6 +719,13 @@ def answer_script(nid, action, note=''):
     if not it.get('script'):
         raise NewsError('There is no script to answer.')
     _background(nid, _titles if action == 'ok' else (lambda n: _script(n, note)))
+
+
+def answer_thumb(nid, action, note=''):
+    it = get(nid)
+    if not it.get('thumb') or not it.get('voice'):
+        raise NewsError('There is no thumbnail to answer.')
+    _background(nid, _finish if action == 'ok' else (lambda n: _thumb(n, note)))
 
 
 def pick_title(nid, index):

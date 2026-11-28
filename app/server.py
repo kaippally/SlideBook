@@ -805,6 +805,13 @@ async def news_script(req, news, body):
     return ok()
 
 
+@routes.post('/api/news/{id}/thumb')
+@_news
+async def news_thumb(req, news, body):
+    news.answer_thumb(int(req.match_info['id']), body.get('action'), body.get('note') or '')
+    return ok()
+
+
 @routes.post('/api/news/{id}/title')
 @_news
 async def news_title(req, news, body):
