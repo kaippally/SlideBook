@@ -240,7 +240,7 @@ def script(run_id, iid, lang=None, make=False):
 
 def _save(run_id, run, iid, lang, sc):
     s = _scripts(run_id)
-    s[_key(run, iid, lang)] = {k: sc[k] for k in ('heading', 'body', 'edited')}
+    s[_key(run, iid, lang)] = {k: sc[k] for k in ('heading', 'body', 'edited', 'latin') if k in sc}
     db.set_setting(f'rs:{run_id}', s)
 
 
@@ -250,6 +250,25 @@ def set_script(run_id, iid, heading, body, lang=None, edited=True):
     sc = {'heading': ' '.join(str(heading or '').split())[:300], 'body': ' '.join(str(body or '').split())[:3000], 'edited': edited}
     _save(run_id, run, iid, lang, sc)
     return {**sc, 'lang': lang}
+
+
+def _latinise(sc):
+    """A Malayalam script with every English word that is written in Malayalam letters put back into English letters
+    (സ്റ്റെപ്പി → Steppe, ലാംഗ്വേജ് → language), so the card shows English as English and the voice says it as English.
+    Nothing else changes. Done once per script (`latin`)."""
+    raw = shorts._ask(
+        'This is Malayalam text for a fact-check card. Some English words and names in it are written in Malayalam letters '
+        '(for example സ്റ്റെപ്പി = Steppe, ലാംഗ്വേജ് = language, ഇയേഴ്സ് = years, ജീനോം = genome, തിയറി = theory). Rewrite '
+        'ONLY those words in correct English spelling, in English letters, keeping any Malayalam ending joined with a hyphen '
+        '(ജീനോമിൽ → genome-ൽ). Keep EVERY bracket and every real Malayalam word, including Malayalam translations inside brackets: '
+        'only the English word inside changes, e.g. "(സ്റ്റെപ്പി വംശപരമ്പര)" → "(Steppe വംശപരമ്പര)", and "(കാലക്രമം)" stays as it is. '
+        'Do not touch numbers, punctuation or citations. Respond ONLY with JSON '
+        '{"heading":"...","body":"..."}.\n\nHeading: ' + sc['heading'] + '\n\nBody: ' + sc['body'], 0.0)
+    h, b = ' '.join(str(raw.get('heading') or '').split()), ' '.join(str(raw.get('body') or '').split())
+    # A rewrite that lost much of the text is not trusted.
+    if not b or len(b) < 0.6 * len(sc['body']):
+        return sc
+    return {**sc, 'heading': h or sc['heading'], 'body': b}
 
 
 def _condense(body, language):
@@ -284,6 +303,10 @@ def voice(run_id, iid, opts=None, lang=None, closing=False):
     sc = script(run_id, iid, lang, make=True)
     if not sc.get('edited') and len(sc['body'].split()) > 85:
         sc = set_script(run_id, iid, sc['heading'], _condense(sc['body'], sc['lang']), sc['lang'], edited=False)
+    if sc['lang'] == 'Malayalam' and not sc.get('latin'):
+        run = report_item(run_id, iid)[0]
+        sc = {**_latinise(sc), 'latin': True}
+        _save(run_id, run, iid, sc['lang'], sc)
     text = spoken(sc)
     if closing:
         text = f'{text} {CLOSING.get(sc["lang"], CLOSING["English"])}'
@@ -526,6 +549,31 @@ def add_insert(filename, data):
     return entry
 
 
+# ── short numbers ─────────────────────────────────────────────────────────────
+# Every report short has a number, S1, S2…, for talking about it ("S7's voice is off"). Given once, in the order the
+# shorts were made, and kept when a short is remade.
+
+def ensure_sids():
+    """Numbers every report short that has none, oldest first, after the highest number given so far."""
+    with db._lock:
+        vids = db.list_videos()
+        plans = [(p.get('at') or 0, v['id'], p) for v in vids for p in v.get('plans') or [] if p.get('report')]
+        top = max([p['report'].get('sid') or 0 for _, _, p in plans] + [0])
+        for _, vid, p in sorted((x for x in plans if not x[2]['report'].get('sid')), key=lambda x: x[0]):
+            top += 1
+            shorts.save_plan(vid, p['id'], report={**p['report'], 'sid': top})
+
+
+def find_sid(sid):
+    """(video, plan) for a short number like 7 or 'S7'."""
+    n = int(str(sid).upper().lstrip('S'))
+    for v in db.list_videos():
+        for p in v.get('plans') or []:
+            if (p.get('report') or {}).get('sid') == n:
+                return v, p
+    return None, None
+
+
 def make(run_id, iid, force=False, lang=None):
     """The point (or several points, joined with "+") as one short in one language, in the render queue. A short
     already made returns as it is unless `force`; one taken out of the queue before it rendered goes back in."""
@@ -585,13 +633,17 @@ def make(run_id, iid, force=False, lang=None):
                        'tag': point[ids[0]].get('tag') or '', 'speaker': point[ids[0]].get('speaker') or '',
                        'language': native(run), 'lang': lang, 'recordId': rec['id'], 'opts': opts,
                        'thumb': thumb_state(run_id, key, lang).get('url') or '',
+                       **({'sid': p0['report']['sid']} if p0 and (p0.get('report') or {}).get('sid') else {}),
                        # A remake keeps the title and description already written for this short.
                        **({'package': p0['report']['package']} if p0 and (p0.get('report') or {}).get('package') else {})},
             'queue': {'state': 'waiting', 'error': '', 'at': time.time()}}
     # The work done on the remade short (its clip transcripts and speaker tracks) is reused, not done again.
     if p0:
         plan.update({k: p0[k] for k in ('clipSubsList', 'tracks', 'clipSubs', 'track') if p0.get(k)})
-    db.update_video(v['id'], plans=[plan] + db.get_video(v['id'])['plans'])
+    with db._lock:
+        db.update_video(v['id'], plans=[plan] + db.get_video(v['id'])['plans'])
+    ensure_sids()
+    plan = shorts.get_plan(db.get_video(v['id']), plan['id'])
     return db.get_video(v['id']), plan, True
 
 
@@ -602,7 +654,7 @@ def status(run_id):
             r = p.get('report') or {}
             if r.get('runId') == int(run_id):
                 rr = (p.get('renders') or [None])[0]
-                out.append({'itemId': r.get('itemId'), 'itemIds': r.get('itemIds') or ids_of(r.get('itemId') or ''),
+                out.append({'sid': r.get('sid'), 'itemId': r.get('itemId'), 'itemIds': r.get('itemIds') or ids_of(r.get('itemId') or ''),
                             'lang': r.get('lang') or r.get('language'), 'videoId': v['id'], 'planId': p['id'],
                             'title': (r.get('package') or {}).get('title') or p['title'],
                             'state': (p.get('queue') or {}).get('state') or ('done' if rr else ''),
@@ -645,6 +697,12 @@ def set_pins(vid, rng, new):
     keep = [q for q in pins(vid) if not (rng[0] <= q['t'] <= rng[1])]
     add = [{'t': round(float(q['t']), 3), 'x': float(q['x']), 'y': float(q['y'])} for q in new if rng[0] <= float(q['t']) <= rng[1]]
     db.set_setting(f'facePins:{vid}', sorted(keep + add, key=lambda q: q['t']))
+    # The first pin also marks where this clip's speaker sits, for every other clip of the video.
+    if add:
+        for p in db.get_video(vid).get('plans') or []:
+            for g in _groups(p) if p.get('report') else []:
+                if any(sg.get('range') == list(rng) for sg in g.get('segments') or []):
+                    set_speaker_seat(vid, g.get('speaker') or '', add[0]['x'])
     return _seg_pins(vid, rng)
 
 
@@ -677,24 +735,39 @@ def faces_at(vid, t):
     return {'url': f'/media/frames/{jpg.name}', 'faces': found}
 
 
+# Where each speaker sits in a video's two-shots (x, a fraction of the frame): set by a face pin on any of that
+# speaker's clips, and then used for every clip of that video, so the listener is never framed instead.
+
+def speaker_seat(vid, speaker):
+    return (db.get_setting('speakerSeats') or {}).get(f'{vid}|{(speaker or "").strip().lower()}')
+
+
+def set_speaker_seat(vid, speaker, x):
+    seats = db.get_setting('speakerSeats') or {}
+    seats[f'{vid}|{(speaker or "").strip().lower()}'] = round(float(x), 3)
+    db.set_setting('speakerSeats', seats)
+
+
 def _stage_framing(v, pid, progress):
     p = shorts.get_plan(v, pid)
     track = p['report'].get('opts', {}).get('track', True)
     src = videos._file(v)
     vw, vh = shorts._dims(src)
     out = []
-    for sg in _segs(p):
-        rng = sg['range']
-        sp = _seg_pins(v['id'], rng)
-        have = _cached(p.get('tracks'), rng)
-        if have and have.get('v') == facetrack.TRACK_V and (have.get('pins') or []) == sp and (have.get('path') or not (track or sp)):
-            out.append(have)
-            continue
-        path = []
-        if track or sp:
-            progress('Following the face you picked' if sp else 'Finding the speaker')
-            path = facetrack.track(src, rng[0], rng[1] - rng[0], vw, vh, sp)
-        out.append({'range': rng, 'path': path, 'pins': sp, 'noFace': not path, 'v': facetrack.TRACK_V})
+    for g in (g for g in _groups(p) if not g.get('insert')):
+        seat = speaker_seat(v['id'], g.get('speaker') or '')
+        for sg in g['segments']:
+            rng = sg['range']
+            sp = _seg_pins(v['id'], rng)
+            have = _cached(p.get('tracks'), rng)
+            if have and have.get('v') == facetrack.TRACK_V and have.get('seat') == seat and (have.get('pins') or []) == sp and (have.get('path') or not (track or sp)):
+                out.append(have)
+                continue
+            path = []
+            if track or sp:
+                progress('Following the face you picked' if sp else 'Finding the speaker')
+                path = facetrack.track(src, rng[0], rng[1] - rng[0], vw, vh, sp, None if sp else seat)
+            out.append({'range': rng, 'path': path, 'pins': sp, 'noFace': not path, 'v': facetrack.TRACK_V, 'seat': seat})
     shorts.save_plan(v['id'], pid, tracks=out)
 
 

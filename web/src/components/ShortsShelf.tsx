@@ -88,7 +88,7 @@ export function ShortsShelf({ videos, current, onPlay }: {
                           {STAGE[q.state] ?? q.state}{working && i.video.busy ? ` · ${i.video.busy}` : ''}
                         </span>
                       )}
-                      <span className={`absolute top-1 left-1 px-1 rounded text-[9px] font-bold text-white ${lang === 'ML' ? 'bg-fuchsia-700' : 'bg-sky-700'}`}>{lang}</span>
+                      <span className={`absolute top-1 left-1 px-1 rounded text-[9px] font-bold text-white ${lang === 'ML' ? 'bg-fuchsia-700' : 'bg-sky-700'}`}>{r.sid ? `S${r.sid} · ` : ''}{lang}</span>
                       {points > 1 && <span className="absolute top-1 right-1 px-1 rounded bg-black/80 text-[9px] text-amber-200">{points} points</span>}
                       {i.render && <span className="absolute bottom-1 right-1 px-1 rounded bg-black/80 text-[10px] tabular-nums">{fmtT(i.render.length)}</span>}
                       {r.package?.description && <span className="absolute bottom-1 left-1 px-1 rounded bg-emerald-800/90 text-[9px] text-emerald-100" title="Title and description written">ready</span>}

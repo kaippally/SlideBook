@@ -73,9 +73,12 @@ def _follow(tracks, n, pins):
     return out
 
 
-def track(src, start, dur, vw, vh, pins=None):
+def track(src, start, dur, vw, vh, pins=None, seat=None):
     """→ [(t, cx, cy)] with cx, cy as fractions of the frame, t from the clip's start; [] when no face is seen.
-    `pins`: [(t, x, y)] from the clip's start — follow the face at (x, y) from t on, whoever is talking."""
+    `pins`: [(t, x, y)] from the clip's start — follow the face at (x, y) from t on, whoever is talking.
+    `seat`: where the wanted speaker sits (x, a fraction of the frame) in shots that show two or more people. With it,
+    a shot of one face frames that face, and a shot of several frames the face nearest the seat: the listener is never
+    framed because their mouth moved (the mouth-motion guess framed the host while the guest talked)."""
     import cv2
     import numpy as np
     if not MODEL.exists():
@@ -108,6 +111,28 @@ def track(src, start, dur, vw, vh, pins=None):
     tracks = [t for t in tracks if len(t['pts']) >= max(2, len(frames) // 10)]
     if not tracks:
         return []
+    if seat is not None:
+        # One face on screen: that face (a close-up). Two or more: the one in the speaker's seat.
+        # The other seat: where the second face sits in shots of two. A lone face found right there is the listener (the
+        # detector missed the speaker for a moment), so the crop holds; a close-up of the speaker is elsewhere.
+        others = sorted(t['pts'][i][0] for i in range(len(frames)) for t in tracks
+                        if i in t['pts'] and sum(1 for u in tracks if i in u['pts']) >= 2 and abs(t['pts'][i][0] - seat) > 0.2)
+        other = others[len(others) // 2] if others else None
+        out = []
+        for i in range(len(frames)):
+            here = [t for t in tracks if i in t['pts']]
+            if len(here) == 1 and other is not None and abs(here[0]['pts'][i][0] - other) < 0.1:
+                here = []
+            if not here:
+                if out:
+                    out.append((i / FPS, out[-1][1], out[-1][2]))
+                continue
+            pick = here[0] if len(here) == 1 else min(here, key=lambda t: abs(t['pts'][i][0] - seat))
+            out.append((i / FPS, *pick['pts'][i][:2]))
+        if out:
+            first = out[0]
+            out = [(k / FPS, first[1], first[2]) for k in range(int(first[0] * FPS))] + out
+            return smooth(out)
     win = FPS  # 1 s of motion decides who is talking
 
     def activity(t, i):
@@ -144,7 +169,7 @@ def track(src, start, dur, vw, vh, pins=None):
 
 
 # Raise when the way a track is made changes: report shorts recompute a cached track of another version.
-TRACK_V = 2
+TRACK_V = 3
 
 
 def smooth(pts, window=0.5, dead=0.05, settle=0.75):

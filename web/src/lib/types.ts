@@ -183,7 +183,7 @@ export type QueueState = 'waiting' | 'pictures' | 'voice' | 'subtitles' | 'frami
 
 /** A short made from a report point: which point, and the voice-over once it is made. */
 export interface ReportShortInfo {
-  runId: number; itemId: string; itemIds?: string[]; tag: string; speaker: string; language: string; lang?: string;
+  runId: number; itemId: string; itemIds?: string[]; sid?: number; tag: string; speaker: string; language: string; lang?: string;
   voice?: { url: string; dur: number }; thumb?: string;
   package?: { titles?: string[]; title?: string; description?: string; hashtags?: string[] };
 }

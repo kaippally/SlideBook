@@ -34,8 +34,12 @@ while ($true) {
   # A short is 'done' before its Telegram copy is made: wait while a copy is being written (a .part touched in the last minute).
   $copying = @(Get-ChildItem "$PSScriptRoot\data\media\shorts" -Filter '*.part.mp4' -ErrorAction SilentlyContinue |
     Where-Object { $_.LastWriteTime -gt (Get-Date).AddMinutes(-1) }).Count
-  if (-not $renders -and -not $running -and -not $copying) { break }
-  "Waiting for SlideBook: $renders short(s) in the render queue, $running analysis job(s), $copying Telegram copy(ies)..."
+  # A news story being checked or made (its script, voice, render), touched in the last 10 minutes.
+  $news = @(Get-ChildItem "$PSScriptRoot\data\news" -Filter '*.json' -ErrorAction SilentlyContinue |
+    Where-Object { $_.LastWriteTime -gt (Get-Date).AddMinutes(-10) } |
+    Where-Object { (Get-Content $_.FullName -Raw -Encoding utf8 | ConvertFrom-Json).status -in 'checking','making' }).Count
+  if (-not $renders -and -not $running -and -not $copying -and -not $news) { break }
+  "Waiting for SlideBook: $renders short(s) in the render queue, $running analysis job(s), $copying Telegram copy(ies), $news news story(ies)..."
   Start-Sleep -Seconds 15
 }
 Get-Process 'SlideBook' -ErrorAction SilentlyContinue | ForEach-Object { taskkill /F /T /PID $_.Id 2>$null | Out-Null }

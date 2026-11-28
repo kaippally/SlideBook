@@ -56,7 +56,7 @@ export function RenderQueue({ videos, openId, onAdd, canAdd, rangeText, onOpen, 
                     : v.thumb ? <img src={`/media/${v.thumb}`} alt="" className="w-full h-full object-cover opacity-60" /> : null}
                 </div>
                 <div className="flex-1 min-w-0">
-                  <div className="leading-tight line-clamp-2">{p.title}</div>
+                  <div className="leading-tight line-clamp-2">{p.report?.sid ? <b className="text-amber-200">S{p.report.sid} </b> : null}{p.title}</div>
                   <div className="flex items-center gap-1.5 mt-0.5 text-[10px]">
                     <span className={cls}>{label}</span>
                     <span className="text-slate-500 tabular-nums">{fmtT(p.length)}</span>

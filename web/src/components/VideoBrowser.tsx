@@ -218,7 +218,7 @@ export function VideoBrowser() {
   // A picked short plays once it is rendered and out of the queue; until then the centre shows its activity.
   const shortUrl = shortItem && !inQueue(shortItem.plan) ? shortItem.render?.url ?? null : null;
   const shortTitles = useMemo(() => Object.fromEntries(videos.flatMap(v => (v.plans || []).filter(p => p.report)
-    .map(p => [`${v.id}:${p.id}`, p.report?.package?.title || p.title]))), [videos]);
+    .map(p => [`${v.id}:${p.id}`, `${p.report?.sid ? `S${p.report.sid} · ` : ''}${p.report?.package?.title || p.title}`]))), [videos]);
   const pendingPlay = useRef<string | null>(null);
   const [playTick, setPlayTick] = useState(0);
   const openPlan = useRef<number | null>(null);

@@ -136,7 +136,7 @@ SHORTS_JS = '''<script>
     const by = Object.fromEntries(list.map(x => [x.itemId + '|' + x.lang, x]));
     let active = false;
     for (const b of btns) {
-      const s = by[b.dataset.item + '|' + b.dataset.lang], n = name[b.dataset.lang];
+      const s = by[b.dataset.item + '|' + b.dataset.lang], n = (s && s.sid ? 'S' + s.sid + ' · ' : '') + name[b.dataset.lang];
       b.dataset.url = s && s.url || '';
       b.dataset.state = s ? s.state : '';
       b.dataset.vid = s ? s.videoId : ''; b.dataset.pid = s ? s.planId : '';

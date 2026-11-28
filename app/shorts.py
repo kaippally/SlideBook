@@ -463,11 +463,13 @@ def get_plan(v, pid):
 
 
 def save_plan(vid, pid, **fields):
-    plans = db.get_video(vid)['plans']
-    for p in plans:
-        if p['id'] == pid:
-            p.update(fields)
-    db.update_video(vid, plans=plans)
+    # Read and write under the one lock: two writers (a render's progress, a request) must not drop each other's change.
+    with db._lock:
+        plans = db.get_video(vid)['plans']
+        for p in plans:
+            if p['id'] == pid:
+                p.update(fields)
+        db.update_video(vid, plans=plans)
 
 
 def update_plan(v, pid, body):
