@@ -366,7 +366,7 @@ def _script(nid, note=''):
               'NEVER address the viewer with an instruction or a call to action: nothing like share, don\'t share, skip this, '
               'ignore this detail, comment, like, follow, watch till the end, think about it, check it yourself. Every sentence '
               'states a claim, a piece of evidence or the verdict, nothing else. '
-              + ('For Malayalam, write the way Kerala viewers talk; English names and technical terms stay in English letters, never respelled in Malayalam script. ' if lang == 'Malayalam' else '')
+              + ('For Malayalam, write the way Kerala viewers talk; English names and technical terms stay in English letters, never respelled in Malayalam script and never followed by their meaning in brackets. ' if lang == 'Malayalam' else '')
               + (f'Use a story photo where one fits (image = its number); otherwise image 0 and a picture prompt. ' if imgs else 'There are no story photos: every beat is image 0 with a picture prompt. ')
               + (f'\n\nThe operator rejected this earlier script; write a clearly different one.{f" Their note: {note}" if note else ""}\n'
                  + json.dumps(prev, ensure_ascii=False) if prev else ''))

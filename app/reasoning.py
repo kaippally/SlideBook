@@ -262,9 +262,10 @@ REPORT_SCHEMA = {
 
 MALAYALAM_RULES = '''LANGUAGE: Malayalam, written the way the speakers in this recording actually talk.
 - Match their register. Where they speak formal Malayalam, write formal Malayalam. Where they speak colloquially, write colloquially.
-- Where they mix English into Malayalam, keep those English words and phrases in English exactly as they used them, followed by the Malayalam translation in brackets — e.g. "fine-tuning (സൂക്ഷ്മ ക്രമീകരണം)".
-- The record writes spoken English words in Malayalam script (e.g. "മോറൽ റെസ്പോൺസിബിലിറ്റി" is the English "moral responsibility"). In the report, write such words in English as spoken, with the Malayalam translation in brackets.
-- NEVER write an English word or name in Malayalam letters. Names of people and places, peoples, technical and scientific terms (e.g. Steppe, Harappan, Rigveda, genome, DNA, ancestry) are always written in English letters. The Malayalam in brackets is a real translation or explanation, never the English word spelled in Malayalam letters: "Steppe (മധ്യേഷ്യൻ പുൽമേടുകൾ)", never "Steppe (സ്റ്റെപ്പി)". A narrator's voice reads this text aloud, and an English word written in Malayalam letters is mispronounced.
+- Where they mix English into Malayalam, keep those English words and phrases in English exactly as they used them: "fine-tuning", not a translation.
+- The record writes spoken English words in Malayalam script (e.g. "മോറൽ റെസ്പോൺസിബിലിറ്റി" is the English "moral responsibility"). In the report, write such words in English letters as spoken.
+- NEVER write an English word or name in Malayalam letters. Names of people and places, peoples, technical and scientific terms (e.g. Steppe, Harappan, Rigveda, genome, DNA, ancestry) are always written in English letters.
+- NEVER add the meaning of an English term in brackets: write "Steppe ancestry", not "Steppe ancestry (വംശപരമ്പര)" or "chronology (കാലക്രമം)". A narrator reads this text aloud and the bracket is read too.
 - Quotes keep the speaker's own words and mix. Speaker names, verdict tags and standard fallacy names stay as they are, in English.
 - The report's tone and style follow the debate's own style.'''
 

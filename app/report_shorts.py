@@ -211,7 +211,7 @@ def _key(run, iid, lang):
 def _translate(sc, lang):
     raw = shorts._ask(f'Translate this fact-check card into {lang} for a narrator to read aloud on a YouTube Short for a Kerala '
                       'audience. Natural spoken language in the speakers\' own usage; keep names, numbers and the verdict exact; '
-                      'English names and technical terms stay in English, written in English letters, never respelled in Malayalam script. No timestamps. '
+                      'English names and technical terms stay in English, written in English letters, never respelled in Malayalam script and never followed by their meaning in brackets. No timestamps. '
                       f'Respond ONLY with JSON {{"heading":"...","body":"..."}}.\n\nHeading: {sc["heading"]}\n\nBody: {sc["body"]}', 0.3)
     h, b = ' '.join(str(raw.get('heading') or '').split()), ' '.join(str(raw.get('body') or '').split())
     if not b:
@@ -260,9 +260,9 @@ def _latinise(sc):
         'This is Malayalam text for a fact-check card. Some English words and names in it are written in Malayalam letters '
         '(for example സ്റ്റെപ്പി = Steppe, ലാംഗ്വേജ് = language, ഇയേഴ്സ് = years, ജീനോം = genome, തിയറി = theory). Rewrite '
         'ONLY those words in correct English spelling, in English letters, keeping any Malayalam ending joined with a hyphen '
-        '(ജീനോമിൽ → genome-ൽ). Keep EVERY bracket and every real Malayalam word, including Malayalam translations inside brackets: '
-        'only the English word inside changes, e.g. "(സ്റ്റെപ്പി വംശപരമ്പര)" → "(Steppe വംശപരമ്പര)", and "(കാലക്രമം)" stays as it is. '
-        'Do not touch numbers, punctuation or citations. Respond ONLY with JSON '
+        '(ജീനോമിൽ → genome-ൽ). Remove any bracket that only gives the meaning of an English term in Malayalam: '
+        '"chronology (കാലക്രമം)" → "chronology", "Steppe ancestry (സ്റ്റെപ്പി വംശപരമ്പര)" → "Steppe ancestry". Keep every other '
+        'Malayalam word, and keep brackets holding citations or timestamps. Do not touch numbers or punctuation. Respond ONLY with JSON '
         '{"heading":"...","body":"..."}.\n\nHeading: ' + sc['heading'] + '\n\nBody: ' + sc['body'], 0.0)
     h, b = ' '.join(str(raw.get('heading') or '').split()), ' '.join(str(raw.get('body') or '').split())
     # A rewrite that lost much of the text is not trusted.
@@ -274,7 +274,7 @@ def _latinise(sc):
 def _condense(body, language):
     raw = shorts._ask(f'Shorten this analysis to at most 75 words in {language}, keeping its verdict, its key facts and its '
                       f'tone; plain sentences for a narrator, no timestamps, no lists; English names and technical terms stay in English '
-                      f'letters, never respelled in Malayalam script. Respond ONLY with JSON {{"text":"..."}}.\n\n{body}', 0.3)
+                      f'letters, never respelled in Malayalam script and never followed by their meaning in brackets. Respond ONLY with JSON {{"text":"..."}}.\n\n{body}', 0.3)
     return ' '.join(str(raw.get('text') or '').split()) or body
 
 
@@ -303,9 +303,9 @@ def voice(run_id, iid, opts=None, lang=None, closing=False):
     sc = script(run_id, iid, lang, make=True)
     if not sc.get('edited') and len(sc['body'].split()) > 85:
         sc = set_script(run_id, iid, sc['heading'], _condense(sc['body'], sc['lang']), sc['lang'], edited=False)
-    if sc['lang'] == 'Malayalam' and not sc.get('latin'):
+    if sc['lang'] == 'Malayalam' and sc.get('latin') != 2:
         run = report_item(run_id, iid)[0]
-        sc = {**_latinise(sc), 'latin': True}
+        sc = {**_latinise(sc), 'latin': 2}
         _save(run_id, run, iid, sc['lang'], sc)
     text = spoken(sc)
     if closing:
@@ -1802,7 +1802,7 @@ def package_titles(vid, pid):
     lang, rec, ctx = _context(p)
     raw = shorts._ask(
         f'You title vertical videos for "Kaipps Cafe", a fact-checking channel, for YouTube and Instagram. Write THREE titles in '
-        f'{lang} (for Malayalam, write it the way Kerala viewers talk; English names and technical terms stay in English, written in English letters, never respelled in Malayalam script; call a contradiction '
+        f'{lang} (for Malayalam, write it the way Kerala viewers talk; English names and technical terms stay in English, written in English letters, never respelled in Malayalam script and never followed by their meaning in brackets; call a contradiction '
         '"ഇരട്ടത്താപ്പ്"). Each at most 70 '
         'characters, each from a different angle: (1) the verdict stated plainly, (2) a curiosity hook that makes people want to '
         'watch, (3) a sharp short quote or contrast from the video. Name the speaker in at least one. No hashtags, no emojis, no '
