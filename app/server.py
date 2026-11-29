@@ -808,29 +808,47 @@ async def news_get(req, news, body):
 @routes.post('/api/news/{id}/run')
 @_news
 async def news_run(req, news, body):
-    news.start(int(req.match_info['id']), body.get('mode'), news.LANGS.get(body.get('lang'), body.get('lang') or ''), body.get('notify'))
+    news.start(int(req.match_info['id']), body.get('mode'), body.get('notify'))
     return ok()
 
 
-@routes.post('/api/news/{id}/script')
+# The explainer video made from a story (explainer.py, SLIDEBOOK_PLAN.md §15), driven by the Telegram Mini App.
+@routes.get('/api/news/{id}/video')
 @_news
-async def news_script(req, news, body):
-    news.answer_script(int(req.match_info['id']), body.get('action'), body.get('note') or '')
-    return ok()
+async def news_video(req, news, body):
+    import explainer
+    return ok(explainer.state(int(req.match_info['id'])))
 
 
-@routes.post('/api/news/{id}/thumb')
+@routes.post('/api/news/{id}/video/suggest')
 @_news
-async def news_thumb(req, news, body):
-    news.answer_thumb(int(req.match_info['id']), body.get('action'), body.get('note') or '')
-    return ok()
+async def news_video_suggest(req, news, body):
+    import explainer
+    return ok(await asyncio.to_thread(explainer.suggest, int(req.match_info['id'])))
 
 
-@routes.post('/api/news/{id}/title')
+@routes.post('/api/news/{id}/video/plan')
 @_news
-async def news_title(req, news, body):
-    news.pick_title(int(req.match_info['id']), int(body.get('index', -1)))
-    return ok()
+async def news_video_plan(req, news, body):
+    import explainer
+    explainer.start(int(req.match_info['id']), body.get('plan') or {}, body.get('notify'))
+    return ok(explainer.state(int(req.match_info['id'])))
+
+
+@routes.post('/api/news/{id}/video/board')
+@_news
+async def news_video_board(req, news, body):
+    import explainer
+    return ok(await asyncio.to_thread(explainer.board_action, int(req.match_info['id']), body.get('action'), body.get('scenes'),
+                                      body.get('index'), body.get('note') or ''))
+
+
+@routes.post('/api/news/{id}/video/package')
+@_news
+async def news_video_package(req, news, body):
+    import explainer
+    return ok(explainer.package_action(int(req.match_info['id']), body.get('action'), body.get('title'), body.get('description'),
+                                       body.get('hashtags'), body.get('note') or ''))
 
 
 @routes.get('/api/news/{id}/report.html')
