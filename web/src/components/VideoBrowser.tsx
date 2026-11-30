@@ -215,8 +215,11 @@ export function VideoBrowser() {
   const shortsMode = leftTab === 'shorts';
   const shelf = useMemo(() => shelfItems(videos), [videos]);
   const shortItem = useMemo(() => shelf.find(x => x.plan.id === shortPid) ?? null, [shelf, shortPid]);
-  // A picked short plays once it is rendered and out of the queue; until then the centre shows its activity.
-  const shortUrl = shortItem && !inQueue(shortItem.plan) ? shortItem.render?.url ?? null : null;
+  // The canvas always plays the latest render, even while a new one is being made; the log is a tab on the right.
+  const shortUrl = shortItem?.render ? `${shortItem.render.url}?v=${shortItem.render.at}` : null;
+  const shortBusy = !!shortItem && inQueue(shortItem.plan);
+  const [rightTab, setRightTab] = useState<'details' | 'log'>('log');
+  useEffect(() => { setRightTab(!shortItem || shortBusy || !shortItem.render ? 'log' : 'details'); }, [shortItem?.plan.id, shortBusy]);
   const shortTitles = useMemo(() => Object.fromEntries(videos.flatMap(v => (v.plans || []).filter(p => p.report)
     .map(p => [`${v.id}:${p.id}`, `${p.report?.sid ? `S${p.report.sid} · ` : ''}${p.report?.package?.title || p.title}`]))), [videos]);
   const pendingPlay = useRef<string | null>(null);
@@ -494,7 +497,7 @@ export function VideoBrowser() {
           </div>
           <span className="text-[11px] text-slate-500 tabular-nums">{query ? `${shown.length}/${videos.length}` : videos.length}</span>
         </div>
-        <div className="flex-1 overflow-auto p-2 grid grid-cols-2 gap-2 content-start">
+        <div className="flex-1 min-h-0 overflow-auto p-2 grid grid-cols-2 auto-rows-max gap-2 content-start">
           {shown.map(v => (
             <button key={v.id} onClick={() => setSelId(v.id)}
               className={`group relative text-left rounded overflow-hidden border ${v.id === selId ? 'border-amber-400 ring-1 ring-amber-400' : 'border-slate-800 hover:border-slate-600'}`}>
@@ -541,9 +544,15 @@ export function VideoBrowser() {
           )}
         </div>
         <div className="flex-1 min-h-0 relative grid place-items-center">
-          {shortsMode ? (shortUrl ? (
+          {shortsMode ? (shortUrl ? <>
             <video key={shortUrl} src={shortUrl} controls autoPlay className="absolute inset-0 w-full h-full object-contain" />
-          ) : <ShortsActivity item={shortItem} titles={shortTitles} />
+            {shortBusy && <span className="absolute top-2 left-2 px-2 py-0.5 rounded bg-sky-950/90 text-[11px] text-sky-200 animate-pulse">Previous render: a new one is being made, see the Log tab</span>}
+          </> : shortItem ? (
+            <div className="flex flex-col items-center gap-2 text-sm text-slate-400">
+              {shortItem.plan.report?.thumb && <img src={shortItem.plan.report.thumb} alt="" className="max-h-[60vh] rounded opacity-70" />}
+              <span>{shortBusy ? 'Not rendered yet: progress is in the Log tab on the right' : 'No render yet'}</span>
+            </div>
+          ) : <span className="text-slate-500 text-sm">Pick a short on the left. The log for every short is on the right.</span>
           ) : ready && sel ? (
             <div className="absolute inset-0 flex min-w-0">
               <div style={{ width: queueW }} className="shrink-0 min-w-0 bg-[#0b0e13] border-r border-slate-800">
@@ -579,9 +588,20 @@ export function VideoBrowser() {
 
       {!shortsMode && builder && sel && <Splitter dir="col" size={rightW} onSize={setRightW} onReset={resetRightW} sign={-1} />}
       {shortsMode && (
-        <aside className="min-h-0 border-l border-slate-800 bg-[#0b0d12]">
-          {shortItem?.render ? <PackageWizard key={shortItem.plan.id} videoId={shortItem.video.id} planId={shortItem.plan.id} runId={shortItem.plan.report!.runId} itemId={shortItem.plan.report!.itemId} />
-            : <p className="p-3 text-[11px] text-slate-500">The title and description of the short you pick appear here.</p>}
+        <aside className="min-h-0 flex flex-col border-l border-slate-800 bg-[#0b0d12]">
+          <div className="flex border-b border-slate-800 text-[12px]">
+            {(['details', 'log'] as const).map(t => (
+              <button key={t} onClick={() => setRightTab(t)}
+                className={`flex-1 py-1.5 font-semibold ${rightTab === t ? 'text-amber-300 border-b-2 border-amber-400' : 'text-slate-400 hover:text-slate-200'}`}>
+                {t === 'details' ? 'Details' : <>Log{shortBusy && <span className="ml-1 text-sky-300 animate-pulse">●</span>}</>}
+              </button>
+            ))}
+          </div>
+          <div className="flex-1 min-h-0 relative overflow-auto">
+            {rightTab === 'log' ? <ShortsActivity item={shortItem} titles={shortTitles} compact />
+              : shortItem?.render ? <PackageWizard key={shortItem.plan.id} videoId={shortItem.video.id} planId={shortItem.plan.id} runId={shortItem.plan.report!.runId} itemId={shortItem.plan.report!.itemId} />
+              : <p className="p-3 text-[11px] text-slate-500">The title and description appear here once the short is rendered.</p>}
+          </div>
         </aside>
       )}
       {!shortsMode && builder && sel && (

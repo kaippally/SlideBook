@@ -11,7 +11,7 @@ const clock = (s: number) => new Date(s * 1000).toLocaleString('en-GB', { day: '
 /** The Shorts tab's centre when no finished short is playing: every Gemini call the shorts builder made (what for, the
  *  model, tokens in/out, success or the error) and every render stage and step, newest first, with token totals.
  *  With a short picked, only that short. */
-export function ShortsActivity({ item, titles }: { item: ShelfItem | null; titles: Record<string, string> }) {
+export function ShortsActivity({ item, titles, compact }: { item: ShelfItem | null; titles: Record<string, string>; compact?: boolean }) {
   const [feed, setFeed] = useState<Feed | null>(null);
   const [failedOnly, setFailedOnly] = useState(false);
   const q = item ? `?vid=${item.video.id}&pid=${item.plan.id}&run=${item.plan.report?.runId ?? ''}&item=${encodeURIComponent(item.plan.report?.itemId ?? '')}` : '';
@@ -23,7 +23,7 @@ export function ShortsActivity({ item, titles }: { item: ShelfItem | null; title
     return () => { live = false; window.clearInterval(t); };
   }, [q]);
 
-  if (!feed) return <div className="text-slate-500 text-sm">Loading the activity…</div>;
+  if (!feed) return <div className="p-3 text-slate-500 text-sm">Loading the activity…</div>;
   const rows = failedOnly ? feed.rows.filter(r => !r.ok) : feed.rows;
   const t = feed.totals;
   return (
@@ -42,29 +42,31 @@ export function ShortsActivity({ item, titles }: { item: ShelfItem | null; title
           <thead className="sticky top-0 bg-[#0e1118] text-[10px] uppercase tracking-wider text-slate-500">
             <tr>
               <th className="px-2 py-1 text-left font-semibold">Time</th>
-              {!item && <th className="px-2 py-1 text-left font-semibold">Short</th>}
+              {!item && !compact && <th className="px-2 py-1 text-left font-semibold">Short</th>}
               <th className="px-2 py-1 text-left font-semibold">What</th>
-              <th className="px-2 py-1 text-left font-semibold">Model</th>
+              {!compact && <th className="px-2 py-1 text-left font-semibold">Model</th>}
               <th className="px-2 py-1 text-right font-semibold">In</th>
               <th className="px-2 py-1 text-right font-semibold">Out</th>
-              <th className="px-2 py-1 text-right font-semibold">Time taken</th>
+              {!compact && <th className="px-2 py-1 text-right font-semibold">Time taken</th>}
             </tr>
           </thead>
           <tbody>
             {rows.map(r => (
               <tr key={r.id} className={`border-b border-slate-900 align-top ${!r.ok ? 'bg-rose-950/30' : r.kind === 'stage' ? 'bg-slate-900/60' : ''}`}>
-                <td className="px-2 py-1 text-slate-500 tabular-nums whitespace-nowrap">{clock(r.at)}</td>
-                {!item && <td className="px-2 py-1 text-slate-400 max-w-[220px] truncate" title={titles[`${r.vid}:${r.pid}`]}>{r.pid ? titles[`${r.vid}:${r.pid}`] ?? `#${r.pid}` : '—'}</td>}
+                <td className="px-2 py-1 text-slate-500 tabular-nums whitespace-nowrap">{compact ? clock(r.at).split(', ').pop() : clock(r.at)}</td>
+                {!item && !compact && <td className="px-2 py-1 text-slate-400 max-w-[220px] truncate" title={titles[`${r.vid}:${r.pid}`]}>{r.pid ? titles[`${r.vid}:${r.pid}`] ?? `#${r.pid}` : '—'}</td>}
                 <td className="px-2 py-1">
                   <span className={!r.ok ? 'text-rose-300' : r.kind === 'ai' ? 'text-sky-200' : r.kind === 'stage' ? 'text-slate-100 font-semibold' : 'text-slate-400'}>
                     {r.kind === 'ai' ? '◆ ' : r.kind === 'stage' ? (r.ok ? '● ' : '✕ ') : '· '}{r.label}
                   </span>
+                  {compact && !item && r.pid && <div className="text-[10px] text-slate-500 truncate">{titles[`${r.vid}:${r.pid}`] ?? `#${r.pid}`}</div>}
+                  {compact && r.model && <div className="text-[10px] text-slate-600">{r.model}{r.ms ? ` · ${(r.ms / 1000).toFixed(1)} s` : ''}</div>}
                   {r.error && <div className="text-[11px] text-rose-300/90 whitespace-pre-wrap break-words">{r.error}</div>}
                 </td>
-                <td className="px-2 py-1 text-slate-500 whitespace-nowrap">{r.model}</td>
+                {!compact && <td className="px-2 py-1 text-slate-500 whitespace-nowrap">{r.model}</td>}
                 <td className="px-2 py-1 text-right tabular-nums text-slate-300">{r.kind === 'ai' ? n(r.tin) : ''}</td>
                 <td className="px-2 py-1 text-right tabular-nums text-slate-300">{r.kind === 'ai' ? n(r.tout) : ''}</td>
-                <td className="px-2 py-1 text-right tabular-nums text-slate-500">{r.ms ? `${(r.ms / 1000).toFixed(1)} s` : ''}</td>
+                {!compact && <td className="px-2 py-1 text-right tabular-nums text-slate-500">{r.ms ? `${(r.ms / 1000).toFixed(1)} s` : ''}</td>}
               </tr>
             ))}
           </tbody>

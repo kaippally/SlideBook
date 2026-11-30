@@ -1725,11 +1725,11 @@ async def open_window(req):
 @routes.post('/api/reveal')
 async def reveal(req):
     """Show a made file in Explorer: a short under media/, or a clip in the folder it was saved to."""
-    p = Path((await req.json()).get('path') or '')
-    if str(p).startswith('/media/'):
-        p = MEDIA / str(p)[len('/media/'):]
+    raw = ((await req.json()).get('path') or '').split('?')[0]
+    # Checked on the raw text: Path() turns '/media/…' into '\media\…' on Windows and the prefix never matched.
+    p = MEDIA / raw[len('/media/'):] if raw.startswith('/media/') else Path(raw)
     if not p.is_file() or p.suffix.lower() not in ('.mp4', '.srt'):
-        return bad('no such file')
+        return bad(f'The file is not on disk: {p}')
     import subprocess
     subprocess.Popen(['explorer', '/select,', str(p.resolve())])
     return ok()
