@@ -186,6 +186,21 @@ export function UploadDialog({ videoId, planId, onClose }: { videoId: number; pl
                         <input value={words[a] ?? ''} onChange={e => setWords(w => ({ ...w, [a]: e.target.value }))} placeholder="Other words on it (at most 8), exactly as they must appear" className={field} />
                         <button className={`${btn} border-slate-700 text-slate-200 whitespace-nowrap`} disabled={!!busy || !(words[a] ?? '').trim()} onClick={() => void reword(a)}>Redraw</button>
                       </div>
+                      <label className="flex items-center gap-2 text-[11px] text-slate-400">
+                        <span className="whitespace-nowrap">Or upload yours:</span>
+                        <input type="file" accept="image/*" disabled={!!busy} className="text-[11px]" onChange={e => {
+                          const f = e.target.files?.[0]; if (!f) return;
+                          if (f.size > 8 * 1024 * 1024) { notify('At most 8 MB', 'error'); return; }
+                          const rd = new FileReader();
+                          rd.onload = () => void (async () => {
+                            setBusy('thumbs');
+                            const w = await attempt(api<Wiz>(`${base}/thumb-upload`, { method: 'POST', json: { aspect: a, image: rd.result } }), 'Thumbnail');
+                            setBusy('');
+                            if (w) setWiz(w);
+                          })();
+                          rd.readAsDataURL(f); e.target.value = '';
+                        }} />
+                      </label>
                     </div>
                   );
                 })}

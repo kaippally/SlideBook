@@ -970,6 +970,19 @@ def set_queue(vid, pid, state, error=''):
 _working = False
 
 
+def requeue_interrupted_plans():
+    """At startup: a short left mid-stage by a restart (pictures, voice, subtitles, framing, rendering) goes back to
+    'waiting' and is worked again from the top — every stage caches what it made, so the cost is minutes, not money."""
+    n = 0
+    for v in db.list_videos():
+        for p in v.get('plans') or []:
+            q = p.get('queue') or {}
+            if q.get('state') in ('pictures', 'voice', 'subtitles', 'framing', 'rendering'):
+                save_plan(v['id'], p['id'], queue={**q, 'state': 'waiting', 'error': ''})
+                n += 1
+    return n
+
+
 async def queue_worker():
     global _working
     if _working:

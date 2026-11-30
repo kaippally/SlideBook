@@ -296,6 +296,15 @@ PRONOUNCE = {
     'സ്റ്റെപ്പികൾ': 'Steps', 'സ്റ്റെപ്പി': 'Step', 'സ്റ്റെപ്പ്': 'Step',   # the translation's own spelling of Steppe
     '@kaippscafe': 'Kaipps Cafe', '@kaippscafe!!': 'Kaipps Cafe!', '@kaippscafe!': 'Kaipps Cafe!',   # the channel plug: the handle is shown, the name is said
 }
+# PRIME DIRECTIVE (Nishad, 2026-12-01): in a Malayalam voice-over the channel's name is said കൈപ്പ്സ് കഫെ — never read as
+# English letters, never respelled any other way. Every form the name takes in a script maps to it.
+PRONOUNCE_ML = {
+    '@kaippscafe': 'കൈപ്പ്സ് കഫെ', '@kaippscafe!!': 'കൈപ്പ്സ് കഫെ!', '@kaippscafe!': 'കൈപ്പ്സ് കഫെ!',
+    'kaippscafe': 'കൈപ്പ്സ് കഫെ', 'kaipps cafe': 'കൈപ്പ്സ് കഫെ', 'kaipps café': 'കൈപ്പ്സ് കഫെ', "kaipps cafe's": 'കൈപ്പ്സ് കഫെയുടെ',
+    'kaipps': 'കൈപ്പ്സ്', 'kaippally': 'കൈപ്പള്ളി',
+}
+_PRON_ML_RE = re.compile('|'.join(rf'(?<![\wഀ-ൿ]){re.escape(k)}(?![\wഀ-ൿ])'
+                                  for k in sorted(PRONOUNCE_ML, key=len, reverse=True)), re.I)
 _PRON_RE = re.compile('|'.join(rf'(?<![\wഀ-ൿ]){re.escape(k)}(?![\wഀ-ൿ])'
                                for k in sorted(PRONOUNCE, key=len, reverse=True)), re.I)
 
@@ -334,7 +343,10 @@ def chemical_spoken(text):
     return _FORMULA_RE.sub(one, text)
 
 
-def pronounce(text):
+def pronounce(text, lang='Malayalam'):
+    """The fixed pronunciations: the Malayalam table first (the channel's name as കൈപ്പ്സ് കഫെ), then the shared one."""
+    if lang == 'Malayalam':
+        text = _PRON_ML_RE.sub(lambda m: PRONOUNCE_ML[m.group().lower()], text)
     return chemical_spoken(_PRON_RE.sub(lambda m: PRONOUNCE[m.group().lower()], text))
 
 
@@ -344,6 +356,12 @@ def malayalam_spoken(text):
     spoken form is read; regroup() turns the voice's word times into times for the shown words."""
     shown = re.sub(r'(\d)\s+[–—-]\s+(?=\d)', r'\1–', text).split()   # "3300 - 1900" is one range
     said = [pronounce(malayalam_numbers(w)) for w in shown]
+    # The channel's two-word name as one: "Kaipps" + "Cafe" shown, കൈപ്പ്സ് കഫെ said (PRIME DIRECTIVE, 2026-12-01).
+    for i in range(len(said) - 1):
+        a, b = shown[i].strip('"“”\'()').lower(), shown[i + 1].strip('"“”\'()').lower()
+        if a == 'kaipps' and b.startswith(('cafe', 'café')):
+            tail = re.sub(r'^caf[eé]', '', shown[i + 1].strip('"“”\'()'), flags=re.I)
+            said[i], said[i + 1] = 'കൈപ്പ്സ്', 'കഫെ' + ('യുടെ' if tail.lower().startswith("'s") else '') + re.sub(r"^'s", '', tail)
     for i in range(len(said) - 1):   # "3300–1900 വരെ" already says വരെ
         if said[i].endswith(' വരെ') and shown[i + 1].startswith('വരെ'):
             said[i] = said[i][:-len(' വരെ')]
@@ -354,7 +372,7 @@ def english_spoken(text):
     """What an English voice-over says, word by word, with the fixed pronunciations (the channel handle is said as the
     channel's name) — same shape as malayalam_spoken(): (spoken text, the shown words, spoken words per shown word)."""
     shown = text.split()
-    said = [pronounce(w) for w in shown]
+    said = [pronounce(w, 'English') for w in shown]
     return ' '.join(said), shown, [max(1, len(x.split())) for x in said]
 
 

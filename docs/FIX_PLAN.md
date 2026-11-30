@@ -375,6 +375,21 @@ Size **S**.
 **Built.** StudioMate `upload/instagram.ts` (the Professional account behind the connected Page, `instagram_business_account`; REELS container with `upload_type=resumable`, the binary to the rupload URI, a poll of `status_code` until FINISHED, `media_publish`, the permalink), `routes/slidebookInstagram.ts` (`/api/slidebook/instagram/status|upload|upload/:id`; refuses without `confirmed: true`; same file roots as YouTube), scopes `instagram_basic` + `instagram_content_publish` added to `facebookAuth.SCOPES`. SlideBook `report_shorts.publish_instagram` / `instagram_status` (`report.instagram`), routes `POST|GET /api/videos/{id}/plans/{pid}/instagram`, the panel's **Instagram Reels** row with `askConfirm`, the Mini App's **📸 Post to Instagram (PUBLIC)** button with Telegram's confirm, `status()` lists `instagram`.
 **Still needed from Nishad before it can work.** (1) The Instagram account made Professional and linked to the Kaipps Cafe Page; (2) the two Instagram permissions added to the Meta app's Facebook Login configuration (`FB_CONFIG_ID`); (3) one Facebook re-sign-in in StudioMate's Upload tab. Until then `/status` answers with the exact missing piece. **Unverified against Instagram.** Size **M**.
 
+### ✅ SB-59 — Upload fields for both thumbnails (Done 2026-11-30, BUG-2027)
+
+**Ask.** "Just give the upload fields for both thumbnails vertical and horizontal."
+**Built.** `POST /api/videos/{id}/plans/{pid}/thumb-upload {aspect, image}` → `thumb_upload()`: the base64 picture cover-cut to the aspect and kept as the short's thumbnail; for a series episode it is the series' picture for that aspect (`series.own[aspect]`) and every episode gets it with "Ep n" stamped. Mini App: **⬆ Upload mine** in `thumbPanel`, two file fields in the series box (op `thumbupload`, 8 MB); desktop wizard step 2: "Or upload yours" per aspect. Size **S**.
+
+### ✅ SB-58 — The series picture from Nishad's own image (Done 2026-11-30, BUG-2026)
+
+**Ask.** "I'll make the thumbnail and upload, you add the title and episode titles."
+**Built.** A photo sent to the bot as a reply to the series question is downloaded (`PHOTO_DIR/series-<id>.jpg`) and posted to `POST /api/runs/{id}/series/{sid}/picture {path}`; `series_picture()` keeps it as the series base (`report.series.picture`) and, once the title is known, `series_title()` uses `compose_series_base()` — the image cover-cut to 9:16 and 16:9, the title drawn across the top in NotoSansMalayalam-Bold over a soft dark band with a shadow — then `stamp_episode()` per episode. No Gemini call. Size **S**.
+
+### ✅ SB-57 — A series: one title, one thumbnail design, Ep 1…N (Done 2026-11-30, BUG-2024)
+
+**Ask.** "The last batch is 16 points in 4 videos. There will be one thumbnail with a single title with Ep1, Ep2, Ep3, Ep4 in the thumbnail and title. So pose the challenge to make the thumbnail and title."
+**Built.** `debunk()` tags every chunk's plan with `report.series {id, n, of, title}` when a pick makes more than one short, and posts `slidebook-series` (with three Gemini-suggested titles) to the chat; the Mini App's queued screen asks at once (`seriesTitleBox`, ops `series` / `seriestitles` / `seriestitle`); the bot's question carries the suggestions as buttons (`sbse:`) and takes a typed reply (`handleSeriesReply`). `series_title()` sets every episode's package title to `<title> — Ep n`, draws ONE picture per aspect with the title on episode 1 (`wizard_thumbs`, two Gemini calls for the whole series) and gives every episode that picture with "Ep n" stamped on by `stamp_episode()` (PIL: a dark rounded badge, bottom-right, NotoSansMalayalam-Bold) — Nishad: "a single image, vertical and horizontal, with only the episode number overlaid; separate thumbnails are expensive and useless"; `_short_thumbs` leaves a series episode alone until the title exists. `POST /api/runs/{id}/series {planIds}` joins existing shorts into a series (used for the first 16-point batch, S28–S31). Also `shorts.requeue_interrupted_plans()` at startup: a short left mid-stage by a restart goes back to waiting instead of hanging. Size **M**.
+
 ### ✅ SB-56 — Any number of points, in shorts of five (Done 2026-11-30, BUG-2023)
 
 **Ask.** "I am allowed only 5 analytics. I should be allowed to add any number. The shorts should be made into multiple shorts of 5 analytics each. Follow all other rules."

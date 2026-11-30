@@ -724,8 +724,16 @@ def debunk(run_id, chat_id=None, lang=None, count=None, ids=None, blur=None, thu
     # Any number of points: they become as many shorts as it takes, MAX_CLIPS to a short, in the order they happen
     # (Nishad, 2026-11-30: "I should be allowed to add any number; multiple shorts of 5 each"). Each short is its own
     # plan through the same stages — narrations first, thumbnails, the closing line, delivery to the chat.
-    for part in chunks_of(ids, MAX_CLIPS):
+    parts = chunks_of(ids, MAX_CLIPS)
+    # Several shorts from one pick are a SERIES: one title and one thumbnail design with Ep 1, Ep 2… on each (Nishad,
+    # 2026-11-30). The title is asked after the pick (series_title); until it is given no thumbnail is drawn.
+    series_id = f'{run_id}-{int(time.time())}' if len(parts) > 1 else ''
+    for k, part in enumerate(parts, 1):
         v, plan, _ = make(run_id, '+'.join(part), force=True, lang=lang)
+        if series_id:
+            shorts.save_plan(v['id'], plan['id'], report={**shorts.get_plan(db.get_video(v['id']), plan['id'])['report'],
+                                                         'series': {'id': series_id, 'n': k, 'of': len(parts), 'title': ''}})
+            plan = shorts.get_plan(db.get_video(v['id']), plan['id'])
         # `thumbs`: the thumbnails to draw before the voice (each two Gemini calls), sent to the chat and, for the
         # vertical one, used as the short's cover — the one-click debunk's options (BUG-2004).
         if chat_id or thumbs:
@@ -734,7 +742,283 @@ def debunk(run_id, chat_id=None, lang=None, count=None, ids=None, blur=None, thu
             shorts.save_plan(v['id'], plan['id'], blur=bool(blur))
         made.append({'videoId': v['id'], 'planId': plan['id'], 'count': len(part), 'ids': part, 'lang': lang,
                      'headlines': [_clean(by[x].get('headline')) for x in part]})
-    return {**made[0], 'shorts': made, 'videos': len(made), 'total': len(ids)}
+    if series_id and chat_id:
+        # The chat is asked for the series' one title (three suggestions as buttons, or a typed reply); the Mini App asks
+        # too when the pick came from it — whichever answers first titles the episodes.
+        try:
+            sug = series_titles(run_id, series_id).get('suggestions') or []
+        except Exception as e:
+            log.info('series title suggestions failed: %s', e)
+            sug = []
+        import relay
+        relay.post_sync({'type': 'slidebook-series', 'chatId': int(chat_id), 'runId': int(run_id), 'seriesId': series_id, 'of': len(parts), 'suggestions': sug})
+    return {**made[0], 'shorts': made, 'videos': len(made), 'total': len(ids),
+            **({'series': {'id': series_id, 'of': len(parts), 'runId': int(run_id)}} if series_id else {})}
+
+
+# ── a series: one title, one thumbnail design, Ep 1…N ────────────────────────────────────────────────────────────────
+
+def _series_plans(run_id, series_id):
+    out = []
+    for v in db.list_videos():
+        for p in v.get('plans') or []:
+            r = p.get('report') or {}
+            if r.get('runId') == int(run_id) and (r.get('series') or {}).get('id') == series_id:
+                out.append((v, p))
+    return sorted(out, key=lambda vp: vp[1]['report']['series']['n'])
+
+
+def ep_title(title, n):
+    return f'{title} — Ep {n}'
+
+
+def series_state(run_id, series_id):
+    eps = _series_plans(run_id, series_id)
+    if not eps:
+        raise ReportShortError('No such series.')
+    first = eps[0][1]['report']['series']
+    return {'id': series_id, 'runId': int(run_id), 'of': first['of'], 'title': first.get('title') or '', 'suggestions': first.get('suggestions') or [],
+            'episodes': [{'n': p['report']['series']['n'], 'sid': p['report'].get('sid'), 'videoId': v['id'], 'planId': p['id'],
+                          'points': len(p['report'].get('itemIds') or []), 'state': (p.get('queue') or {}).get('state') or ('done' if p.get('renders') else ''),
+                          'title': (p['report'].get('package') or {}).get('title') or '',
+                          'thumbs': thumb_brief(run_id, p['report']['itemId'], p['report'].get('lang') or p['report'].get('language'))} for v, p in eps]}
+
+
+def series_titles(run_id, series_id):
+    """Three series titles from every point of every episode (one Gemini call), in the report's language."""
+    eps = _series_plans(run_id, series_id)
+    if not eps:
+        raise ReportShortError('No such series.')
+    lang = eps[0][1]['report'].get('lang') or eps[0][1]['report'].get('language') or 'English'
+    heads = []
+    for v, p in eps:
+        for x in p['report'].get('itemIds') or []:
+            heads.append(_clean(report_item(run_id, x)[2].get('headline')))
+    run = db.get_run(int(run_id))
+    rep = json.loads(run['result']) if run else {}
+    raw = shorts._ask(f'A fact-checking channel (Kaipps Cafe, Nishad Kaippally) is releasing {len(eps)} Shorts, Ep 1 to Ep {len(eps)}, debunking one '
+                      f'video: "{rep.get("title") or ""}". Write THREE series titles in {lang} (for Malayalam, the way Kerala viewers talk; English '
+                      'names and technical terms in English letters), at most 6 words each, sharp and mocking of the claim, no episode number '
+                      '(it is added), no quotes, no emoji. They will be printed on the thumbnails. The points of the series:\n- '
+                      + '\n- '.join(h for h in heads if h) + '\nRespond ONLY with JSON {"titles":["...","...","..."]}.', 0.7)
+    titles = [' '.join(str(t).split()) for t in (raw.get('titles') or []) if str(t).strip()][:3]
+    if not titles:
+        raise ReportShortError('Gemini wrote no titles.')
+    v, p = eps[0]
+    r = shorts.get_plan(db.get_video(v['id']), p['id'])['report']
+    shorts.save_plan(v['id'], p['id'], report={**r, 'series': {**r['series'], 'suggestions': titles}})
+    return series_state(run_id, series_id)
+
+
+def make_series(run_id, plan_ids):
+    """Existing shorts of one report joined into a series, Ep 1… in the order given (a batch made before series existed)."""
+    series_id = f'{run_id}-{int(time.time())}'
+    plans = []
+    for v in db.list_videos():
+        for p in v.get('plans') or []:
+            if p['id'] in plan_ids and (p.get('report') or {}).get('runId') == int(run_id):
+                plans.append((v, p))
+    plans.sort(key=lambda vp: plan_ids.index(vp[1]['id']))
+    if len(plans) < 2:
+        raise ReportShortError('A series needs at least two shorts of the same report.')
+    for k, (v, p) in enumerate(plans, 1):
+        r = shorts.get_plan(db.get_video(v['id']), p['id'])['report']
+        shorts.save_plan(v['id'], p['id'], report={**r, 'series': {'id': series_id, 'n': k, 'of': len(plans), 'title': ''}})
+    return series_state(run_id, series_id)
+
+
+def stamp_episode(src, n, aspect):
+    """The series picture with "Ep n" stamped on it by code (PIL), bottom-right, in a dark rounded badge — no model
+    call. → the new file under media/thumbs."""
+    from PIL import Image, ImageDraw, ImageFont
+    im = Image.open(src).convert('RGB')
+    w, h = im.size
+    size = int(h * 0.055) if aspect == '9:16' else int(h * 0.085)
+    try:
+        font = ImageFont.truetype(str(paths.FONTS / f'{HEAD_FONT}.ttf'), size)
+    except OSError:
+        font = ImageFont.load_default()
+    text = f'Ep {n}'
+    d = ImageDraw.Draw(im, 'RGBA')
+    x0, y0, x1, y1 = d.textbbox((0, 0), text, font=font)
+    tw, th = x1 - x0, y1 - y0
+    pad = int(size * 0.45)
+    m = int(h * 0.03)
+    box = [w - m - tw - 2 * pad, h - m - th - 2 * pad, w - m, h - m]
+    d.rounded_rectangle(box, radius=int(size * 0.35), fill=(0, 0, 0, 190), outline=(255, 210, 31, 255), width=max(2, size // 18))
+    d.text((box[0] + pad - x0, box[1] + pad - y0), text, font=font, fill=(255, 255, 255, 255))
+    THUMBS.mkdir(parents=True, exist_ok=True)
+    out = THUMBS / f'{Path(src).stem}-ep{n}.jpg'
+    im.save(out, 'JPEG', quality=92)
+    return out
+
+
+def series_picture(run_id, series_id, path, chat_id=None):
+    """Nishad's own picture for the series (sent to the bot as a reply to the series question): kept as the series base;
+    when the title is known the episodes are composed from it at once, else they wait for the title."""
+    from PIL import Image
+    src = Path(path)
+    if not src.is_file():
+        raise ReportShortError('That picture is not on disk.')
+    eps = _series_plans(run_id, series_id)
+    if not eps:
+        raise ReportShortError('No such series.')
+    THUMBS.mkdir(parents=True, exist_ok=True)
+    base = THUMBS / f'series-{series_id}-base.jpg'
+    Image.open(src).convert('RGB').save(base, 'JPEG', quality=95)
+    for v, p in eps:
+        r = shorts.get_plan(db.get_video(v['id']), p['id'])['report']
+        shorts.save_plan(v['id'], p['id'], report={**r, 'series': {**r['series'], 'picture': f'/media/thumbs/{base.name}'}})
+    st = series_state(run_id, series_id)
+    if st.get('title'):
+        return series_title(run_id, series_id, st['title'], chat_id)
+    return st
+
+
+def thumb_upload(vid, pid, aspect, data, chat_id=None):
+    """Nishad's own picture as the short's thumbnail for `aspect` (a base64 image from the app or the desktop), cut to
+    the aspect without distortion. For a series episode it is the series' picture for that aspect: every episode gets
+    it with "Ep n" stamped on. No model call. → the short's wizard state."""
+    import base64
+    from PIL import Image
+    aspect = _aspect(aspect)
+    raw = str(data or '')
+    if ',' in raw[:80] and raw[:5] == 'data:':
+        raw = raw.split(',', 1)[1]
+    try:
+        blob = base64.b64decode(raw)
+        im = Image.open(io.BytesIO(blob)).convert('RGB')
+    except Exception:
+        raise ReportShortError('That is not an image file.')
+    w, h = (1080, 1920) if aspect == '9:16' else (1920, 1080)
+    im = _cover(im, w, h)
+    THUMBS.mkdir(parents=True, exist_ok=True)
+    p = shorts.get_plan(db.get_video(vid), pid)
+    r = p.get('report') or {}
+    lang = r.get('lang') or r.get('language')
+    ser = r.get('series') or {}
+    base = THUMBS / f'own-{ser.get("id") or pid}-{"v" if aspect == "9:16" else "h"}-{int(time.time())}.jpg'
+    im.save(base, 'JPEG', quality=94)
+    if ser.get('id'):
+        title = ser.get('title') or ''
+        for v2, p2 in _series_plans(r['runId'], ser['id']):
+            r2 = shorts.get_plan(db.get_video(v2['id']), p2['id'])['report']
+            n = r2['series']['n']
+            out = stamp_episode(base, n, aspect)
+            save_thumb(r2['runId'], r2['itemId'], lang, aspect, url=f'/media/thumbs/{out.name}', title=f'{title} Ep {n}'.strip(), prompt='own picture')
+            shorts.save_plan(v2['id'], p2['id'], report={**r2, 'series': {**r2['series'], 'own': {**(r2['series'].get('own') or {}), aspect: f'/media/thumbs/{base.name}'}},
+                                                          ('thumb' if aspect == '9:16' else 'thumbH'): f'/media/thumbs/{out.name}'})
+            if chat_id:
+                send_thumb(r2['runId'], r2['itemId'], lang, aspect, chat_id)
+    else:
+        save_thumb(r['runId'], r['itemId'], lang, aspect, url=f'/media/thumbs/{base.name}', title=(r.get('package') or {}).get('title') or '', prompt='own picture')
+        shorts.save_plan(vid, pid, report={**r, ('thumb' if aspect == '9:16' else 'thumbH'): f'/media/thumbs/{base.name}'})
+        if chat_id:
+            send_thumb(r['runId'], r['itemId'], lang, aspect, chat_id)
+    return wizard_state(vid, pid)
+
+
+def _cover(im, w, h):
+    """The picture cut to w×h without distortion: scaled to cover, then centred."""
+    from PIL import Image
+    sw, sh = im.size
+    k = max(w / sw, h / sh)
+    im = im.resize((max(w, round(sw * k)), max(h, round(sh * k))), Image.LANCZOS)
+    x, y = (im.size[0] - w) // 2, (im.size[1] - h) // 2
+    return im.crop((x, y, x + w, y + h))
+
+
+def compose_series_base(picture, title, aspect):
+    """Nishad's picture, cut to the aspect, with the series title drawn across the top the way the drawn thumbnails
+    carry theirs: bold, big, white with a dark shadow, wrapped to the width. → the file under media/thumbs."""
+    from PIL import Image, ImageDraw, ImageFont
+    w, h = (1080, 1920) if aspect == '9:16' else (1920, 1080)
+    im = _cover(Image.open(picture).convert('RGB'), w, h)
+    size = int(w * 0.085) if aspect == '9:16' else int(h * 0.095)
+    font_file = paths.FONTS / f'{HEAD_FONT}.ttf'
+    try:
+        font = ImageFont.truetype(str(font_file), size)
+    except OSError:
+        font = ImageFont.load_default()
+    width = int(w * 0.88)
+    lines = [' '.join(x for _, x in ln) for ln in _wrap(title.split(), HEAD_FONT, size, width)] or [title]
+    d = ImageDraw.Draw(im, 'RGBA')
+    lh = int(size * 1.25)
+    top = int(h * 0.06)
+    # a soft dark band behind the words so they read on any picture
+    band_h = lh * len(lines) + int(size * 0.9)
+    band = Image.new('RGBA', (w, band_h), (0, 0, 0, 0))
+    bd = ImageDraw.Draw(band)
+    for i in range(band_h):
+        a = int(150 * (1 - abs((i - band_h / 2) / (band_h / 2)) ** 2))
+        bd.line([(0, i), (w, i)], fill=(0, 0, 0, a))
+    im.paste(band, (0, max(0, top - int(size * 0.45))), band)
+    d = ImageDraw.Draw(im, 'RGBA')
+    y = top
+    for ln in lines:
+        x0, y0, x1, y1 = d.textbbox((0, 0), ln, font=font)
+        x = (w - (x1 - x0)) // 2 - x0
+        for dx, dy in ((3, 3), (-2, 2), (2, -2), (0, 4)):
+            d.text((x + dx, y + dy - y0), ln, font=font, fill=(0, 0, 0, 200))
+        d.text((x, y - y0), ln, font=font, fill=(255, 255, 255, 255))
+        y += lh
+    THUMBS.mkdir(parents=True, exist_ok=True)
+    out = THUMBS / f'{Path(picture).stem}-{"v" if aspect == "9:16" else "h"}-{int(time.time())}.jpg'
+    im.save(out, 'JPEG', quality=92)
+    return out
+
+
+def series_title(run_id, series_id, title, chat_id=None):
+    """The one title of the series: ONE picture per aspect is drawn with the title (two Gemini image calls for the whole
+    series, on episode 1), and every episode gets that picture with "Ep n" stamped on by code — Nishad, 2026-11-30:
+    "a single image, vertical and horizontal, with only the episode number overlaid; separate thumbnails are expensive
+    and useless". Every episode is titled "<title> — Ep n"; the chat gets each picture with the ✏️ button."""
+    title = ' '.join(str(title or '').split())
+    if not title:
+        raise ReportShortError('Give the series a title first.')
+    eps = _series_plans(run_id, series_id)
+    if not eps:
+        raise ReportShortError('No such series.')
+    for v, p in eps:
+        r = shorts.get_plan(db.get_video(v['id']), p['id'])['report']
+        n = r['series']['n']
+        shorts.save_plan(v['id'], p['id'], report={**r, 'series': {**r['series'], 'title': title},
+                                                    'package': {**(r.get('package') or {}), 'title': ep_title(title, n), 'titles': [ep_title(title, n)]}})
+    v1, p1 = eps[0]
+    r1 = shorts.get_plan(db.get_video(v1['id']), p1['id'])['report']
+    lang = r1.get('lang') or r1.get('language')
+    own_each = {a: _media(((r1.get('series') or {}).get('own') or {}).get(a) or '') for a in ASPECTS}
+    own = _media((r1.get('series') or {}).get('picture') or '')
+    if all(own_each[a] and own_each[a].exists() for a in ASPECTS):
+        base = own_each   # uploaded per aspect in the app: used as they are, only "Ep n" goes on
+    elif own and own.exists():
+        # Nishad's own picture: cut to both aspects with the title drawn on by code — no Gemini at all.
+        base = {a: compose_series_base(own, title, a) for a in ASPECTS}
+        for a in ASPECTS:
+            save_thumb(run_id, r1['itemId'], lang, a, url=f'/media/thumbs/{base[a].name}', title=title, prompt=f"Nishad's picture, title '{title}'")
+    else:
+        # The series picture, drawn once per aspect on episode 1 (its own entry then holds the base; stamped copies follow).
+        wizard_thumbs(v1['id'], p1['id'], title, None, keep_title=ep_title(title, 1))
+        base = {a: _media(thumb_brief(run_id, r1['itemId'], lang)[a]['url']) for a in ASPECTS}
+    for v, p in eps:
+        r = shorts.get_plan(db.get_video(v['id']), p['id'])['report']
+        n = r['series']['n']
+        for aspect in ASPECTS:
+            if not base[aspect] or not base[aspect].exists():
+                continue
+            try:
+                out = stamp_episode(base[aspect], n, aspect)
+            except Exception as e:
+                log.warning('series %s ep %s %s stamp failed: %s', series_id, n, aspect, e)
+                continue
+            st1 = thumb_state(run_id, r1['itemId'], lang, aspect)
+            save_thumb(run_id, r['itemId'], lang, aspect, url=f'/media/thumbs/{out.name}', title=f'{title} Ep {n}',
+                       prompt=st1.get('prompt') or '', picks=st1.get('picks') or None)
+            cur = shorts.get_plan(db.get_video(v['id']), p['id'])['report']
+            shorts.save_plan(v['id'], p['id'], report={**cur, ('thumb' if aspect == '9:16' else 'thumbH'): f'/media/thumbs/{out.name}'})
+            if chat_id:
+                send_thumb(run_id, r['itemId'], lang, aspect, chat_id)
+    return series_state(run_id, series_id)
 
 
 def chunks_of(items, size):
@@ -815,6 +1099,7 @@ def status(run_id):
                             'state': (p.get('queue') or {}).get('state') or ('done' if rr else ''),
                             'error': (p.get('queue') or {}).get('error') or '', 'url': rr['url'] if rr else '',
                             'thumbs': thumb_brief(r['runId'], r.get('itemId') or '+'.join(r.get('itemIds') or []), r.get('lang') or r.get('language')),
+                            'series': r.get('series') or None,
                             'youtube': {k: (r.get('publish') or {}).get(k) for k in ('state', 'videoId', 'error')},
                             'instagram': {k: (r.get('instagram') or {}).get(k) for k in ('state', 'permalink', 'error')}})
     return out
@@ -1006,7 +1291,10 @@ def _stage_voice(v, pid, progress):
     progress('Looking up the species it names')
     for vo in voices:
         vo['pics'] = species_pics(vo)
-    shorts.save_plan(v['id'], pid, report={**r, 'voice': voices[0], 'voices': voices, 'plug': PLUG_V})
+    # Re-read before saving: this stage runs for minutes, and a series title, a package or a thumbnail saved meanwhile
+    # must not be thrown away by a stale copy of the report (it happened to the series suggestions, 2026-12-01).
+    cur = shorts.get_plan(db.get_video(v['id']), pid)['report']
+    shorts.save_plan(v['id'], pid, report={**cur, 'voice': voices[0], 'voices': voices, 'plug': PLUG_V})
 
 
 def _cached(lst, rng):
@@ -1381,6 +1669,8 @@ def _short_thumbs(v, pid, progress):
     r = shorts.get_plan(v, pid).get('report') or {}
     d = r.get('debunk') or {}
     have = thumb_brief(r['runId'], r['itemId'], r.get('lang') or r.get('language'))
+    if r.get('series') and not (r['series'].get('title') or '').strip():
+        return   # a series episode: its thumbnails carry the series title and Ep n, drawn when the title is given
     for aspect in ASPECTS:
         if have[aspect]['url']:
             continue   # drawn already (the wizard, the app, an earlier run): a re-render never redraws a thumbnail
@@ -2405,16 +2695,17 @@ def wizard_state(vid, pid):
             'busy': busy, 'error': q.get('error') or '', 'youtube': r.get('publish') or {}, 'instagram': r.get('instagram') or {}}
 
 
-def wizard_thumbs(vid, pid, title, chat_id=None):
+def wizard_thumbs(vid, pid, title, chat_id=None, keep_title=None):
     """Both thumbnails drawn with the chosen title on them (two Gemini image calls; the prompts drafted first when
-    missing), recorded on the short, sent to the chat when one is given."""
+    missing), recorded on the short, sent to the chat when one is given. `keep_title`: the package title to record
+    when the words on the picture differ from it (a series episode: "Title Ep 2" on the picture, "Title — Ep 2" as the title)."""
     p = shorts.get_plan(db.get_video(vid), pid)
     r = p.get('report') or {}
     title = ' '.join(str(title or '').split())
     if not title:
         raise ReportShortError('Choose the title first.')
     lang = r.get('lang') or r.get('language')
-    _save_package(vid, pid, title=title)
+    _save_package(vid, pid, title=keep_title or title)
     for aspect in ASPECTS:
         st = retitle_thumb(r['runId'], r['itemId'], lang, aspect, title, chat_id)
         cur = shorts.get_plan(db.get_video(vid), pid).get('report') or {}

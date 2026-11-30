@@ -77,8 +77,14 @@ class ChannelPlug(unittest.TestCase):
         self.assertEqual(said, 'Support the channel Kaipps Cafe!')
         self.assertEqual(counts, [1, 1, 1, 2])
         said, shown, counts = tts.malayalam_spoken('Channel-നെ support ചെയ്യൂ — @kaippscafe!!')
-        self.assertTrue(said.endswith('Kaipps Cafe!'))
+        self.assertTrue(said.endswith('കൈപ്പ്സ് കഫെ!'), said)
         self.assertEqual(shown[-1], '@kaippscafe!!')
+        # PRIME DIRECTIVE: every form of the name in a Malayalam script is said കൈപ്പ്സ് കഫെ; the card shows what was written.
+        said, shown, counts = tts.malayalam_spoken('Kaipps Cafe പരിശോധിക്കുന്നു. KaippsCafe-യുടെ video.')
+        self.assertTrue(said.startswith('കൈപ്പ്സ് കഫെ പരിശോധിക്കുന്നു'), said)
+        self.assertIn('കൈപ്പ്സ് കഫെ', said.split('.')[1])
+        self.assertEqual(shown[:2], ['Kaipps', 'Cafe'])
+        self.assertEqual(counts[:2], [1, 1])
 
 
 class ToneTag(unittest.TestCase):

@@ -1094,6 +1094,62 @@ def _plan_run(req, rs):
     return v, p, r
 
 
+@routes.post('/api/runs/{id}/series')
+@_rs_bad
+async def series_make(req, rs):
+    """Existing shorts of this report joined into a series, Ep 1… in the order of `planIds`."""
+    body = await req.json()
+    return ok(await asyncio.to_thread(rs.make_series, req.match_info['id'], [int(x) for x in (body.get('planIds') or [])]))
+
+
+@routes.get('/api/runs/{id}/series/{sid}')
+@_rs_bad
+async def series_get(req, rs):
+    return ok(await asyncio.to_thread(rs.series_state, req.match_info['id'], req.match_info['sid']))
+
+
+@routes.post('/api/runs/{id}/series/{sid}/titles')
+@_rs_bad
+async def series_titles(req, rs):
+    """Three series titles suggested from every episode's points (one Gemini call)."""
+    return ok(await asyncio.to_thread(rs.series_titles, req.match_info['id'], req.match_info['sid']))
+
+
+@routes.post('/api/runs/{id}/series/{sid}/title')
+@_rs_bad
+async def series_title(req, rs):
+    """The series' one title: every episode titled "<title> — Ep n", both thumbnails per episode drawn with "<title> Ep n"
+    (sent to `chatId` with the ✏️ button)."""
+    body = await req.json()
+    out = await asyncio.to_thread(rs.series_title, req.match_info['id'], req.match_info['sid'], body.get('title'), body.get('chatId'))
+    for ep in out['episodes']:
+        await videos.publish(ep['videoId'])
+    return ok(out)
+
+
+@routes.post('/api/runs/{id}/series/{sid}/picture')
+@_rs_bad
+async def series_picture(req, rs):
+    """Nishad's own picture for the series (a file path the bot downloaded): the title and "Ep n" are drawn on by code."""
+    body = await req.json()
+    out = await asyncio.to_thread(rs.series_picture, req.match_info['id'], req.match_info['sid'], body.get('path'), body.get('chatId'))
+    for ep in out.get('episodes') or []:
+        await videos.publish(ep['videoId'])
+    return ok(out)
+
+
+@routes.post('/api/videos/{id}/plans/{pid}/thumb-upload')
+@_rs_bad
+async def plan_thumb_upload(req, rs):
+    """Nishad's own thumbnail for one aspect, as a base64 image (`image`): cut to the aspect, kept as the short's (or
+    the series') picture — "Ep n" stamped for a series. No model call."""
+    body = await req.json()
+    out = await asyncio.to_thread(rs.thumb_upload, int(req.match_info['id']), int(req.match_info['pid']),
+                                  body.get('aspect') or '9:16', body.get('image'), body.get('chatId'))
+    await videos.publish(int(req.match_info['id']))
+    return ok(out)
+
+
 @routes.get('/api/videos/{id}/plans/{pid}/wizard')
 @_rs_bad
 async def plan_wizard(req, rs):
@@ -1996,6 +2052,7 @@ def make_app():
 
     async def on_start(app):
         db.requeue_interrupted()
+        shorts.requeue_interrupted_plans()
         removed = core.gc_media()
         if removed:
             log.info('removed %d unreferenced images', removed)
