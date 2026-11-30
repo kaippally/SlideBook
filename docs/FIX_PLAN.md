@@ -375,6 +375,36 @@ Size **S**.
 **Built.** StudioMate `upload/instagram.ts` (the Professional account behind the connected Page, `instagram_business_account`; REELS container with `upload_type=resumable`, the binary to the rupload URI, a poll of `status_code` until FINISHED, `media_publish`, the permalink), `routes/slidebookInstagram.ts` (`/api/slidebook/instagram/status|upload|upload/:id`; refuses without `confirmed: true`; same file roots as YouTube), scopes `instagram_basic` + `instagram_content_publish` added to `facebookAuth.SCOPES`. SlideBook `report_shorts.publish_instagram` / `instagram_status` (`report.instagram`), routes `POST|GET /api/videos/{id}/plans/{pid}/instagram`, the panel's **Instagram Reels** row with `askConfirm`, the Mini App's **📸 Post to Instagram (PUBLIC)** button with Telegram's confirm, `status()` lists `instagram`.
 **Still needed from Nishad before it can work.** (1) The Instagram account made Professional and linked to the Kaipps Cafe Page; (2) the two Instagram permissions added to the Meta app's Facebook Login configuration (`FB_CONFIG_ID`); (3) one Facebook re-sign-in in StudioMate's Upload tab. Until then `/status` answers with the exact missing piece. **Unverified against Instagram.** Size **M**.
 
+### ✅ SB-65 — Wider privacy blur, music removal, modern Malayalam (Done 2026-12-01, BUG-2038, BUG-2039)
+
+**Ask.** "Along with phone numbers blur any brand name, addresses, social media handles from the original clip; remove the background music if you can." · "The Malayalam should be modern, as contemporary Malayalees use it — not സജീവ ഘടകം but ഔഷധഗുണമുള്ള രാസവസ്തു."
+**Built.** `privacy.sensitive()`: phone, `@handle`, URL/domain, e-mail, PIN code, address words, the `blurWords` setting (Settings → Privacy, one per line) and `blurAllText`; OCR boxes go through it. `privacy.strip_music()`: Demucs (`demucs` exe or `python -m demucs`, two stems) on the cut clip, vocals muxed back; `report_shorts.render` → `clean(s0, sd)` cached module `voc-…` after the blur, short default `stripMusic` (on; Reports panel → Look), a missing Demucs logs and falls back to the clip. `reasoning.MALAYALAM_RULES` + `shorts.MODERN_ML` carry the modern-Malayalam rule; the example pair is the first usage row. Test `OnScreenText`. Size **M**.
+
+### ✅ SB-64 — The usage dictionary and in-place editing on the report page (Done 2026-12-01, BUG-2036, BUG-2037)
+
+**Ask.** "I need to add words to a usage dictionary, so you avoid those words and use the words I use — not സങ്കീർണതകളും but complications. How do I train Gemini?" · "Add the edit text button here as well."
+**Built.** `app/usage.py`: Settings `usage` = `[{avoid, use, note}]`; `prompt_block()` rides on every `shorts._ask` prompt that mentions Malayalam and on `reasoning.language_rules('Malayalam')` (Claude's reports); `apply()` replaces exact whole words in scripts as they are saved (`_save`) and `apply_report()` in a Malayalam report before it is stored. Settings → Usage — my words. Report page: **✎ Edit text** per point (contenteditable headline + text, Save → `PUT /api/runs/{id}/items/{iid}/text` → `save_item_text`, derived scripts dropped). Test `UsageDictionary`. Size **S**.
+
+### ✅ SB-63 — Own pronunciation table and closing line in Settings (Done 2026-12-01, BUG-2035)
+
+**Ask.** "Where do I enter additional text for voice over that will not appear in the PDF/HTML report but for the narration? For example special instructions to ElevenLabs for pronunciation etc. and outro Like, Share and Subscribe."
+**Built.** Settings `pronounce` = `{Malayalam|English|Both: {written: said}}`, applied first by `tts.pronounce()` (`user_pronounce`, whole word, case-insensitive, longest first); Settings `plug` = the closing line per language, read by `report_shorts.plug_line()` in `voice()`. `GET/PUT /api/settings` carry `plug`, `plugDefault`, `pronounce`; Settings → Voice shows the two closing-line fields with Reset and the pronunciation rows (language, written → said, ＋ / ✕). Test `OwnPronunciation`. Size **S**.
+
+### ✅ SB-62 — Pictures in a popup; "Hear this point" on the report page (Done 2026-12-01, BUG-2034)
+
+**Ask.** "Clicking on the images from Assets should open in a different tab or on a common popup window." · "From the report itself I should be able to render a single analytical and test the audio quality, instead of rendering the entire project."
+**Built.** `AssetsPanel`: every picture opens a `Lightbox` (`Dialog`) with **Open in a tab** through `openExternal` (the server opens it; a popup's own `target=_blank` is swallowed by Edge, BUG-2010); file rows and report titles open the same way. `report_html`: in screen mode every point gets **🎙 Hear this point** → `POST /api/runs/{id}/items/{iid}/voice {lang}` (the page carries `data-lang`), the one narration played in place with the voice name, length and the words as spoken; the file is the same one the short uses later. Size **S**.
+
+### ✅ SB-61 — The report editor (Done 2026-12-01, BUG-2033)
+
+**Ask.** "Provide an edit interface to edit the report."
+**Built.** `report_shorts.report_editable(run)` / `save_report(run, edit)` + `GET`/`PUT /api/runs/{id}/report-edit` (`db.set_run_result`): the shown fields are replaced, everything else in the run's JSON (frames, images, cover) kept; a point whose headline or text changed loses its derived scripts unless hand-edited, so the next voice reads the new words. `ReportEditor.tsx` (a `Dialog`), opened by ✎ Edit beside each report in the Assets tab. Also BUG-2032 (an unknown voice never falls back to a random account voice) and a tolerant `drop_render` (a file open elsewhere no longer blocks a delete). Size **M**.
+
+### ✅ SB-60 — The Assets tab and the production number (Done 2026-12-01, BUG-2031)
+
+**Ask.** "Add a right-panel Assets tab: all generated assets for the current video — the sequential production id (in every description), reports, all thumbnail iterations, voice-overs, images, video clips (outro etc) and anything used for the final render."
+**Built.** `report_shorts.video_assets(vid)` → `GET /api/videos/{id}/assets`: production = the record id; reports from `db.list_runs(vkey, 'report')`; every `media/thumbs/r<run>-*.jpg` plus the plans' thumb/thumbH/series pictures; the voices and `narration-*.mp3`; frames, species pictures, the logo; source video, renders, Telegram copies, outro, music; subtitles, package text, modules. `make_thumb` no longer deletes the previous picture. `package_description` appends "Kaipps Cafe production #N · S<n> · Ep a/b". Web: `AssetsPanel` as the third right-panel tab in Shorts mode; each voice-over row opens its script (heading + body, from `script()`), editable — Save (`PUT …/script`), Re-voice (`POST …/voice`) — with the "as spoken" form (`tts.malayalam_spoken` / `english_spoken`) shown read-only (Nishad: "the text prepared for voice-over rendering should be editable in the Assets tab"). Also `narration_audio()` / `POST …/narration-audio` (BUG-2030). Size **M**.
+
 ### ✅ SB-59 — Upload fields for both thumbnails (Done 2026-11-30, BUG-2027)
 
 **Ask.** "Just give the upload fields for both thumbnails vertical and horizontal."
@@ -443,6 +473,11 @@ Size **S**.
 ### ✅ SB-46 — Books: Ctrl+click selection and one delete for all; "the video does not say" (Done 2026-11-30, BUG-2012)
 
 **Built.** `BooksPanel`: Ctrl/⌘+click toggles a book into an amber selection, a strip shows the count with **Delete N** and **Clear (esc)**, × on a selected book deletes the whole selection after one `Dialog` listing the titles; a plain click opens and clears. House rule (`reasoning.DEFAULT_HOUSE_RULES`) and the narration condense prompt: the subject is a video — "record" and "transcript" never appear, nothing is reported as not found or unclear; "the video does not say" or leave it out. Run 69 item 0.2 corrected by hand (the quote was കടലേം കപ്പലണ്ടിയും). Size **S**.
+
+### ✅ SB-46 — Find shorts retired from the Videos screen; debunk clips are the complete idea (Done 2026-12-01, BUG-2041)
+
+**Ask.** "Does Find shorts activate the same one-click debunk process or is this a redundant workflow?" — it was a second pipeline (transcript highlight reel, no fact-check, no narration) and dead weight beside Debunk, but its idea-span cut (setup → statement → where it lands, filler out) was better than the debunk's fixed window around a timestamp.
+**Built.** The Short builder's *Find shorts* button and its hint are gone; the panel edits debunk plans and the range-built ones. The only way to a short from the Videos screen is the report's **Debunk** (or **+ Add current range** by hand). `report_shorts.idea_keep()` asks Gemini for the complete idea around a point — the lines within `IDEA_REACH` (120 s) either side, never across a preview or ad stretch, kept at most `budget` seconds (the point's clip time minus the pads), the point's own lines always in; the answer is kept per record, point and budget (`idea:<rec>:<t>:<budget>`, `[]` for a rejected one). `idea_ranges()` turns the kept runs into clip ranges padded before the first and after the last only; `segments()` plays them as the point's own moments (each later piece labelled with its own time), falling back to `_span`'s fixed window when Gemini fails or overruns. `shorts.find` and the bot's *Mark shorts in SlideBook* path are unchanged. Test: `IdeaRanges` in `tests/test_pure.py`. Browser-unverified. Size **S**.
 
 ### ✅ SB-45 — ElevenLabs as the voice of the shorts (Done 2026-11-30, BUG-2011)
 

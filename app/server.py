@@ -655,6 +655,9 @@ async def _write_reports(r, request, base, languages, deliver=None):
                 break
             raise
         await asyncio.to_thread(reasoning.add_frames, r, rep['report'], db.new_id('r'))
+        if language == 'Malayalam':
+            import usage
+            rep['report'] = usage.apply_report(rep['report'])   # Nishad's words, enforced on exact matches (BUG-2036)
         run = db.add_run(r['vkey'], r['id'], 'report', request, rep['model'], json.dumps(rep['report'], ensure_ascii=False),
                          {**rep['usage'], 'cost': rep['cost'], 'language': language}, base_run=base['id'] if base else None)
         made.append({'runId': run['id'], 'version': run['version'], 'language': language, 'title': rep['report'].get('title', '')})
@@ -1150,6 +1153,53 @@ async def plan_thumb_upload(req, rs):
     return ok(out)
 
 
+@routes.put('/api/runs/{id}/items/{iid}/text')
+@_rs_bad
+async def report_item_text_put(req, rs):
+    """One point reworded in place (the report page's ✎ Edit, BUG-2037)."""
+    body = await req.json()
+    return ok(await asyncio.to_thread(rs.save_item_text, req.match_info['id'], req.match_info['iid'], body.get('headline'), body.get('text')))
+
+
+@routes.get('/api/runs/{id}/report-edit')
+@_rs_bad
+async def report_edit_get(req, rs):
+    return ok(await asyncio.to_thread(rs.report_editable, req.match_info['id']))
+
+
+@routes.put('/api/runs/{id}/report-edit')
+@_rs_bad
+async def report_edit_put(req, rs):
+    """The report edited by hand (BUG-2033): title, summary, conclusion, every point's headline/text/tag/speaker/time."""
+    body = await req.json()
+    return ok(await asyncio.to_thread(rs.save_report, req.match_info['id'], body))
+
+
+@routes.get('/api/videos/{id}/assets')
+@_rs_bad
+async def video_assets(req, rs):
+    """Everything made for this video — the Videos window's Assets tab (BUG-2031)."""
+    return ok(await asyncio.to_thread(rs.video_assets, int(req.match_info['id'])))
+
+
+@routes.post('/api/videos/{id}/plans/{pid}/narration-audio')
+@_rs_bad
+async def plan_narration_audio(req, rs):
+    """The short's narrations stitched into one mp3 for review; with `chatId` it goes to that chat as audio."""
+    body = (await req.json()) if req.can_read_body else {}
+    out = await asyncio.to_thread(rs.narration_audio, int(req.match_info['id']), int(req.match_info['pid']))
+    if body.get('chatId'):
+        import relay
+        p = shorts.get_plan(video_or_404(req), int(req.match_info['pid']))
+        r = p.get('report') or {}
+        ser = r.get('series') or {}
+        label = (f'Ep {ser["n"]}/{ser["of"]} · ' if ser else '') + (f'S{r.get("sid")} · ' if r.get('sid') else '') + (p.get('title') or '')
+        await relay.post({'type': 'slidebook-voice-file', 'chatId': int(body['chatId']), 'filePath': out['path'], 'title': f'Narration — {label}'[:64],
+                          'caption': (f'🎙 Narration for review — {label}' + chr(10) + f'{out["parts"]} parts, {out["dur"]:.0f} s:' + chr(10)
+                                      + chr(10).join(f'• {h}' for h in out['headings']))})
+    return ok({k: out[k] for k in ('url', 'dur', 'parts', 'headings')})
+
+
 @routes.get('/api/videos/{id}/plans/{pid}/wizard')
 @_rs_bad
 async def plan_wizard(req, rs):
@@ -1480,6 +1530,13 @@ async def settings_get(_):
     return ok({
         'hasGeminiKey': bool(analysis.gemini_key()),
         'hasElevenKey': bool(tts.eleven_key()),
+        # Nishad's own voice rules (BUG-2035): the closing line per language and the pronunciation table.
+        'plug': {k: (db.get_setting('plug') or {}).get(k) or v for k, v in rs_mod().PLUG.items()},
+        'plugDefault': dict(rs_mod().PLUG),
+        'pronounce': {k: dict(v) for k, v in (db.get_setting('pronounce') or {}).items()},
+        'usage': [dict(r) for r in (db.get_setting('usage') or []) if isinstance(r, dict)],
+        'blurWords': [w for w in (db.get_setting('blurWords') or []) if isinstance(w, str)],
+        'blurAllText': bool(db.get_setting('blurAllText')),
         'ttsProvider': tts.provider(),
         'elevenModel': tts.eleven_model(),
         'elevenModels': list(tts.ELEVEN_MODELS),
@@ -1501,6 +1558,21 @@ async def settings_put(req):
         db.set_setting('ttsProvider', body['ttsProvider'])
     if body.get('elevenModel') in tts.ELEVEN_MODELS:
         db.set_setting('elevenModel', body['elevenModel'])
+    if isinstance(body.get('plug'), dict):
+        db.set_setting('plug', {k: ' '.join(str(v).split())[:400] for k, v in body['plug'].items() if k in ('English', 'Malayalam')})
+    if isinstance(body.get('blurWords'), list):
+        db.set_setting('blurWords', [str(w).strip()[:80] for w in body['blurWords'] if str(w).strip()][:200])
+    if 'blurAllText' in body:
+        db.set_setting('blurAllText', bool(body['blurAllText']))
+    if isinstance(body.get('usage'), list):
+        db.set_setting('usage', [{'avoid': str(r.get('avoid') or '').strip()[:120], 'use': str(r.get('use') or '').strip()[:120], 'note': str(r.get('note') or '').strip()[:200]}
+                                 for r in body['usage'] if isinstance(r, dict) and str(r.get('avoid') or '').strip() and str(r.get('use') or '').strip()][:300])
+    if isinstance(body.get('pronounce'), dict):
+        table = {}
+        for lang, rows in body['pronounce'].items():
+            if lang in ('English', 'Malayalam', 'Both') and isinstance(rows, dict):
+                table[lang] = {str(k).strip()[:80]: str(v).strip()[:160] for k, v in rows.items() if str(k).strip() and str(v).strip()}
+        db.set_setting('pronounce', table)
     if 'critique' in body:
         db.set_setting('critique', body['critique'])
     if 'cardLook' in body:

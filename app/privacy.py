@@ -9,6 +9,7 @@ import shutil
 import subprocess
 from pathlib import Path
 
+import db
 import facetrack
 from paths import tool, run as paths_run
 
@@ -77,6 +78,35 @@ def _phone_like(text):
     return _digits(text) >= MIN_DIGITS and any(_digits(m.group(0)) >= MIN_DIGITS for m in PHONE.finditer(text))
 
 
+# What else on screen is pixelated (Nishad, 2026-12-01): social handles, links and e-mail, addresses, and the brand
+# names and other words listed in Settings → Privacy. "Blur every on-screen text" covers the rest.
+HANDLE = re.compile(r'(?<![\w.])@[A-Za-z0-9_.]{3,}')
+URL = re.compile(r'(?i)(?:https?://|www\.)\S+|\b[a-z0-9-]+\.(?:com|in|co|net|org|io|me|app|shop|store|site|online|info|tv|xyz)\b(?:/\S*)?')
+EMAIL = re.compile(r'(?i)\b[\w.+-]+@[\w-]+\.[a-z]{2,}\b')
+PIN = re.compile(r'(?<!\d)[1-9]\d{5}(?!\d)')
+ADDRESS = re.compile(r'(?i)\b(?:road|rd\.?|street|st\.|lane|nagar|junction|jn\.?|p\.?o\.?|post office|dist(?:rict)?\.?|pin(?:code)?|opp\.?|near|floor|building|bldg|tower|plaza|complex|colony|layout|avenue|kerala|ernakulam|kochi|thrissur|kozhikode|calicut|trivandrum|thiruvananthapuram|kollam|kottayam|palakkad|malappuram|kannur|alappuzha|pathanamthitta|wayanad|kasaragod|idukki)\b')
+
+
+def blur_words():
+    return [w for w in (db.get_setting('blurWords') or []) if isinstance(w, str) and w.strip()]
+
+
+def sensitive(text, words=None, everything=None):
+    """Is this piece of on-screen text to be pixelated? A phone number, a handle, a link or e-mail, an address line
+    (a PIN code or an address word), a listed word (brand, name), or any text at all when the setting says so."""
+    t = str(text or '')
+    if not t.strip():
+        return False
+    if everything is None:
+        everything = bool(db.get_setting('blurAllText'))
+    if everything:
+        return True
+    if _phone_like(t) or HANDLE.search(t) or URL.search(t) or EMAIL.search(t) or PIN.search(t) or ADDRESS.search(t):
+        return True
+    low = t.lower()
+    return any(w.lower() in low for w in (blur_words() if words is None else words))
+
+
 def number_boxes(frame):
     """Boxes (x, y, w, h in frame pixels) around every phone number the OCR reads in this frame."""
     import cv2
@@ -84,6 +114,7 @@ def number_boxes(frame):
     if kind == 'none':
         return []
     h, w = frame.shape[:2]
+    listed, everything = blur_words(), bool(db.get_setting('blurAllText'))
     scale = min(1.0, OCR_WIDTH / w)
     small = cv2.resize(frame, (int(w * scale), int(h * scale))) if scale < 1 else frame
     out = []
@@ -98,9 +129,9 @@ def number_boxes(frame):
                 lines.setdefault(key, []).append((txt, d['left'][i], d['top'][i], d['width'][i], d['height'][i]))
             for words in lines.values():
                 text = ' '.join(t for t, *_ in words)
-                if not _phone_like(text):
+                if not sensitive(text, listed, everything):
                     continue
-                digit_words = [b for b in words if _digits(b[0])] or words
+                digit_words = words if not _phone_like(text) else ([b for b in words if _digits(b[0])] or words)
                 x0 = min(b[1] for b in digit_words)
                 y0 = min(b[2] for b in digit_words)
                 x1 = max(b[1] + b[3] for b in digit_words)
@@ -109,7 +140,7 @@ def number_boxes(frame):
         else:
             result, _ = ocr(small)
             for box, text, _score in result or []:
-                if not _phone_like(str(text)):
+                if not sensitive(str(text), listed, everything):
                     continue
                 xs = [p[0] for p in box]
                 ys = [p[1] for p in box]
@@ -227,6 +258,47 @@ def blur_clip(src, start, dur, out, progress=None):
         part.unlink(missing_ok=True)
         raise RuntimeError('the blurred clip could not be written')
     part.replace(out)
+    return out
+
+
+# ── the original's background music ─────────────────────────────────────────────────────────────────────────────────
+# Demucs (the system Python's, the one BullTrack uses) splits the clip's audio into vocals and the rest; the vocals go
+# back onto the picture. CPU only: about real time for a short clip. Without Demucs the clip is left as it is.
+
+def demucs_cmd():
+    for cand in (['demucs'], ['python', '-m', 'demucs'], ['py', '-m', 'demucs']):
+        try:
+            r = subprocess.run([*cand, '--help'], capture_output=True, timeout=60, creationflags=NO_WINDOW)
+            if r.returncode == 0:
+                return cand
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+    return None
+
+
+def strip_music(src, out, progress=None):
+    """`out`: `src` with the music under the speech removed (Demucs two-stems vocals). Raises when Demucs is missing."""
+    import tempfile
+    cmd = demucs_cmd()
+    if not cmd:
+        raise RuntimeError('Demucs is not installed for the system Python (pip install demucs).')
+    out = Path(out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix='sb-demucs-') as td:
+        wav = Path(td) / 'clip.wav'
+        paths_run([tool('ffmpeg'), '-y', '-v', 'error', '-i', str(src), '-vn', '-ac', '2', '-ar', '44100', str(wav)], check=True, capture_output=True, creationflags=NO_WINDOW)
+        if progress:
+            progress('Removing the background music (Demucs)')
+        r = subprocess.run([*cmd, '--two-stems=vocals', '-o', td, str(wav)], capture_output=True, text=True, creationflags=NO_WINDOW)
+        if r.returncode:
+            raise RuntimeError(f'Demucs failed: {(r.stderr or r.stdout)[-300:]}')
+        vocals = next(Path(td).rglob('vocals.wav'), None)
+        if not vocals:
+            raise RuntimeError('Demucs wrote no vocals.wav')
+        part = Path(str(out) + '.part.mp4')
+        paths_run([tool('ffmpeg'), '-y', '-v', 'error', '-i', str(src), '-i', str(vocals), '-map', '0:v:0', '-map', '1:a:0', '-c:v', 'copy', '-c:a', 'aac', '-b:a', '192k', '-shortest', str(part)],
+                  check=True, capture_output=True, creationflags=NO_WINDOW)
+        part.replace(out)
     return out
 
 

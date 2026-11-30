@@ -48,10 +48,6 @@ export function ShortBuilder({ video, tr, plan, segs, total, time, onSelect, onP
     <aside className="min-h-0 flex flex-col border-l border-slate-800 bg-[#0e1218] text-[12px]">
       <div className="px-3 py-2 border-b border-slate-800 flex items-center gap-2">
         <h3 className="font-semibold">Short builder</h3>
-        <button disabled={busy || video.status !== 'ready'} onClick={() => act('shorts/find', 'Find shorts')}
-          className="ml-auto px-2.5 py-1 rounded text-[11px] font-semibold bg-fuchsia-600 hover:bg-fuchsia-500 text-white disabled:opacity-40">
-          {plans.length ? 'Find again' : 'Find shorts'}
-        </button>
       </div>
       <div className="px-3 py-1 text-[10px] text-slate-500 border-b border-slate-800 flex items-center gap-2">
         {video.transcribing ? <span className="text-sky-300 animate-pulse">{video.transcribing}…</span>
@@ -88,8 +84,8 @@ export function ShortBuilder({ video, tr, plan, segs, total, time, onSelect, onP
         ))}
         {!plans.length && (
           <p className="px-3 py-3 text-[11px] text-slate-500">
-            Find shorts reads the whole transcript and marks every complete idea that can be told in under 3 minutes on the timeline.
-            Or set a range and press <b>New short from range</b>.
+            Shorts are made from a fact-check report: open the video's report and press <b>Debunk</b>, and each point is cut here as the complete idea around it.
+            To cut one by hand, set a range on the timeline and press <b>+ Add current range</b>.
           </p>
         )}
       </div>

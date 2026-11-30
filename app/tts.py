@@ -343,11 +343,34 @@ def chemical_spoken(text):
     return _FORMULA_RE.sub(one, text)
 
 
+# Nishad's own pronunciation table (Settings → Voice, BUG-2035): {language: {written: said}} — whole words, case-
+# insensitive, longest first, applied BEFORE the built-in tables so his rule wins. 'Both' rows apply to either language.
+def user_pronounce(lang):
+    t = db.get_setting('pronounce') or {}
+    rows = {**(t.get('Both') or {}), **(t.get(lang) or {})}
+    return {str(k).strip().lower(): str(v) for k, v in rows.items() if str(k).strip()}
+
+
+def _user_sub(text, lang):
+    rows = user_pronounce(lang)
+    if not rows:
+        return text
+    rx = re.compile('|'.join(rf'(?<![\wഀ-ൿ]){re.escape(k)}(?![\wഀ-ൿ])' for k in sorted(rows, key=len, reverse=True)), re.I)
+    return rx.sub(lambda m: rows[m.group().lower()], text)
+
+
+_ML_SCRIPT = re.compile('[ഀ-ൿ]')
+
+
 def pronounce(text, lang='Malayalam'):
-    """The fixed pronunciations: the Malayalam table first (the channel's name as കൈപ്പ്സ് കഫെ), then the shared one."""
+    """The fixed pronunciations: Nishad's own table first, then the Malayalam table (the channel's name as കൈപ്പ്സ് കഫെ),
+    then the shared one."""
+    text = _user_sub(text, lang)
     if lang == 'Malayalam':
         text = _PRON_ML_RE.sub(lambda m: PRONOUNCE_ML[m.group().lower()], text)
-    return chemical_spoken(_PRON_RE.sub(lambda m: PRONOUNCE[m.group().lower()], text))
+        return chemical_spoken(_PRON_RE.sub(lambda m: PRONOUNCE[m.group().lower()], text))
+    # An English voice-over takes only the shared rules whose spoken form is not Malayalam script (ISRO stays ISRO).
+    return _PRON_RE.sub(lambda m: PRONOUNCE[m.group().lower()] if not _ML_SCRIPT.search(PRONOUNCE[m.group().lower()]) else m.group(), text)
 
 
 def malayalam_spoken(text):
@@ -526,7 +549,18 @@ def _speak_eleven(text, voice, pace, tone=''):
     vs = eleven_voices()
     if not vs:
         raise TTSError('The ElevenLabs account has no voices.')
-    v = next((x for x in vs if x['id'] == voice), None) or next((x for x in vs if x['name'].lower() == str(voice or '').lower()), None) or vs[0]
+    v = next((x for x in vs if x['id'] == voice), None) or next((x for x in vs if x['name'].strip().lower() == str(voice or '').strip().lower()), None)
+    if not v:
+        # NEVER a random voice (BUG-2032: a plan made under Gemini's 'Charon' fell through to the first account voice
+        # alphabetically — a female voice — on three narrations). The configured default is the only fallback.
+        d = db.get_setting('shortDefaults') or {}
+        for cand in (d.get('voiceMl'), d.get('voice')):
+            cid = resolve_voice(cand) if cand else None
+            if cid:
+                v = next(x for x in vs if x['id'] == cid)
+                break
+    if not v:
+        raise TTSError(f'The voice "{voice}" is not in the ElevenLabs account and no default voice resolves — pick one in Reports → AI voice.')
     pace = pace if pace in PACES else 'normal'
     model = eleven_model()
     VOICE_DIR.mkdir(parents=True, exist_ok=True)

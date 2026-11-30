@@ -14,6 +14,7 @@ import { useSoundFx, useSoundLengths } from '../lib/soundfx';
 import { ShortsShelf, inQueue, shelfItems } from './ShortsShelf';
 import { ShortsActivity } from './ShortsActivity';
 import { PackageWizard } from './PackageWizard';
+import { AssetsPanel } from './AssetsPanel';
 import { openWindow } from '../lib/windows';
 import { useVideos } from '../lib/videos';
 
@@ -218,7 +219,7 @@ export function VideoBrowser() {
   // The canvas always plays the latest render, even while a new one is being made; the log is a tab on the right.
   const shortUrl = shortItem?.render ? `${shortItem.render.url}?v=${shortItem.render.at}` : null;
   const shortBusy = !!shortItem && inQueue(shortItem.plan);
-  const [rightTab, setRightTab] = useState<'details' | 'log'>('log');
+  const [rightTab, setRightTab] = useState<'details' | 'log' | 'assets'>('log');
   useEffect(() => { setRightTab(!shortItem || shortBusy || !shortItem.render ? 'log' : 'details'); }, [shortItem?.plan.id, shortBusy]);
   const shortTitles = useMemo(() => Object.fromEntries(videos.flatMap(v => (v.plans || []).filter(p => p.report)
     .map(p => [`${v.id}:${p.id}`, `${p.report?.sid ? `S${p.report.sid} · ` : ''}${p.report?.package?.title || p.title}`]))), [videos]);
@@ -595,15 +596,16 @@ export function VideoBrowser() {
       {shortsMode && (
         <aside className="min-h-0 flex flex-col border-l border-slate-800 bg-[#0b0d12]">
           <div className="flex border-b border-slate-800 text-[12px]">
-            {(['details', 'log'] as const).map(t => (
+            {(['details', 'log', 'assets'] as const).map(t => (
               <button key={t} onClick={() => setRightTab(t)}
                 className={`flex-1 py-1.5 font-semibold ${rightTab === t ? 'text-amber-300 border-b-2 border-amber-400' : 'text-slate-400 hover:text-slate-200'}`}>
-                {t === 'details' ? 'Details' : <>Log{shortBusy && <span className="ml-1 text-sky-300 animate-pulse">●</span>}</>}
+                {t === 'details' ? 'Details' : t === 'assets' ? 'Assets' : <>Log{shortBusy && <span className="ml-1 text-sky-300 animate-pulse">●</span>}</>}
               </button>
             ))}
           </div>
           <div className="flex-1 min-h-0 relative overflow-auto">
-            {rightTab === 'log' ? <ShortsActivity item={shortItem} titles={shortTitles} compact />
+            {rightTab === 'assets' ? (shortItem ? <AssetsPanel key={shortItem.video.id} videoId={shortItem.video.id} /> : <p className="p-3 text-[11px] text-slate-500">Pick a short to see its video's assets.</p>)
+              : rightTab === 'log' ? <ShortsActivity item={shortItem} titles={shortTitles} compact />
               : shortItem?.render ? <PackageWizard key={shortItem.plan.id} videoId={shortItem.video.id} planId={shortItem.plan.id} runId={shortItem.plan.report!.runId} itemId={shortItem.plan.report!.itemId} />
               : <p className="p-3 text-[11px] text-slate-500">The title and description appear here once the short is rendered.</p>}
           </div>

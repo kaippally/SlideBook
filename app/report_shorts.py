@@ -39,7 +39,8 @@ shorts.LABELS.update({'voice': 'Making the voice-over', 'subtitles': 'Transcribi
 
 DEFAULTS = {'outro': 'violet', 'music': 'evening', 'musicGain': -20, 'duck': True, 'musicUnderOutro': False,
             'voice': 'Charon', 'voiceMl': '', 'pace': 'normal', 'tone': 'mocking', 'padBefore': 2.0, 'padAfter': 2.0,
-            'subSize': 62, 'subY': 0.75, 'highlight': '#FFD21F', 'track': True, 'fullRes': True, 'watermark': True}
+            'subSize': 62, 'subY': 0.75, 'highlight': '#FFD21F', 'track': True, 'fullRes': True, 'watermark': True,
+            'stripMusic': True}
 
 SEED = {
     'outros': [{'id': 'violet', 'name': 'Violet', 'path': str(SM_OUTROS / 'outro-2e138739ff7d.mp4')},
@@ -242,6 +243,9 @@ def script(run_id, iid, lang=None, make=False):
 
 
 def _save(run_id, run, iid, lang, sc):
+    import usage
+    if lang == 'Malayalam':
+        sc = {**sc, 'heading': usage.apply(sc.get('heading') or ''), 'body': usage.apply(sc.get('body') or '')}
     s = _scripts(run_id)
     s[_key(run, iid, lang)] = {k: sc[k] for k in ('heading', 'body', 'edited', 'latin') if k in sc}
     db.set_setting(f'rs:{run_id}', s)
@@ -293,9 +297,11 @@ def spoken(sc):
 def narrate(text, lang, opts):
     """→ {url, dur, words}: `text` read by the AI voice, one timed word per word of `text`. A Malayalam script is read
     by `voiceMl` when one is set and the provider has it (Nishad's own Malayalam clone, 2026-11-30), else by `voice`."""
-    voice = opts.get('voice')
-    if lang == 'Malayalam' and opts.get('voiceMl'):
-        voice = tts.resolve_voice(opts['voiceMl']) or voice
+    # The plan's stored voice, resolved against the provider's list; a name the provider does not know (a Gemini name
+    # on a plan made before ElevenLabs, BUG-2032) gives way to the CURRENT defaults — never to a random voice.
+    cur = defaults()
+    cands = ([opts.get('voiceMl'), cur.get('voiceMl')] if lang == 'Malayalam' else []) + [opts.get('voice'), cur.get('voice')]
+    voice = next((tts.resolve_voice(c) for c in cands if c and tts.resolve_voice(c)), None) or opts.get('voice')
     # The voice says lakh/crore numbers (Malayalam) and the fixed pronunciations (both: "@kaippscafe" is said "Kaipps
     # Cafe"); the card still shows the script's digits, English and handle.
     said, shown, counts = (tts.malayalam_spoken if lang == 'Malayalam' else tts.english_spoken)(text)
@@ -320,7 +326,7 @@ def voice(run_id, iid, opts=None, lang=None, closing=False, plug=False):
     if closing:
         text = f'{text} {CLOSING.get(sc["lang"], CLOSING["English"])}'
     if plug:
-        text = f'{text} {PLUG.get(sc["lang"], PLUG["English"])}'
+        text = f'{text} {plug_line(sc["lang"])}'
     v = narrate(text, sc['lang'], opts)
     return {**v, 'heading': sc['heading'], 'body': sc['body'], 'lang': sc['lang'], 'nHeading': len(sc['heading'].split())}
 
@@ -359,12 +365,81 @@ def video_for(run):
     return db.get_video(v['id']), rec
 
 
+def _line_at(lines, t):
+    return max((k for k, l in enumerate(lines) if l['t'] <= t + 0.5), default=None)
+
+
+IDEA_REACH = 120.0       # how far either side of a point Gemini may look for its setup and its landing
+
+
+def idea_keep(rec, it, t, te, budget, skips=()):
+    """The complete idea around a point, as ordered [from, to] runs of record-line indices: the question or setup that
+    leads into the statement, the statement itself, and the reply or reasoning where it lands, with digressions and
+    filler cut — at most `budget` seconds of speech. Gemini reads the lines within IDEA_REACH of the point, never
+    across a preview or ad stretch; the answer is kept per record, point and budget. None when it could not be had or
+    did not fit, and the caller cuts the fixed window instead (BUG-2041)."""
+    lines = rec.get('lines') or []
+    i0 = _line_at(lines, t)
+    if i0 is None:
+        return None
+    i1 = max(i0, (_line_at(lines, te) if te else i0) or i0)
+    key = f'idea:{rec["id"]}:{round(t, 1)}:{int(budget)}'
+    have = db.get_setting(key)
+    if have is not None:
+        return have or None
+    ends = shorts.ends_of(lines, rec.get('duration') or 0)
+    lo = next(k for k in range(i0 + 1) if lines[i0]['t'] - lines[k]['t'] <= IDEA_REACH)
+    hi = max(k for k in range(i1, len(lines)) if lines[k]['t'] - lines[i1]['t'] <= IDEA_REACH)
+    for a, b, _ in skips:
+        if b <= lines[i0]['t']:
+            lo = max(lo, next((k for k in range(lo, i0 + 1) if lines[k]['t'] > b), i0))
+        if a >= ends[i1]:
+            hi = min(hi, max((k for k in range(i1, hi + 1) if ends[k] < a), default=i1))
+    claim = ' '.join(x for x in (_clean(it.get('headline')), it.get('text')) if x)[:600]
+    try:
+        raw = shorts._ask(
+            'Below is a numbered stretch of a video transcript, one line per row: [line index] time (duration) text. A fact-check '
+            f'report picked out the statement on lines {i0}–{i1}: "{claim}". Choose the shortest "keep" list (ordered [from, to] '
+            f'line-index ranges between {lo} and {hi}) that makes it a COMPLETE idea for a viewer who has seen nothing else: the '
+            'question or setup that leads into it, the statement, and the reasoning or reply where the point lands. Never start on '
+            'a line that leans on something said before it (a dangling "so", "and", a pronoun with nothing to point to); never end '
+            'before the point lands. Cut digressions, repetition, false starts, filler and cross-talk, but never lines '
+            f'{i0}–{i1} and never a line the statement depends on. Lines stay in their original order. The (duration) of the kept '
+            f'lines MUST add up to at most {int(budget)} seconds — add them up before answering; when the whole idea cannot fit, '
+            'keep the statement and the lines it most depends on. Respond ONLY with JSON {"keep":[[a,b],...]}.\n\n'
+            + shorts._listing(lines, ends, lo, hi + 1), 0.2)
+        keep = shorts.norm_keep(raw.get('keep') or [], [lo, hi], len(lines))
+    except Exception as e:
+        log.info('idea span for record %s at %.1f failed: %s', rec['id'], t, e)
+        return None
+    keep = shorts.norm_keep(keep + [[i0, i1]], [lo, hi], len(lines))
+    length = shorts.edit(keep, lines, ends)[1]
+    if length > budget + 5 or len(keep) > MAX_CLIPS:
+        log.info('idea span for record %s at %.1f rejected: %.0f s in %d runs', rec['id'], t, length, len(keep))
+        db.set_setting(key, [])
+        return None
+    db.set_setting(key, keep)
+    return keep
+
+
+def idea_ranges(keep, lines, opts, duration):
+    """Kept line runs → [start, end] seconds each, padded before the first and after the last only, so the cuts
+    inside the idea stay tight."""
+    ends = shorts.ends_of(lines, duration or 0)
+    out = [[float(lines[a]['t']), float(ends[b])] for a, b in keep]
+    out[0][0] = max(0.0, out[0][0] - float(opts['padBefore']))
+    out[-1][1] += float(opts['padAfter'])
+    if duration:
+        out[-1][1] = min(out[-1][1], float(duration))
+    return [[round(a, 3), round(b, 3)] for a, b in out]
+
+
 def _span(t, te, rec, opts, duration):
     """A moment of the video with the padding either side. Without an end, it runs to the end of the record line it
     starts in, and on through the next lines until it has at least 4 s of speech (never more than 20 s)."""
     if te is None or te <= t:
         lines = rec.get('lines') or []
-        i = max((k for k, l in enumerate(lines) if l['t'] <= t + 0.5), default=None)
+        i = _line_at(lines, t)
         te = t + 6
         if i is not None:
             te = lines[i]['t'] + float(lines[i].get('d') or 4)
@@ -469,10 +544,17 @@ def segments(run, it, rec, opts, duration, max_time=MAX_CLIP_TIME):
     moved = _remap(t, rec, skips)
     if moved is not None and moved != t:
         te, t = (te - t + moved if te else None), moved
-    main = {'range': _span(t, te, rec, opts, duration), 'at': t, 'main': True}
+    # The point's own moment is the complete idea around it (setup → statement → where it lands), cut on the
+    # transcript's lines with the filler out; the fixed window only when Gemini could not fit one (BUG-2041).
+    keep = idea_keep(rec, it, t, te, max_time - float(opts['padBefore']) - float(opts['padAfter']), skips)
+    if keep:
+        mains = [{'range': r, 'at': t if k == 0 else r[0], 'main': True}
+                 for k, r in enumerate(idea_ranges(keep, rec.get('lines') or [], opts, duration))]
+    else:
+        mains = [{'range': _span(t, te, rec, opts, duration), 'at': t, 'main': True}]
     paired = _remap(_paired(run, it), rec, skips)
     quoted = [_remap(_secs(x), rec, skips) for x in report_html.INLINE_TIME.findall(f'{it.get("headline") or ""} {it.get("text") or ""}')]
-    moments = [main] + [{'range': _span(x, None, rec, opts, duration), 'at': x, 'main': x == paired}
+    moments = mains + [{'range': _span(x, None, rec, opts, duration), 'at': x, 'main': x == paired}
                         for x in dict.fromkeys(([paired] if paired is not None else []) + quoted)
                         if x is not None and (duration <= 0 or x < duration)]
     merged = []
@@ -1831,9 +1913,7 @@ def make_thumb(run_id, iid, lang=None, prompt=None, picks=None, aspect='9:16'):
                 THUMBS.mkdir(parents=True, exist_ok=True)
                 f = THUMBS / f'r{run_id}-{str(iid).replace(".", "_").replace("+", "-")[:40]}-{st["lang"][:2].lower()}{"-h" if aspect == "16:9" else ""}-{time.time_ns()}.jpg'
                 Image.open(io.BytesIO(data)).convert('RGB').save(f, 'JPEG', quality=92)
-                old = _media(st.get('url'))
-                if old and old.exists():
-                    old.unlink(missing_ok=True)
+                # Earlier iterations are kept: the Assets panel lists every thumbnail ever drawn for the video (BUG-2031).
                 return save_thumb(run_id, iid, st['lang'], aspect, url=f'/media/thumbs/{f.name}')
         except Exception as e:
             err = str(e)
@@ -2170,6 +2250,36 @@ def render(v, pid, progress):
             privacy.blur_clip(src, s0, sd, out, progress)
         return out
 
+    # The original's background music taken out of every clip (Nishad, 2026-12-01; `stripMusic`, on by default):
+    # Demucs keeps the voice, the picture is untouched. A clip is cut (and blurred first when asked) into a cached
+    # module; without Demucs the clip is used as it is and the log says so.
+    strip = bool(opts.get('stripMusic', True))
+
+    def clean(s0, sd):
+        base = blurred(s0, sd) if blur else None
+        out = MODULES / f'voc-{_fingerprint({"src": _stat(base or src), "range": None if base else [s0, sd], "v": 1})[:24]}.mp4'
+        if out.is_file() and out.stat().st_size:
+            return out
+        MODULES.mkdir(parents=True, exist_ok=True)
+        cut = base
+        if not cut:
+            cut = MODULES / f'cut-{_fingerprint({"src": _stat(src), "range": [s0, sd], "v": 1})[:24]}.mp4'
+            if not (cut.is_file() and cut.stat().st_size):
+                paths_run([tool('ffmpeg'), '-y', '-v', 'error', '-ss', f'{s0:.3f}', '-t', f'{sd:.3f}', '-i', str(src), '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '14',
+                           '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-b:a', '192k', str(cut)], check=True, capture_output=True, creationflags=NO_WINDOW)
+        try:
+            privacy.strip_music(cut, out, progress)
+        except Exception as e:
+            log.warning('music not removed from %s: %s', cut.name, e)
+            db.log_activity('stage', 'Remove music', vid=v['id'], pid=pid, ok=False, error=str(e)[:300])
+            return cut
+        return out
+
+    def clip_input(s0, sd):
+        if strip:
+            return ['-i', str(clean(s0, sd))]
+        return ['-i', str(blurred(s0, sd))] if blur else ['-ss', f'{s0:.3f}', '-t', f'{sd:.3f}', '-i', str(src)]
+
     if one_clip:
         seg_ass(work / 'union.ass', lines_of(segs_all[0]), union[0], union[1], opts, '')
     fp = _fingerprint({'src': _stat(src), 'groups': [[sg['range'] for sg in g['segments']] for g in groups], 'crop': [cw, ch], 'blur': blur, 'oneClip': union if one_clip else None,
@@ -2228,8 +2338,8 @@ def render(v, pid, progress):
                          f"format=yuv420p,ass=filename=union.ass:fontsdir=.:shaping=complex,"
                          f"fade=t=in:d={FADE:.3f},fade=t=out:st={max(0.0, ud - FADE):.3f}:d={FADE:.3f}[vc];"
                          f'[0:a]{norm},afade=t=in:d=0.12,afade=t=out:st={max(0.0, ud - 0.35):.3f}:d=0.35[ac]')
-                clip_in = ['-i', str(blurred(u0, ud))] if blur else ['-ss', f'{u0:.3f}', '-t', f'{ud:.3f}', '-i', str(src)]
-                parts_of.append(module('clip', {'src': _stat(src), 'range': [u0, u1], 'ass': ass('union.ass'), 'blur': blur}, clip_in, graph))
+                clip_in = clip_input(u0, ud)
+                parts_of.append(module('clip', {'src': _stat(src), 'range': [u0, u1], 'ass': ass('union.ass'), 'blur': blur, 'strip': strip}, clip_in, graph))
             segs = []
         else:
             segs = g['segments']
@@ -2240,8 +2350,8 @@ def render(v, pid, progress):
                      f"format=yuv420p,ass=filename=seg{gi}_{si}.ass:fontsdir=.:shaping=complex,"
                      f"fade=t=in:d={FADE:.3f},fade=t=out:st={max(0.0, sd - FADE):.3f}:d={FADE:.3f}[vc];"
                      f'[0:a]{norm},afade=t=in:d=0.12,afade=t=out:st={max(0.0, sd - 0.35):.3f}:d=0.35[ac]')
-            clip_in = ['-i', str(blurred(s0, sd))] if blur else ['-ss', f'{s0:.3f}', '-t', f'{sd:.3f}', '-i', str(src)]
-            parts_of.append(module('clip', {'src': _stat(src), 'range': [s0, s1], 'ass': ass(f'seg{gi}_{si}.ass'), 'blur': blur},
+            clip_in = clip_input(s0, sd)
+            parts_of.append(module('clip', {'src': _stat(src), 'range': [s0, s1], 'ass': ass(f'seg{gi}_{si}.ass'), 'blur': blur, 'strip': strip},
                                    clip_in, graph))
             if titled[gi] and si == 0:
                 graph = (f'color=c=black:s={W}x{H}:r=30:d={TITLE_HOLD:.3f},format=yuv420p,ass=filename=title{gi}.ass:fontsdir=.:shaping=complex[vc];'
@@ -2449,6 +2559,12 @@ REF_HEAD = {'Malayalam': 'ഈ വീഡിയോയിൽ ഉദ്ധരിച�
 PLUG = {'English': 'If you like the content, please like, share and subscribe. AI is not cheap! Support the channel @kaippscafe!!',
         'Malayalam': 'ഈ content ഇഷ്ടപ്പെട്ടെങ്കിൽ like ചെയ്യൂ, share ചെയ്യൂ, subscribe ചെയ്യൂ. AI cheap അല്ല! Channel-നെ support ചെയ്യൂ — @kaippscafe!!'}
 PLUG_V = 1
+
+
+def plug_line(lang):
+    """The closing line as Nishad set it in Settings → Voice, else the built-in one."""
+    own = (db.get_setting('plug') or {}).get(lang) or ''
+    return ' '.join(own.split()) or PLUG.get(lang, PLUG['English'])
 # Under the studies in every description.
 DISCLAIMER = {'English': ('Disclaimer: clips of the original video are quoted for commentary, criticism and fact-checking (fair use). '
                           'Nothing here is medical, legal or financial advice. The opinions are Nishad Kaippally\'s own.'),
@@ -2680,6 +2796,214 @@ def package_state(vid, pid):
             'video': ((p.get('renders') or [{}])[0]).get('saved') or ''}
 
 
+def video_assets(vid):
+    """Everything made for this video, for the Assets panel (BUG-2031): the production number, the reports, every
+    thumbnail iteration, the voice-overs and stitched narrations, the pictures (frames, species, own), the clips
+    (source, renders, Telegram copies, outro, music, logo) and the rest (subtitles, package text, modules)."""
+    v = db.get_video(vid, full=True)
+    if not v:
+        raise ReportShortError('No such video.')
+    plans = [p for p in v.get('plans') or [] if (p.get('report') or {}).get('runId')]
+    rec = None
+    for p in plans:
+        if p['report'].get('recordId'):
+            rec = db.get_record(p['report']['recordId'], full=False)
+            break
+    run_ids = sorted({p['report']['runId'] for p in plans})
+
+    def stat(path, url=None, **extra):
+        f = Path(path)
+        if not f.exists():
+            return None
+        try:
+            rel = f.resolve().relative_to(MEDIA.resolve()).as_posix()
+        except ValueError:
+            rel = ''
+        return {'name': f.name, 'url': url if url is not None else (f'/media/{rel}' if rel else ''), 'bytes': f.stat().st_size,
+                'at': int(f.stat().st_mtime), **extra}
+
+    out = {'production': rec['id'] if rec else None, 'videoId': vid, 'title': v.get('title') or '', 'url': v.get('url') or '',
+           'reports': [], 'thumbnails': [], 'voices': [], 'images': [], 'clips': [], 'other': []}
+    seen = set()
+
+    def add(kind, item):
+        if item and item['name'] not in seen:
+            seen.add(item['name'])
+            out[kind].append(item)
+
+    if rec:
+        for run in db.list_runs(rec['vkey'], 'report'):
+            try:
+                usage, result = json.loads(run.get('usage') or '{}'), json.loads(run.get('result') or '{}')
+            except (TypeError, ValueError):
+                usage, result = {}, {}
+            out['reports'].append({'runId': run['id'], 'language': usage.get('language') or '', 'at': int(run['created_at']),
+                                   'html': f'/report.html?run={run["id"]}', 'title': result.get('title') or f'Report {run["id"]}'})
+    for rid in run_ids:
+        for f in sorted(THUMBS.glob(f'r{rid}-*.jpg'), key=lambda f: f.stat().st_mtime):
+            add('thumbnails', stat(f, aspect='16:9' if '-h-' in f.name else '9:16', run=rid))
+        for u in frames(rid):
+            add('images', stat(_media(u), u, what='frame'))
+    for p in plans:
+        r = p['report']
+        for u in (r.get('thumb'), r.get('thumbH'), (r.get('series') or {}).get('picture'), *((r.get('series') or {}).get('own') or {}).values()):
+            if u:
+                add('thumbnails', stat(_media(u), u, aspect='16:9' if ('-h-' in u or u.endswith('-h.jpg')) else '9:16', sid=r.get('sid')))
+        ids = r.get('itemIds') or ([r['itemId']] if r.get('itemId') else [])
+        lang = r.get('lang') or r.get('language')
+        for k, vo in enumerate(r.get('voices') or []):
+            if vo.get('url'):
+                iid = ids[k] if k < len(ids) else ''
+                # The text as prepared for the voice: the script (editable in the Assets tab) and what the voice is sent.
+                said = ''
+                try:
+                    sc = script(r['runId'], iid, lang) if iid else None
+                    text = spoken(sc) if sc else ' '.join(w['w'] for w in vo.get('words') or [])
+                    said = (tts.malayalam_spoken if lang == 'Malayalam' else tts.english_spoken)(text)[0]
+                except Exception:
+                    sc = None
+                add('voices', stat(_media(vo['url']), vo['url'], sid=r.get('sid'), heading=vo.get('heading') or '', dur=vo.get('dur'), voice=vo.get('voiceName') or '',
+                                   runId=r['runId'], itemId=iid, lang=lang, body=(sc or {}).get('body') or vo.get('body') or '',
+                                   scriptHeading=(sc or {}).get('heading') or vo.get('heading') or '', spoken=said))
+            for pic in vo.get('pics') or []:
+                add('images', stat(_media(pic['url']), pic['url'], what='species', title=pic.get('title') or ''))
+        for f in tts.VOICE_DIR.glob(f'narration-{p["id"]}-*.mp3'):
+            add('voices', stat(f, sid=r.get('sid'), heading='Stitched narration for review'))
+        for rr in p.get('renders') or []:
+            for u in dict.fromkeys([rr.get('url'), rr.get('tg')]):
+                if u:
+                    add('clips', stat(_media(u), u, what='render' if u == rr.get('url') else 'telegram copy', sid=r.get('sid'), dur=rr.get('dur') or rr.get('length')))
+            for m in rr.get('modules') or []:
+                if isinstance(m, str):
+                    add('other', stat(MODULES / m, what='module', sid=r.get('sid')))
+        d = project_dir(r['runId'])
+        if d and d.exists():
+            for f in d.glob(f'*{p["id"]}*.txt'):
+                add('other', stat(f, '', what='package text', sid=r.get('sid')))
+        for lang, sub in (p.get('subs') or {}).items():
+            if isinstance(sub, dict):
+                for u in (sub.get('srt'), sub.get('vtt')):
+                    if u:
+                        add('other', stat(_media(u), u, what=f'subtitles {lang}', sid=r.get('sid')))
+    if v.get('video'):
+        add('clips', stat(_media(v['video']), v['video'], what='source video', dur=v.get('duration')))
+    o = defaults()
+    for kind, key in (('outros', 'outro'), ('music', 'music')):
+        a = asset(kind, o.get(key))
+        if a:
+            add('clips', stat(a, '', what='outro' if kind == 'outros' else 'music', title=a.stem))
+    if LOGO_PNG and Path(LOGO_PNG).exists():
+        add('images', stat(LOGO_PNG, '', what='logo'))
+    return out
+
+
+# ── the report editor (BUG-2033) ──────────────────────────────────────────────────────────────────────────────────────
+
+REPORT_ITEM_FIELDS = ('headline', 'text', 'tag', 'speaker', 't', 'tEnd')
+
+
+def report_editable(run_id):
+    """The report as the editor shows it: title, subtitle, summary lines, conclusion, and every section's heading, intro
+    and items (headline, text, tag, speaker, times). Fields the editor does not show (frames, images, cover) stay as
+    they are on save."""
+    run = db.get_run(int(run_id))
+    if not run or run['kind'] != 'report':
+        raise ReportShortError('No such report.')
+    rep = json.loads(run['result'] or '{}')
+    return {'runId': int(run_id), 'title': rep.get('title') or '', 'subtitle': rep.get('subtitle') or '',
+            'summary': rep.get('summary') if isinstance(rep.get('summary'), list) else ([rep['summary']] if rep.get('summary') else []),
+            'conclusion': rep.get('conclusion') or '',
+            'sections': [{'heading': s.get('heading') or '', 'intro': s.get('intro') or '',
+                          'items': [{k: it.get(k) or '' for k in REPORT_ITEM_FIELDS} for it in s.get('items') or []]}
+                         for s in rep.get('sections') or []]}
+
+
+def save_report(run_id, edit):
+    """The edited report written back over the run: the shown fields replaced, everything else kept. A point whose
+    headline or text changed loses its derived scripts (not a hand-edited one) so the next voice reads the new words.
+    Shorts already rendered keep their files; the public page is stale until it is published again."""
+    run = db.get_run(int(run_id))
+    if not run or run['kind'] != 'report':
+        raise ReportShortError('No such report.')
+    rep = json.loads(run['result'] or '{}')
+    clean = lambda v, n=4000: ' '.join(str(v or '').split())[:n]
+    rep['title'] = clean(edit.get('title'), 300)
+    rep['subtitle'] = clean(edit.get('subtitle'), 300)
+    rep['summary'] = [clean(x, 1000) for x in (edit.get('summary') or []) if clean(x)]
+    rep['conclusion'] = clean(edit.get('conclusion'), 4000)
+    old_sections = rep.get('sections') or []
+    changed = []
+    new_sections = []
+    for si, s in enumerate(edit.get('sections') or []):
+        old_s = old_sections[si] if si < len(old_sections) else {}
+        old_items = old_s.get('items') or []
+        items = []
+        for ii, it in enumerate(s.get('items') or []):
+            old_it = old_items[ii] if ii < len(old_items) else {}
+            new_it = {**old_it, **{k: clean(it.get(k), 4000 if k == 'text' else 300) for k in REPORT_ITEM_FIELDS}}
+            if (new_it.get('headline'), new_it.get('text')) != (old_it.get('headline'), old_it.get('text')):
+                changed.append(f'{si}.{ii}')
+            items.append(new_it)
+        new_sections.append({**old_s, 'heading': clean(s.get('heading'), 300), 'intro': clean(s.get('intro'), 2000), 'items': items})
+    rep['sections'] = new_sections
+    db.set_run_result(run_id, rep)
+    if changed:
+        s = _scripts(run_id)
+        drop = [k for k in s if any(k.startswith(f'{x}|') or k == x for x in changed) and not (s[k] or {}).get('edited')]
+        for k in drop:
+            del s[k]
+        db.set_setting(f'rs:{run_id}', s)
+    return {**report_editable(run_id), 'changed': changed}
+
+
+def save_item_text(run_id, iid, headline, text):
+    """One point of the report reworded (the report page's ✎ Edit): its headline and text replaced in the run, the point's
+    derived scripts dropped (a hand-edited one kept) so the next voice reads the new words."""
+    run = db.get_run(int(run_id))
+    if not run or run['kind'] != 'report':
+        raise ReportShortError('No such report.')
+    rep = json.loads(run['result'] or '{}')
+    si, ii = (int(x) for x in str(iid).split('.'))
+    try:
+        it = rep['sections'][si]['items'][ii]
+    except (IndexError, KeyError, TypeError):
+        raise ReportShortError('No such point.')
+    it['headline'] = ' '.join(str(headline or '').split())[:300]
+    it['text'] = ' '.join(str(text or '').split())[:4000]
+    db.set_run_result(run_id, rep)
+    s = _scripts(run_id)
+    for k in [k for k in s if (k == iid or k.startswith(f'{iid}|')) and not (s[k] or {}).get('edited')]:
+        del s[k]
+    db.set_setting(f'rs:{run_id}', s)
+    return {'id': iid, 'headline': it['headline'], 'text': it['text']}
+
+
+def narration_audio(vid, pid, gap=0.7):
+    """Every narration of the short, one after the other with a short gap, as ONE mp3 under media/voice — the audio
+    alone, for review before (or without) the video (Nishad, 2026-12-01). → {url, dur, parts}."""
+    p = shorts.get_plan(db.get_video(vid), pid)
+    r = p.get('report') or {}
+    voices = [vo for vo in (r.get('voices') or []) if (vo.get('url') or '').startswith('/media/')]
+    files = [MEDIA / vo['url'][len('/media/'):] for vo in voices]
+    files = [f for f in files if f.exists()]
+    if not files:
+        raise ReportShortError('This short has no narration yet.')
+    key = hashlib.sha1('|'.join(f'{f.name}:{f.stat().st_mtime_ns}' for f in files).encode()).hexdigest()[:16]
+    out = tts.VOICE_DIR / f'narration-{pid}-{key}.mp3'
+    if not out.exists():
+        inputs = []
+        for f in files:
+            inputs += ['-i', str(f)]
+        chain = ''.join(f'[{i}:a]aresample=48000,aformat=channel_layouts=mono[a{i}];' for i in range(len(files)))
+        joined = ''.join(f'[a{i}]' + (f'[g{i}]' if i < len(files) - 1 else '') for i in range(len(files)))
+        gaps = ''.join(f'anullsrc=r=48000:cl=mono,atrim=duration={gap:.2f}[g{i}];' for i in range(len(files) - 1))
+        graph = chain + gaps + joined + f'concat=n={2 * len(files) - 1}:v=0:a=1[out]'
+        paths_run([tool('ffmpeg'), '-y', '-v', 'error', *inputs, '-filter_complex', graph, '-map', '[out]', '-c:a', 'libmp3lame', '-q:a', '3', str(out)],
+                  check=True, capture_output=True, creationflags=NO_WINDOW)
+    return {'url': f'/media/voice/{out.name}', 'dur': round(tts._duration(out), 2), 'parts': len(files),
+            'path': str(out), 'headings': [vo.get('heading') or '' for vo in voices]}
+
+
 # ── the upload wizard (BUG-2022): title → both thumbnails → description → render → upload ─────────────────────────────
 
 def wizard_state(vid, pid):
@@ -2773,6 +3097,10 @@ def package_description(vid, pid, title=None):
     yt = analysis.youtube_id(rec.get('url') or '')
     if yt or rec.get('url'):
         desc += f'\n\nOriginal video: {f"https://www.youtube.com/watch?v={yt}" if yt else rec["url"]}'
+    # The production number: the record's sequential id, on every video made from it (Nishad, 2026-12-01), with the short.
+    r0 = p.get('report') or {}
+    if r0.get('recordId'):
+        desc += f'\nKaipps Cafe production #{r0["recordId"]}' + (f' · S{r0["sid"]}' if r0.get('sid') else '') + (f' · Ep {r0["series"]["n"]}/{r0["series"]["of"]}' if r0.get('series') else '')
     refs = p['report'].get('references')
     desc += _ref_lines(references(vid, pid) if refs is None else refs, lang, (shorts.get_plan(db.get_video(vid), pid)['report']).get('mentions'))
     desc += '\n\n' + DISCLAIMER.get(lang, DISCLAIMER['English'])

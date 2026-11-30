@@ -73,6 +73,13 @@ h2 { font-size: 20px; margin: 22px 0 10px; padding-bottom: 4px; border-bottom: 3
 .chip { display: inline-flex; align-items: center; gap: 6px; border: 1.5px solid var(--c); border-radius: 999px; padding: 2px 10px 2px 3px; font-size: 13px }
 .chip i { font-style: normal; font-weight: 800; color: #fff; background: var(--c); border-radius: 999px; min-width: 22px; text-align: center; padding: 0 6px }
 .mkrow { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 6px }
+.hear { display: inline-block; padding: 3px 10px; border-radius: 6px; border: 1.5px solid #0ea5e9; background: #fff; color: #0369a1; font: inherit; font-size: 12px; cursor: pointer }
+.hear:disabled { opacity: .6; cursor: wait }
+.edit { display: inline-block; padding: 3px 10px; border-radius: 6px; border: 1.5px solid #64748b; background: #fff; color: #334155; font: inherit; font-size: 12px; cursor: pointer }
+.item.editing .headline, .item.editing .text { outline: 2px solid #f59e0b; outline-offset: 2px; border-radius: 4px; background: #fffbeb }
+.editrow { display: flex; gap: 6px; margin-top: 6px } .editrow button { padding: 3px 10px; border-radius: 6px; font: inherit; font-size: 12px; cursor: pointer; border: 1.5px solid #64748b; background: #fff }
+.editrow .save { border-color: #16a34a; color: #166534; font-weight: 600 }
+.heard { margin-top: 4px } .heard audio { width: 100%; height: 30px } .heard .said { font-size: 11px; color: #64748b; margin-top: 2px }
 .mksel { display: inline-flex; align-items: center; gap: 4px; font: 600 12px 'Segoe UI', sans-serif; color: #475569; cursor: pointer; padding: 3px 6px; border-radius: 6px; border: 1.5px solid #cbd5e1 }
 .mksel:has(input:checked) { border-color: #d97706; background: #fffbeb; color: #92400e }
 .item.picked { box-shadow: inset 4px 0 0 #d97706 }
@@ -129,6 +136,46 @@ def _tally_html(rows, ml):
 SHORTS_JS = '''<script>
 (() => {
   const run = %d, btns = [...document.querySelectorAll('.mks')];
+  // 🎙 Hear this point (BUG-2034): the one narration made (or fetched from the cache) and played here, so the voice,
+  // the pronunciation and the text can be judged without rendering the project.
+  const lang = document.documentElement.dataset.lang || 'Malayalam';
+  // ✎ Edit text (BUG-2037): the headline and the text become editable in place; Save writes the point back and the
+  // point is re-scripted the next time it is voiced. The page keeps every HH:MM:SS link because it is rebuilt on reload.
+  document.querySelectorAll('.edit').forEach(ed => ed.addEventListener('click', () => {
+    const item = ed.closest('.item'), head = item.querySelector('.headline'), text = item.querySelector('.text');
+    if (item.classList.contains('editing')) return;
+    item.classList.add('editing');
+    const before = { h: head.innerHTML, t: text.innerHTML };
+    head.contentEditable = text.contentEditable = 'true'; head.focus();
+    const row = document.createElement('div'); row.className = 'editrow';
+    const save = document.createElement('button'); save.className = 'save'; save.textContent = 'Save';
+    const cancel = document.createElement('button'); cancel.textContent = 'Cancel';
+    row.append(save, cancel); ed.parentElement.after(row);
+    const stop = () => { head.contentEditable = text.contentEditable = 'false'; item.classList.remove('editing'); row.remove(); };
+    cancel.onclick = () => { head.innerHTML = before.h; text.innerHTML = before.t; stop(); };
+    save.onclick = async () => {
+      save.disabled = true; save.textContent = 'Saving…';
+      try {
+        const r = await fetch('/api/runs/' + run + '/items/' + encodeURIComponent(ed.dataset.item) + '/text', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ headline: head.innerText, text: text.innerText }) });
+        const j = await r.json(); if (!r.ok) throw new Error(j.error || r.statusText);
+        location.reload();
+      } catch (e) { save.disabled = false; save.textContent = 'Save'; alert('Could not save: ' + e.message); }
+    };
+  }));
+  document.querySelectorAll('.hear').forEach(h => h.addEventListener('click', async () => {
+    const box = document.querySelector('.heard[data-item="' + h.dataset.item + '"]');
+    h.disabled = true; const was = h.textContent; h.textContent = '⏳ Voicing…';
+    try {
+      const r = await fetch('/api/runs/' + run + '/items/' + encodeURIComponent(h.dataset.item) + '/voice', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ lang }) });
+      const v = await r.json();
+      if (!r.ok) throw new Error(v.error || r.statusText);
+      box.innerHTML = '';
+      const a = document.createElement('audio'); a.controls = true; a.autoplay = true; a.src = v.url + '?v=' + Date.now(); box.appendChild(a);
+      const said = document.createElement('div'); said.className = 'said'; said.textContent = (v.voiceName || '') + ' · ' + Math.round(v.dur) + ' s — ' + (v.words || []).map(w => w.w).join(' '); box.appendChild(said);
+      h.textContent = '🎙 Hear it again';
+    } catch (e) { box.textContent = '⚠ ' + e.message; h.textContent = was; }
+    h.disabled = false;
+  }));
   const label = { waiting: 'Queued…', voice: 'Voice-over…', subtitles: 'Subtitles…', framing: 'Finding the speaker…', rendering: 'Rendering…', pictures: 'Working…', ready: 'Queued…', done: '▶ Preview', failed: 'Failed — retry' };
   const name = { English: 'English short', Malayalam: 'മലയാളം short' };
   let timer = 0;
@@ -262,7 +309,10 @@ def render(rep, url='', video_id=None, made_at=None, screen=False, tally=None, l
         img = f'<img class="frame" src="{_e(it["image"])}" alt="">' if it.get('image') else ''
         btn = (f'<div class="mkrow"><label class="mksel"><input type="checkbox" data-item="{key}"> Select</label>'
                f'<button class="mks" data-item="{key}" data-lang="English">Make English short</button>'
-               f'<button class="mks" data-item="{key}" data-lang="Malayalam">Make മലയാളം short</button></div>') if screen and run_id and it.get('t') else ''
+               f'<button class="mks" data-item="{key}" data-lang="Malayalam">Make മലയാളം short</button>'
+               f'<button class="hear" data-item="{key}" title="Read this point alone with the AI voice — one narration, nothing rendered">🎙 Hear this point</button>'
+               f'<button class="edit" data-item="{key}" title="Reword this point here; the voice reads the new words next time">✎ Edit text</button></div>'
+               f'<div class="heard" data-item="{key}"></div>') if screen and run_id and it.get('t') else ''
         return (f'<div class="item" data-item="{key}" style="--c:{_color(it.get("tag"))}"><div class="meta">{meta}</div>'
                 f'<div class="headline">{txt(it.get("headline"))}</div>{img}<div class="text">{txt(it.get("text"))}</div>{btn}</div>')
 
@@ -279,7 +329,7 @@ def render(rep, url='', video_id=None, made_at=None, screen=False, tally=None, l
     brand = (f'<div class="brand">{f"<img src=\"{logo}\" alt=\"Kaipps Cafe\">" if logo else ""}'
              f'<div><b>Authored by {_e(AUTHOR)}</b><span>© {year} {_e(OWNER)}. All rights reserved.</span></div></div>'
              f'<p class="disclaimer">{_e(DISCLAIMER)}</p>')
-    return f'''<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>{_e(rep.get("title"))}</title>
+    return f'''<!doctype html><html data-lang="{_e(language or 'Malayalam')}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>{_e(rep.get("title"))}</title>
 {'<base target="_blank">' if screen else ''}<style>{faces}{CSS}</style></head><body class="{'screen' if screen else ''}">
 {brand}<h1>{_e(rep.get("title"))}</h1>{f'<p class="sub">{_e(rep["subtitle"])}</p>' if rep.get('subtitle') else ''}
 <div class="src">{f'<b>{_e(source)}</b> · ' if source else ''}{f'<a href="{_e(url)}">{_e(url)}</a> · ' if url else ''}{_e(stamp)}</div>

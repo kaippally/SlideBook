@@ -235,9 +235,20 @@ def _listing(lines, ends, lo=0, hi=None):
                      for i, l in enumerate(lines[lo:hi], lo))
 
 
+# Rides on every Gemini prompt that writes Malayalam (Nishad, 2026-12-01).
+MODERN_ML = ('\n\nMALAYALAM STYLE: modern, the way contemporary Malayalees actually talk and write today — never dictionary coinages, '
+             'Sanskritised or textbook terms nobody says ("active ingredient" is not "സജീവ ഘടകം": say "ഔഷധഗുണമുള്ള രാസവസ്തു", or keep '
+             'the English term in English letters). Between a stiff Malayalam word and the everyday English one Malayalees use in speech, '
+             'use the everyday English word.')
+
+
 def _ask(prompt, temperature=0.4, images=()):
     from google.genai import types
+    import usage
     client = analysis.gemini_client()
+    # Nishad's usage dictionary rides on every prompt that writes Malayalam (BUG-2036).
+    if 'Malayalam' in prompt or 'മലയാളം' in prompt:
+        prompt = prompt + MODERN_ML + usage.prompt_block()
     contents = [types.Part.from_bytes(data=b, mime_type='image/jpeg') for b in images] + [prompt]
     # A reply cut off mid-answer is asked once more before giving up.
     for attempt in range(2):
@@ -1123,7 +1134,11 @@ def drop_render(v, pid, url):
     gone = next((r for r in p.get('renders') or [] if r['url'] == url), {})
     for u in {url, gone.get('tg')}:
         if (f := _short_file(u)):
-            f.unlink(missing_ok=True)
+            try:
+                f.unlink(missing_ok=True)
+            except PermissionError:
+                # Open in a player or being sent: the record goes now, the file goes with the next media sweep (gc_media).
+                log.info('render %s is in use; left for the sweep', f.name)
     save_plan(v['id'], pid, renders=[r for r in p.get('renders') or [] if r['url'] != url])
 
 

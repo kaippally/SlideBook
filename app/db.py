@@ -616,6 +616,13 @@ def set_run_book(run_id, book_id):
         _con.commit()
 
 
+def set_run_result(run_id, result):
+    """The run's result replaced (the report editor, BUG-2033)."""
+    with _lock:
+        _con.execute('UPDATE runs SET result=? WHERE id=?', (json.dumps(result, ensure_ascii=False), int(run_id)))
+        _con.commit()
+
+
 def list_runs(vkey, kind=None):
     with _lock:
         rows = _con.execute('SELECT * FROM runs WHERE vkey=? AND (? IS NULL OR kind=?) ORDER BY id DESC',

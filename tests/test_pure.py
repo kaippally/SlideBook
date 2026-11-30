@@ -69,6 +69,46 @@ class Chunks(unittest.TestCase):
         self.assertEqual(rs.chunks_of([], 5), [[]])
 
 
+class OnScreenText(unittest.TestCase):
+    def test_what_is_pixelated(self):
+        import privacy
+        yes = ['Call 98470 12345', '@chef_nalan', 'www.nalanskitchen.com', 'nalan@gmail.com', 'Opp. Lulu Mall, Edappally', 'Kochi 682024', 'NalanFoods pure ghee']
+        no = ['ചക്ക പുഴുങ്ങിയാൽ മതി', 'Type 2 diabetes', 'UKPDS 34 (Lancet 1998)', '2.5 kg']
+        for t in yes:
+            self.assertTrue(privacy.sensitive(t, words=['nalanfoods'], everything=False), t)
+        for t in no:
+            self.assertFalse(privacy.sensitive(t, words=['nalanfoods'], everything=False), t)
+        self.assertTrue(privacy.sensitive('anything', words=[], everything=True))
+
+
+class UsageDictionary(unittest.TestCase):
+    def test_exact_words_are_replaced_and_prompt_lists_them(self):
+        import usage, db
+        saved = db.get_setting('usage')
+        try:
+            db.set_setting('usage', [{'avoid': 'സങ്കീർണതകൾ', 'use': 'complications', 'note': 'medical'}, {'avoid': 'ഗവേഷണം', 'use': 'research'}])
+            self.assertEqual(usage.apply('സങ്കീർണതകൾ ഉണ്ടാകും. ഗവേഷണം പറയുന്നു.'), 'complications ഉണ്ടാകും. research പറയുന്നു.')
+            self.assertEqual(usage.apply('സങ്കീർണതകളും'), 'സങ്കീർണതകളും')   # an inflected form is the prompt's job, not a blind cut
+            self.assertIn('never "സങ്കീർണതകൾ" — write "complications" (medical)', usage.prompt_block())
+            db.set_setting('usage', [])
+            self.assertEqual(usage.prompt_block(), '')
+        finally:
+            db.set_setting('usage', saved)
+
+
+class OwnPronunciation(unittest.TestCase):
+    def test_settings_table_wins_and_is_whole_word(self):
+        import tts, db
+        saved = db.get_setting('pronounce')
+        try:
+            db.set_setting('pronounce', {'Malayalam': {'ISRO': 'ഇസ്രോ', 'Nalan': 'നളൻ'}, 'Both': {'H2O': 'water'}})
+            self.assertEqual(tts.pronounce('ISRO Nalan Isrox', 'Malayalam'), 'ഇസ്രോ നളൻ Isrox')
+            self.assertEqual(tts.pronounce('H2O', 'English'), 'water')
+            self.assertEqual(tts.pronounce('isro', 'English'), 'isro')
+        finally:
+            db.set_setting('pronounce', saved)
+
+
 class ChannelPlug(unittest.TestCase):
     def test_handle_is_shown_but_the_name_is_said(self):
         import tts
@@ -137,3 +177,17 @@ class ShortTag(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class IdeaRanges(unittest.TestCase):
+    def test_runs_are_padded_on_the_outside_only(self):
+        import report_shorts
+        lines = [{'t': 10.0, 'd': 3.0}, {'t': 13.0, 'd': 2.0}, {'t': 20.0, 'd': 4.0}, {'t': 30.0, 'd': 5.0}, {'t': 35.0, 'd': 2.0}]
+        out = report_shorts.idea_ranges([[0, 1], [3, 4]], lines, {'padBefore': 2.0, 'padAfter': 2.0}, 36.0)
+        self.assertEqual(len(out), 2)
+        self.assertEqual(out[0][0], 8.0)           # padBefore on the first run
+        self.assertEqual(out[0][1], 15.25)         # the first run ends where its speech ends (ends_of runs on 0.25 s), no pad
+        self.assertEqual(out[1][0], 30.0)          # the second run starts on its line, no pad
+        self.assertEqual(out[1][1], 36.0)          # padAfter, clamped to the duration
+        self.assertIsNone(report_shorts._line_at(lines, 5.0))
+        self.assertEqual(report_shorts._line_at(lines, 21.0), 2)
