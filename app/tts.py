@@ -23,6 +23,11 @@ ELEVEN_URL = 'https://api.elevenlabs.io/v1'
 # v4 (94 languages) and v3 (74) speak Malayalam; the v2 family does not (checked against /v1/models, 2026-11-30).
 ELEVEN_MODELS = ('eleven_v4', 'eleven_v4_turbo', 'eleven_v3', 'eleven_multilingual_v2', 'eleven_flash_v2_5', 'eleven_turbo_v2_5')
 ELEVEN_MALAYALAM = ('eleven_v4', 'eleven_v4_turbo', 'eleven_v3')
+# How the narrator delivers the script. ElevenLabs v3/v4 take an audio tag at the head of the text and ACT it instead of
+# reading it (Gemini read such cues aloud, BUG-1986, so Gemini never gets one). The tag is stripped from the alignment
+# before the words are timed. 'sarcastic' is Nishad's default (2026-11-30: "I am really not this decent or polite").
+TONES = {'plain': '', 'sarcastic': '[sarcastic]', 'mocking': '[mocking]', 'deadpan': '[deadpan]', 'angry': '[angry]'}
+ELEVEN_TAGS = ('eleven_v4', 'eleven_v4_turbo', 'eleven_v3', 'eleven_v3_conversational')
 VOICES = ['Charon', 'Kore', 'Orus', 'Fenrir', 'Puck', 'Zephyr', 'Aoede', 'Leda', 'Iapetus', 'Algenib', 'Schedar', 'Gacrux',
           'Alnilam', 'Sadaltager', 'Rasalgethi', 'Enceladus', 'Umbriel', 'Despina', 'Achird', 'Sulafat']
 # Pace is applied to the finished audio (atempo keeps the pitch). Nothing but the script is ever sent to the model:
@@ -104,6 +109,22 @@ def eleven_voices(force=False):
         raise TTSError(f'ElevenLabs voices: {str(e)[:200]}')
 
 
+def resolve_voice(v):
+    """A voice id or a voice NAME (case-insensitive, trailing spaces ignored — an account voice can be renamed or
+    named with a stray space) → the id the provider takes, or None when the current provider has no such voice."""
+    key = str(v or '').strip().lower()
+    if not key:
+        return None
+    if provider() == 'elevenlabs':
+        try:
+            vs = eleven_voices()
+        except TTSError:
+            return None
+        hit = next((x for x in vs if x['id'] == v), None) or next((x for x in vs if x['name'].strip().lower() == key), None)
+        return hit['id'] if hit else None
+    return next((x for x in VOICES if x.lower() == key), None)
+
+
 def voices():
     """The voices the panel offers for the current provider: [{id, name, labels}]. Gemini's id is its name."""
     if provider() == 'elevenlabs':
@@ -112,6 +133,19 @@ def voices():
         except TTSError:
             return []
     return [{'id': v, 'name': v, 'labels': ''} for v in VOICES]
+
+
+def strip_tag(alignment, tag):
+    """The alignment without the audio tag (and the space after it) that was sent ahead of the script, so the timed
+    words are the script's own. Left alone when the characters do not start with the tag."""
+    chars = alignment.get('characters') or []
+    if not tag or ''.join(chars[:len(tag)]) != tag:
+        return alignment
+    n = len(tag)
+    while n < len(chars) and chars[n].isspace():
+        n += 1
+    return {**alignment, 'characters': chars[n:], 'character_start_times_seconds': (alignment.get('character_start_times_seconds') or [])[n:],
+            'character_end_times_seconds': (alignment.get('character_end_times_seconds') or [])[n:]}
 
 
 def eleven_word_times(text, alignment):
@@ -260,6 +294,7 @@ PRONOUNCE = {
     'isro': 'ഐ എസ് ആർ ഒ',   # the voice read the I as L
     'ഐഎസ്ആർഒ': 'ഐ എസ് ആർ ഒ',
     'സ്റ്റെപ്പികൾ': 'Steps', 'സ്റ്റെപ്പി': 'Step', 'സ്റ്റെപ്പ്': 'Step',   # the translation's own spelling of Steppe
+    '@kaippscafe': 'Kaipps Cafe', '@kaippscafe!!': 'Kaipps Cafe!', '@kaippscafe!': 'Kaipps Cafe!',   # the channel plug: the handle is shown, the name is said
 }
 _PRON_RE = re.compile('|'.join(rf'(?<![\wഀ-ൿ]){re.escape(k)}(?![\wഀ-ൿ])'
                                for k in sorted(PRONOUNCE, key=len, reverse=True)), re.I)
@@ -312,6 +347,14 @@ def malayalam_spoken(text):
     for i in range(len(said) - 1):   # "3300–1900 വരെ" already says വരെ
         if said[i].endswith(' വരെ') and shown[i + 1].startswith('വരെ'):
             said[i] = said[i][:-len(' വരെ')]
+    return ' '.join(said), shown, [max(1, len(x.split())) for x in said]
+
+
+def english_spoken(text):
+    """What an English voice-over says, word by word, with the fixed pronunciations (the channel handle is said as the
+    channel's name) — same shape as malayalam_spoken(): (spoken text, the shown words, spoken words per shown word)."""
+    shown = text.split()
+    said = [pronounce(w) for w in shown]
     return ' '.join(said), shown, [max(1, len(x.split())) for x in said]
 
 
@@ -410,14 +453,15 @@ def _paced(raw, f, pace):
         raw.replace(f)
 
 
-def speak(text, voice='Charon', pace='normal', style=''):
+def speak(text, voice='Charon', pace='normal', style='', tone=''):
     """→ {url, dur, words}: the voice-over of `text`, made once and kept under media/voice. `style` goes in front as
-    one bracketed line; it is not part of the words timed for captions. Nothing passes one now (BUG-1986)."""
+    one bracketed line; it is not part of the words timed for captions. Nothing passes one now (BUG-1986). `tone` is
+    a TONES key: an audio tag for ElevenLabs v3/v4 only; Gemini and the v2 models ignore it."""
     text = ' '.join(text.split())
     if not text:
         raise TTSError('There is nothing to read.')
     if provider() == 'elevenlabs':
-        return _speak_eleven(text, voice, pace)
+        return _speak_eleven(text, voice, pace, tone)
     voice = voice if voice in VOICES else VOICES[0]
     pace = pace if pace in PACES else 'normal'
     VOICE_DIR.mkdir(parents=True, exist_ok=True)
@@ -453,7 +497,7 @@ def _log_eleven(model, ctx, t0, chars=0, error=''):
                     ms=(time.time() - t0) * 1000, vkey=getattr(paths._ctx, 'vkey', '') or '', **ctx)
 
 
-def _speak_eleven(text, voice, pace):
+def _speak_eleven(text, voice, pace, tone=''):
     """ElevenLabs reads `text` with the account's voice `voice` (an id, or a name from the list); the character times
     it returns are kept beside the audio (.json) so a replay needs no call. Billed per character: one activity row
     with tin = characters, priced by the `elevenlabs` line of Settings → AI prices."""
@@ -468,7 +512,9 @@ def _speak_eleven(text, voice, pace):
     pace = pace if pace in PACES else 'normal'
     model = eleven_model()
     VOICE_DIR.mkdir(parents=True, exist_ok=True)
-    f = VOICE_DIR / f'{_key(text, v["id"], pace, model)}.mp3'
+    tag = TONES.get(tone or '', '') if model in ELEVEN_TAGS else ''
+    sent = f'{tag} {text}' if tag else text
+    f = VOICE_DIR / f'{_key(sent, v["id"], pace, model)}.mp3'
     align = f.with_suffix('.json')
     if not f.exists():
         label, ctx = analysis._caller()
@@ -476,7 +522,7 @@ def _speak_eleven(text, voice, pace):
         try:
             r = requests.post(f'{ELEVEN_URL}/text-to-speech/{v["id"]}/with-timestamps', params={'output_format': 'mp3_44100_128'},
                               headers={'xi-api-key': key, 'Content-Type': 'application/json'},
-                              json={'text': text, 'model_id': model}, timeout=180)
+                              json={'text': sent, 'model_id': model}, timeout=180)
             if r.status_code >= 400:
                 try:
                     detail = r.json().get('detail')
@@ -494,11 +540,11 @@ def _speak_eleven(text, voice, pace):
         except Exception as e:
             _log_eleven(model, ctx, t0, error=str(e))
             raise TTSError(f'ElevenLabs failed: {str(e)[:200]}')
-        _log_eleven(model, ctx, t0, chars=len(text))
+        _log_eleven(model, ctx, t0, chars=len(sent))
         raw = f.with_suffix('.raw.mp3')
         raw.write_bytes(audio)
         _paced(raw, f, pace)
-        al = body.get('alignment') or body.get('normalized_alignment') or {}
+        al = strip_tag(body.get('alignment') or body.get('normalized_alignment') or {}, tag)
         if PACES[pace] != 1.0:   # the file runs faster or slower than the words were spoken
             k = 1 / PACES[pace]
             al = {**al, 'character_start_times_seconds': [t * k for t in al.get('character_start_times_seconds') or []],

@@ -1016,7 +1016,13 @@ async def report_debunk(req, rs):
     `ids` when the operator picked them, else the `count` most ridiculous (Claude ranks them — one-click debunk).
     `chatId` gets the rendered file through StudioMate's bot."""
     body = (await req.json()) if req.can_read_body else {}
-    out = await asyncio.to_thread(rs.debunk, req.match_info['id'], body.get('chatId'), body.get('lang'), int(body.get('count') or 3),
+    # How many points: the body's `count`, else the record's saved debunk option (the Mini App / an operator asked
+    # for "the 5 worst"), else 3.
+    count = body.get('count')
+    if not count:
+        run = db.get_run(int(req.match_info['id']))
+        count = (db.get_setting(f'debunk:{run["record_id"]}') or {}).get('count') if run else None
+    out = await asyncio.to_thread(rs.debunk, req.match_info['id'], body.get('chatId'), body.get('lang'), int(count) if count else None,
                                   body.get('ids') or None, body.get('blur') if isinstance(body.get('blur'), bool) else None,
                                   body.get('thumbs') if isinstance(body.get('thumbs'), list) else None)
     asyncio.ensure_future(shorts.queue_worker())
@@ -1025,6 +1031,11 @@ async def report_debunk(req, rs):
 
 
 DEBUNK_OPTS = ('english', 'malayalam', 'thumbV', 'thumbH')
+
+
+def rs_mod():
+    import report_shorts
+    return report_shorts
 
 
 @routes.get('/api/records/{id}/debunk-options')
@@ -1042,15 +1053,18 @@ async def debunk_options_put(req):
     body = await req.json()
     cur = db.get_setting(f'debunk:{r["id"]}') or {}
     cur.update({k: bool(body[k]) for k in DEBUNK_OPTS if k in body})
+    if body.get('count'):
+        cur['count'] = max(1, min(int(body['count']), rs_mod().MAX_CLIPS))
     db.set_setting(f'debunk:{r["id"]}', cur)
-    return ok({k: bool(cur.get(k)) for k in DEBUNK_OPTS})
+    return ok({**{k: bool(cur.get(k)) for k in DEBUNK_OPTS}, 'count': cur.get('count') or 3})
 
 
 @routes.post('/api/videos/{id}/plans/{pid}/thumb-auto')
 @_rs_bad
 async def plan_thumb_auto(req, rs):
     """One thumbnail for a report short with no questions (prompt drafted if needed, picture drawn, sent to `chatId`):
-    the Mini App's Vertical / Horizontal thumbnail buttons. Two Gemini calls."""
+    the Mini App's Vertical / Horizontal thumbnail buttons. Two Gemini calls. The vertical one becomes `report.thumb`
+    (the cover), the landscape one `report.thumbH` (YouTube's)."""
     v = video_or_404(req)
     body = (await req.json()) if req.can_read_body else {}
     p = shorts.get_plan(v, int(req.match_info['pid']))
@@ -1059,10 +1073,79 @@ async def plan_thumb_auto(req, rs):
         return bad('That short is not a report short.')
     aspect = body.get('aspect') if body.get('aspect') in rs.ASPECTS else '9:16'
     st = await asyncio.to_thread(rs.auto_thumb, r['runId'], r['itemId'], r.get('lang') or r.get('language'), aspect, body.get('chatId'))
-    if aspect == '9:16' and st.get('url'):
-        shorts.save_plan(v['id'], p['id'], report={**(shorts.get_plan(db.get_video(v['id']), p['id']).get('report') or {}), 'thumb': st['url']})
+    if st.get('url'):
+        _plan_thumb(v['id'], p['id'], aspect, st['url'])
         await videos.publish(v['id'])
-    return ok({'aspect': aspect, 'url': st.get('url') or ''})
+    return ok({'aspect': aspect, 'url': st.get('url') or '', 'title': st.get('title') or ''})
+
+
+def _plan_thumb(vid, pid, aspect, url):
+    """The short's own record of its thumbnails: `thumb` (vertical — the cover and the Reel's) and `thumbH` (landscape — YouTube's)."""
+    cur = shorts.get_plan(db.get_video(vid), pid).get('report') or {}
+    shorts.save_plan(vid, pid, report={**cur, ('thumb' if aspect == '9:16' else 'thumbH'): url})
+
+
+def _plan_run(req, rs):
+    v = video_or_404(req)
+    p = shorts.get_plan(v, int(req.match_info['pid']))
+    r = p.get('report') or {}
+    if not r.get('runId'):
+        raise rs.ReportShortError('That short is not a report short.')
+    return v, p, r
+
+
+@routes.get('/api/videos/{id}/plans/{pid}/wizard')
+@_rs_bad
+async def plan_wizard(req, rs):
+    return ok(await asyncio.to_thread(rs.wizard_state, int(req.match_info['id']), int(req.match_info['pid'])))
+
+
+@routes.post('/api/videos/{id}/plans/{pid}/wizard-thumbs')
+@_rs_bad
+async def plan_wizard_thumbs(req, rs):
+    """Both thumbnails with the chosen title (the wizard's second step; two Gemini image calls)."""
+    body = await req.json()
+    out = await asyncio.to_thread(rs.wizard_thumbs, int(req.match_info['id']), int(req.match_info['pid']), body.get('title'), body.get('chatId'))
+    await videos.publish(int(req.match_info['id']))
+    return ok(out)
+
+
+@routes.post('/api/videos/{id}/plans/{pid}/rerender')
+@_rs_bad
+async def plan_rerender(req, rs):
+    """The short rendered again in place with the current closing line (the wizard's fourth step)."""
+    out = await asyncio.to_thread(rs.rerender, int(req.match_info['id']), int(req.match_info['pid']))
+    asyncio.ensure_future(shorts.queue_worker())
+    await videos.publish(int(req.match_info['id']))
+    return ok(out)
+
+
+@routes.post('/api/videos/{id}/plans/{pid}/thumb-text')
+@_rs_bad
+async def plan_thumb_text(req, rs):
+    """The short's thumbnail drawn again with the given title text, exactly as typed — the Mini App's ✏️ (one Gemini image
+    call). The new picture replaces the short's own (`thumb` / `thumbH`); with `chatId` it goes to the chat too."""
+    v, p, r = _plan_run(req, rs)
+    body = await req.json()
+    aspect = body.get('aspect') if body.get('aspect') in rs.ASPECTS else '9:16'
+    st = await asyncio.to_thread(rs.retitle_thumb, r['runId'], r['itemId'], r.get('lang') or r.get('language'), aspect, body.get('text'), body.get('chatId'))
+    if st.get('url'):
+        _plan_thumb(v['id'], p['id'], aspect, st['url'])
+        await videos.publish(v['id'])
+    return ok({'aspect': aspect, 'url': st.get('url') or '', 'title': st.get('title') or ''})
+
+
+@routes.post('/api/videos/{id}/plans/{pid}/thumb-send')
+@_rs_bad
+async def plan_thumb_send(req, rs):
+    """The short's thumbnail to a chat — as a FILE (`asDocument`, full size, saveable) or a photo. No Gemini."""
+    v, p, r = _plan_run(req, rs)
+    body = await req.json()
+    aspect = body.get('aspect') if body.get('aspect') in rs.ASPECTS else '9:16'
+    if not body.get('chatId'):
+        return bad('chatId is required')
+    await asyncio.to_thread(rs.send_thumb, r['runId'], r['itemId'], r.get('lang') or r.get('language'), aspect, int(body['chatId']), None, bool(body.get('asDocument', True)))
+    return ok({'sent': True})
 
 
 @routes.get('/api/runs/{id}/items/{iid}/script')
@@ -1083,6 +1166,16 @@ async def report_item_script_put(req, rs):
 async def report_item_voice(req, rs):
     lang = ((await req.json()) if req.can_read_body else {}).get('lang')
     return ok(await asyncio.to_thread(rs.voice, req.match_info['id'], req.match_info['iid'], None, lang))
+
+
+@routes.post('/api/runs/{id}/items/{iid}/thumb-text')
+@_rs_bad
+async def report_item_thumb_text(req, rs):
+    """The thumbnail drawn again with the given title text, exactly as typed (the bot's ✏️ Change text reply; BUG-2018).
+    One Gemini image call. With `chatId` the new picture goes to that chat."""
+    body = await req.json()
+    return ok(await asyncio.to_thread(rs.retitle_thumb, req.match_info['id'], req.match_info['iid'], body.get('lang'), body.get('aspect') or '9:16',
+                                      body.get('text'), body.get('chatId')))
 
 
 @routes.get('/api/runs/{id}/items/{iid}/thumb')

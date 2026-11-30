@@ -60,6 +60,40 @@ class ChemicalFormulas(unittest.TestCase):
         self.assertEqual(counts, [1, 3, 1])
 
 
+class Chunks(unittest.TestCase):
+    def test_points_become_shorts_of_five(self):
+        import report_shorts as rs
+        self.assertEqual(rs.chunks_of(list('abcdefg'), 5), [list('abcde'), list('fg')])
+        self.assertEqual(rs.chunks_of(list('abc'), 5), [list('abc')])
+        self.assertEqual(rs.chunks_of(list('abcdefghij'), 5), [list('abcde'), list('fghij')])
+        self.assertEqual(rs.chunks_of([], 5), [[]])
+
+
+class ChannelPlug(unittest.TestCase):
+    def test_handle_is_shown_but_the_name_is_said(self):
+        import tts
+        said, shown, counts = tts.english_spoken('Support the channel @kaippscafe!!')
+        self.assertEqual(shown[-1], '@kaippscafe!!')
+        self.assertEqual(said, 'Support the channel Kaipps Cafe!')
+        self.assertEqual(counts, [1, 1, 1, 2])
+        said, shown, counts = tts.malayalam_spoken('Channel-നെ support ചെയ്യൂ — @kaippscafe!!')
+        self.assertTrue(said.endswith('Kaipps Cafe!'))
+        self.assertEqual(shown[-1], '@kaippscafe!!')
+
+
+class ToneTag(unittest.TestCase):
+    def test_tag_is_cut_from_the_alignment(self):
+        import tts
+        chars = list('[sarcastic] hi')
+        al = {'characters': chars, 'character_start_times_seconds': [i * 0.1 for i in range(len(chars))],
+              'character_end_times_seconds': [(i + 1) * 0.1 for i in range(len(chars))]}
+        cut = tts.strip_tag(al, '[sarcastic]')
+        self.assertEqual(''.join(cut['characters']), 'hi')
+        self.assertAlmostEqual(cut['character_start_times_seconds'][0], 1.2)
+        self.assertEqual(tts.strip_tag(al, ''), al)
+        self.assertEqual(tts.eleven_word_times('hi', cut)[0]['w'], 'hi')
+
+
 class ElevenWordTimes(unittest.TestCase):
     def test_character_times_become_word_times(self):
         import tts
