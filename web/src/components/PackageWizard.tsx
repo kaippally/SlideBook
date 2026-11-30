@@ -1,128 +1,101 @@
 import { useEffect, useState } from 'react';
 import { api } from '../lib/api';
 import { attempt, notify } from './Dialog';
-import { DescriptionPicker } from './DescriptionPicker';
-import { PublishPanel } from './PublishPanel';
-import { ThumbEditor } from './ThumbDialog';
+import { useInstagram, usePublish } from './PublishPanel';
+import { UploadDialog, type Pkg } from './UploadDialog';
 
-// The upload package for one report short: three title choices, then the description with hashtags (#KaippsCafe and
-// #NishadKaippally always), saved as a text file beside the video in the report's project folder. Uploading to
-// YouTube and Instagram is done by hand from there.
+// The last step for a rendered report short. EVERYTHING the upload will carry stays visible here — the thumbnail
+// and its prompt, the three titles with the chosen one, the description with the studies, the hashtags — and ONE
+// Upload button opens the full-screen dialog to edit it and send it to YouTube (Private) and Instagram (public)
+// (BUG-2006, BUG-2010). A dialog may edit what a panel shows; it never hides it.
 
-interface Pkg { titles: string[]; title: string; description: string; hashtags: string[]; standard: string[]; lang: string; folder: string; file: string; video: string }
-
-const field = 'w-full bg-[#0d1117] border border-slate-700 rounded px-2 py-1.5 text-[12px] text-slate-100';
 const btn = 'px-2.5 py-1 rounded border text-[11px] disabled:opacity-40';
+interface Thumb { url: string; prompt: string; picks: string[] }
 
 export function PackageWizard({ videoId, planId, runId, itemId }: { videoId: number; planId: number; runId: number; itemId: string }) {
   const base = `/api/videos/${videoId}/plans/${planId}/package`;
   const [pk, setPk] = useState<Pkg | null>(null);
-  const [titles, setTitles] = useState<string[]>([]);
-  const [title, setTitle] = useState('');
-  const [desc, setDesc] = useState('');
-  const [tags, setTags] = useState('');
-  const [busy, setBusy] = useState<'' | 'titles' | 'desc' | 'save'>('');
-  const [dirty, setDirty] = useState(false);
-  const [reuse, setReuse] = useState(false);
-
-  const take = (p: Pkg) => {
-    setPk(p); setTitles(p.titles); setTitle(p.title); setDesc(p.description); setTags(p.hashtags.join(' ')); setDirty(false);
+  const [th, setTh] = useState<Thumb | null>(null);
+  const [open, setOpen] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
+  const load = () => {
+    void api<Pkg>(base).then(setPk).catch(() => {});
+    void api<Thumb>(`/api/runs/${runId}/items/${itemId}/thumb`).then(setTh).catch(() => {});
   };
-  useEffect(() => { setPk(null); void api<Pkg>(base).then(take).catch(() => {}); }, [base]);
-
-  const suggest = async () => {
-    setBusy('titles');
-    const r = await attempt(api<Pkg>(`${base}/titles`, { method: 'POST' }), 'Titles');
-    setBusy('');
-    if (r) take(r);
-  };
-  const describe = async () => {
-    setBusy('desc');
-    if (dirty) await attempt(api<Pkg>(base, { method: 'PUT', json: { title, titles } }), 'Save');
-    const r = await attempt(api<Pkg>(`${base}/description`, { method: 'POST', json: { title } }), 'Description');
-    setBusy('');
-    if (r) take(r);
-  };
-  const save = async () => {
-    setBusy('save');
-    const r = await attempt(api<Pkg>(base, { method: 'PUT', json: { title, titles, description: desc, hashtags: tags } }), 'Save');
-    setBusy('');
-    if (r) { take(r); notify('Saved beside the video in the report folder'); }
-  };
-  // Typing is saved a moment later (to SlideBook and the .txt beside the video), so nothing is lost on a crash or reload.
-  useEffect(() => {
-    if (!dirty || busy) return;
-    const t = window.setTimeout(() => {
-      void api<Pkg>(base, { method: 'PUT', json: { title, titles, description: desc, hashtags: tags } })
-        .then(r => { setPk(r); setDirty(false); }).catch(() => {});
-    }, 900);
-    return () => window.clearTimeout(t);
-  }, [dirty, busy, title, titles, desc, tags, base]);
-
-  const copy = (text: string, what: string) => { void navigator.clipboard.writeText(text); notify(`${what} copied`); };
+  useEffect(() => { setPk(null); setTh(null); load(); }, [base]); // eslint-disable-line react-hooks/exhaustive-deps
+  const yt = usePublish(videoId, planId, open ? undefined : false);
+  const ig = useInstagram(videoId, planId);
   const reveal = (path: string) => void attempt(api('/api/reveal', { method: 'POST', json: { path } }), 'Show in folder');
+  const copy = (text: string, what: string) => { void navigator.clipboard.writeText(text); notify(`${what} copied`); };
+  const refreshRefs = async () => {
+    setRefreshing(true);
+    const r = await attempt(api<Pkg>(`/api/videos/${videoId}/plans/${planId}/references`, { method: 'POST' }), 'Studies');
+    setRefreshing(false);
+    if (r) { setPk(r); notify('Studies and sources re-checked'); }
+  };
 
   if (!pk) return <p className="p-3 text-[11px] text-slate-500">Loading…</p>;
-  const full = `${desc}\n\n${tags}`.trim();
+  const lang = pk.lang === 'Malayalam' ? 'മലയാളം' : 'English';
+  const sec = 'text-[10px] font-bold uppercase tracking-wider text-slate-400';
   return (
     <div className="h-full overflow-y-auto p-3 flex flex-col gap-3 text-[12px]">
-      <div className="text-[11px] font-bold uppercase tracking-wider text-fuchsia-300">Thumbnail, title & description <span className="font-normal normal-case text-slate-500">· {pk.lang === 'Malayalam' ? 'മലയാളം' : 'English'}</span></div>
+      <div className="flex items-center gap-2">
+        <span className="text-[11px] font-bold uppercase tracking-wider text-fuchsia-300">Upload <span className="font-normal normal-case text-slate-500">· {lang}</span></span>
+        <button onClick={() => setOpen(true)} className="ml-auto px-4 py-1.5 rounded bg-blue-600 hover:bg-blue-500 text-white text-[12px] font-semibold">
+          {yt.done || ig.done ? 'Upload… (edit, update, or the other channel)' : 'Upload…'}
+        </button>
+      </div>
+
+      <div className="flex flex-col gap-1 rounded border border-slate-800 p-2">
+        <span className={`text-[11px] ${yt.done ? 'text-emerald-300' : 'text-slate-400'}`}>▶ {yt.done ? `YouTube: up as ${yt.pub.status || 'private'}${yt.pub.stale ? ' — title or description changed since' : ''}` : yt.busy ? yt.label : 'YouTube: not uploaded'}
+          {yt.pub.url && <> · <a href={yt.pub.url} target="_blank" rel="noreferrer" className="underline">{yt.pub.url}</a></>}</span>
+        {yt.done && yt.pub.stale && <button disabled={yt.updating} onClick={() => void yt.update()} className={`${btn} self-start border-amber-500 text-amber-100`}>{yt.updating ? 'Updating…' : 'Update on YouTube'}</button>}
+        <span className={`text-[11px] ${ig.done ? 'text-pink-200' : 'text-slate-400'}`}>📸 {ig.done ? 'Instagram: up (public)' : ig.busy ? ig.label : 'Instagram: not posted'}
+          {ig.ig.permalink && <> · <a href={ig.ig.permalink} target="_blank" rel="noreferrer" className="underline">{ig.ig.permalink}</a></>}</span>
+      </div>
 
       <section className="flex flex-col gap-1.5">
-        <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400">0 · Thumbnail</span>
-        <ThumbEditor key={`${runId}-${itemId}`} runId={runId} itemId={itemId} lang={pk.lang === 'Malayalam' ? 'Malayalam' : 'English'} compact />
-        <span className="text-[10px] text-slate-500">A new thumbnail is used when you publish. The one inside the video changes only if the short is remade.</span>
+        <span className={sec}>Thumbnail</span>
+        <div className="flex gap-2 items-start">
+          {th?.url ? <img src={th.url} alt="" className="w-[96px] rounded border border-slate-700" /> : <div className="w-[96px] h-[170px] rounded border border-slate-800 grid place-items-center text-[10px] text-slate-600">not made yet</div>}
+          <div className="flex-1 min-w-0">
+            <span className="text-[10px] text-slate-500">Prompt</span>
+            <p className="whitespace-pre-wrap text-[11px] text-slate-300 max-h-[170px] overflow-y-auto">{th?.prompt || 'No prompt yet — the Upload dialog writes one.'}</p>
+          </div>
+        </div>
       </section>
 
-      <section className="flex flex-col gap-1.5">
-        <div className="flex items-center gap-2">
-          <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400">1 · Title</span>
-          <button className={`${btn} ml-auto border-fuchsia-600 text-fuchsia-100`} disabled={!!busy} onClick={() => void suggest()}>
-            {busy === 'titles' ? 'Gemini is writing…' : titles.length ? 'Three new titles' : 'Suggest three titles'}
-          </button>
-        </div>
-        {titles.map((t, i) => (
-          <label key={i} className={`flex items-start gap-2 rounded border p-1.5 ${t === title ? 'border-amber-500 bg-amber-950/20' : 'border-slate-800'}`}>
-            <input type="radio" checked={t === title} onChange={() => { setTitle(t); setDirty(true); }} className="mt-1.5" />
-            <input value={t} onChange={e => { const v = e.target.value; setTitles(ts => ts.map((x, k) => (k === i ? v : x))); if (t === title) setTitle(v); setDirty(true); }}
-              className="flex-1 bg-transparent text-[12px] text-slate-100 outline-none" />
-            <span className={`text-[10px] tabular-nums ${t.length > 70 ? 'text-amber-300' : 'text-slate-600'}`}>{t.length}</span>
-          </label>
+      <section className="flex flex-col gap-1">
+        <span className={sec}>Title</span>
+        {(pk.titles.length ? pk.titles : [pk.title]).filter(Boolean).map((t, i) => (
+          <div key={i} className={`rounded border px-2 py-1 ${t === pk.title ? 'border-amber-500 bg-amber-950/20 text-slate-100' : 'border-slate-800 text-slate-400'}`}>
+            {t === pk.title ? '● ' : '○ '}{t} <span className="text-[10px] tabular-nums text-slate-600">{t.length}</span>
+          </div>
         ))}
-        {!titles.length && <input value={title} onChange={e => { setTitle(e.target.value); setDirty(true); }} placeholder="Or type a title" className={field} />}
+        {!pk.title && <span className="text-slate-500">No title yet — the Upload dialog writes three.</span>}
       </section>
 
-      <section className="flex flex-col gap-1.5">
+      <section className="flex flex-col gap-1">
         <div className="flex items-center gap-2">
-          <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400">2 · Description</span>
-          <button className={`${btn} border-slate-700 text-slate-300`} disabled={!!busy} onClick={() => setReuse(true)} title="Take the description of a video already on the channel">Reuse…</button>
-          <button className={`${btn} ml-auto border-fuchsia-600 text-fuchsia-100`} disabled={!!busy || !title.trim()} onClick={() => void describe()}>
-            {busy === 'desc' ? 'Gemini is writing…' : desc ? 'Write again' : 'Write the description'}
-          </button>
+          <span className={sec}>Description</span>
+          <button disabled={refreshing} onClick={() => void refreshRefs()} className={`${btn} ml-auto border-slate-700 text-slate-300`} title="Re-check the studies and named sources the narration quotes and rewrite that block">{refreshing ? 'Checking…' : 'Re-check studies'}</button>
         </div>
-        <textarea value={desc} onChange={e => { setDesc(e.target.value); setDirty(true); }} rows={9} className={field} placeholder="For the chosen title" />
-        <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400">Hashtags</span>
-        <textarea value={tags} onChange={e => { setTags(e.target.value); setDirty(true); }} rows={2} className={field} />
-        <span className="text-[10px] text-slate-500">{pk.standard.join(' ')} are always included.</span>
+        <p className="whitespace-pre-wrap text-[11px] text-slate-300 rounded border border-slate-800 p-2 max-h-[320px] overflow-y-auto">{pk.description || 'No description yet — the Upload dialog writes it.'}</p>
       </section>
 
-      <section className="flex flex-col gap-1.5">
-        <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400">3 · Save</span>
-        <div className="flex flex-wrap gap-1.5">
-          <button className={`${btn} border-emerald-600 text-emerald-100 font-semibold`} disabled={!!busy || !title.trim()} onClick={() => void save()}>{busy === 'save' ? 'Saving…' : dirty ? 'Saving…' : pk.file ? 'Saved ✓' : 'Save to the report folder'}</button>
-          <button className={`${btn} border-slate-700 text-slate-300`} disabled={!title} onClick={() => copy(title, 'Title')}>Copy title</button>
-          <button className={`${btn} border-slate-700 text-slate-300`} disabled={!desc} onClick={() => copy(full, 'Description and hashtags')}>Copy description</button>
-          {(pk.file || pk.video) && <button className={`${btn} border-slate-700 text-slate-300`} onClick={() => reveal(pk.file || pk.video)}>Open folder</button>}
-        </div>
-        {pk.folder && <span className="text-[10px] text-slate-500 break-all" title={pk.folder}>{pk.folder}</span>}
+      <section className="flex flex-col gap-1">
+        <span className={sec}>Hashtags</span>
+        <p className="text-[11px] text-slate-300">{pk.hashtags.join(' ')}</p>
       </section>
 
-      <PublishPanel videoId={videoId} planId={planId} saving={dirty} />
-      {reuse && <DescriptionPicker onClose={() => setReuse(false)} onPick={(v, withTags) => {
-        setDesc(v.description);
-        if (withTags) setTags(t => [...new Set([...t.split(/\s+/).filter(Boolean), ...v.tags.map(x => '#' + x.replace(/\s+/g, ''))])].join(' '));
-        setDirty(true);
-      }} />}
+      <div className="flex flex-wrap gap-1.5">
+        <button className={`${btn} border-slate-700 text-slate-300`} disabled={!pk.title} onClick={() => copy(pk.title, 'Title')}>Copy title</button>
+        <button className={`${btn} border-slate-700 text-slate-300`} disabled={!pk.description} onClick={() => copy(`${pk.description}\n\n${pk.hashtags.join(' ')}`.trim(), 'Description and hashtags')}>Copy description</button>
+        {th?.prompt && <button className={`${btn} border-slate-700 text-slate-300`} onClick={() => copy(th.prompt, 'Thumbnail prompt')}>Copy prompt</button>}
+        {(pk.file || pk.video) && <button className={`${btn} border-slate-700 text-slate-300`} onClick={() => reveal(pk.file || pk.video)}>Open folder</button>}
+      </div>
+      {pk.folder && <span className="text-[10px] text-slate-500 break-all" title={pk.folder}>{pk.folder}</span>}
+      {open && <UploadDialog videoId={videoId} planId={planId} runId={runId} itemId={itemId} onClose={() => { setOpen(false); load(); }} />}
     </div>
   );
 }

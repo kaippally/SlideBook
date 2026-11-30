@@ -558,6 +558,32 @@ def video_key(url):
     return f'yt:{vid}' if vid else url.split('?')[0].rstrip('/')
 
 
+def source_tag(url, rec_id=None):
+    """The short name of the video being debunked, printed on everything made from it — the report header, the
+    short's card, the upload title, every chat caption — so nobody has to ask which video is meant (BUG-2009):
+    'YT dQw4w9WgXcQ', 'FB 1124345660578699', 'IG C1a2b3', else 'host/last-path-part'; with the record number appended
+    ('· #22') when known."""
+    import re
+    from urllib.parse import urlparse
+    u = str(url or '')
+    yt = analysis.youtube_id(u)
+    if yt:
+        tag = f'YT {yt}'
+    else:
+        p = urlparse(u)
+        host = p.netloc.lower().removeprefix('www.').removeprefix('m.')
+        parts = [x for x in p.path.split('/') if x]
+        if 'facebook.com' in host or host == 'fb.watch':
+            m = re.search(r'/(?:reel|videos|watch)/(\d{6,})', p.path) or re.search(r'[?&]v=(\d{6,})', u) or re.search(r'/share/[rv]/([\w-]+)', p.path)
+            tag = f'FB {m.group(1)}' if m else f'FB {parts[-1] if parts else host}'
+        elif 'instagram.com' in host:
+            m = re.search(r'/(?:reel|reels|p|tv)/([\w-]+)', p.path)
+            tag = f'IG {m.group(1)}' if m else f'IG {parts[-1] if parts else host}'
+        else:
+            tag = f'{host}/{parts[-1]}' if parts else host or u[:40]
+    return f'{tag} · #{int(rec_id)}' if rec_id else tag
+
+
 def _stance_line(stance):
     # The house rules already carry the rationalist standard; another stance picked for this link is added to the brief.
     return stance.get('standing', '') if stance.get('id') not in ('neutral', 'rationalist') else ''
@@ -604,6 +630,16 @@ def _reanalyse_job(opts, crit, progress):
 
 
 def process_job(job, progress):
+    # Every Gemini call made on this thread for this job is booked to the video (db.log_activity vkey → /api/cost).
+    import paths
+    paths._ctx.vkey = video_key(job['url']) if job.get('url') else ''
+    try:
+        return _process_job(job, progress)
+    finally:
+        paths._ctx.vkey = ''
+
+
+def _process_job(job, progress):
     url = job['url']
     opts = job['options']
     crit = analysis.critique()
@@ -683,10 +719,12 @@ def process_job(job, progress):
     speakers = tr.get('speakers') or sorted({l.get('speaker') for l in tr['lines'] if l.get('speaker')})
     rec = db.save_record(video_key(url), 'debate' if debate else 'plain', url, meta['title'], meta['duration'] or 0,
                          source['video'], tr['lines'], speakers, tr.get('langCode') or '', tr.get('via') or '')
-    if opts.get('notify') and speakers:
+    # The bot hears of the record when there are speakers to name, and for a one-click debunk (it asks about the
+    # thumbnails then) even when a single speaker went unlabelled.
+    if opts.get('notify') and (speakers or opts.get('debunk')):
         import relay
         relay.post_sync({'type': 'slidebook-record', **opts['notify'], 'recordId': rec['id'], 'title': rec['title'],
-                         'speakers': speakers, 'url': url})
+                         'speakers': speakers, 'url': url, 'debunk': opts.get('debunk') or False})
     if opts.get('transcribeOnly'):
         return {'madeRecord': rec['id'], 'title': rec['title']}, None
     return _analyse_record(rec, source, opts, crit, stance, debate, stages)

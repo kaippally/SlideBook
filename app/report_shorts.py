@@ -5,6 +5,7 @@ outro, all over a ducked background score. The short is a plan on the Videos lib
 waits in the same render queue and is previewed in the Videos window like every other short."""
 import asyncio
 import hashlib
+import io
 import json
 import logging
 import re
@@ -16,6 +17,7 @@ import analysis
 import core
 import db
 import facetrack
+import privacy
 import report_html
 import shorts
 import tts
@@ -274,7 +276,9 @@ def _latinise(sc):
 def _condense(body, language):
     raw = shorts._ask(f'Shorten this analysis to at most 75 words in {language}, keeping its verdict, its key facts and its '
                       f'tone; plain sentences for a narrator, no timestamps, no lists; English names and technical terms stay in English '
-                      f'letters, never respelled in Malayalam script and never followed by their meaning in brackets. Respond ONLY with JSON {{"text":"..."}}.\n\n{body}', 0.3)
+                      f'letters, never respelled in Malayalam script and never followed by their meaning in brackets. The narrator talks about a video, '
+                      f'never a record or a transcript: never say what was not found or unclear — if the video does not say it, say '
+                      f'"the video does not say" or leave it out. Respond ONLY with JSON {{"text":"..."}}.\n\n{body}', 0.3)
     return ' '.join(str(raw.get('text') or '').split()) or body
 
 
@@ -392,7 +396,8 @@ def _paired(run, it):
 
 MAX_CLIPS = 5
 MAX_CLIP_TIME = 110.0
-MULTI_CLIP_TIME = 45.0   # each point's clips in a several-point video (each point is its own chunk; no 3:00 limit)
+MULTI_CLIP_TIME = 45.0
+SHORT_SOURCE = 45.0      # a source this short plays ONCE in a multi-point short, then every narration back to back   # each point's clips in a several-point video (each point is its own chunk; no 3:00 limit)
 
 
 def skip_ranges(rec):
@@ -647,6 +652,111 @@ def make(run_id, iid, force=False, lang=None):
     return db.get_video(v['id']), plan, True
 
 
+DEBUNK_SCHEMA = {'type': 'object', 'additionalProperties': False, 'required': ['ids'],
+                 'properties': {'ids': {'type': 'array', 'items': {'type': 'string'}}}}
+BAD_TAG = re.compile(r'FALSE|FALLAC|DODGE|MISLEAD|WRONG|UNSUPPORTED|CONTRADICT|BASELESS|INVENTED', re.I)
+
+
+def _rank(pts, count, run_id=None):
+    """The `count` most ridiculous points: Claude's pick (Sonnet, one short call), else the tagged verdicts in report order."""
+    import reasoning, time as _t
+    listing = '\n'.join(f"{p['id']} | {p.get('tag') or '-'} | {p.get('speaker') or '-'} | {_clean(p.get('headline'))} — {_clean(p.get('text'))[:300]}"
+                        for p in pts)
+    system = ('You pick the points of a fact-check report that make the best debunk video: the most ridiculous, indefensible or '
+              'plainly false statements the speaker made — the ones an audience laughs or gasps at once the rebuttal is heard. '
+              'Prefer clear factual falsehoods and named fallacies over mild or technical points; never pick a STRONG POINT or praise. '
+              'Answer with the ids only.')
+    have = {p['id'] for p in pts}
+    t0 = _t.time()
+    try:
+        r = reasoning.run(system, f'Pick the {count} best of these points (id | verdict | speaker | headline — text):\n{listing}',
+                          reasoning.ASK_MODEL, schema=DEBUNK_SCHEMA, effort='low', timeout=180)
+        u = r.get('usage') or {}
+        db.log_activity('ai', 'picking the worst points', run=int(run_id) if run_id else None, model=f'claude:{r["model"]}',
+                        tin=u.get('input_tokens', 0), tout=u.get('output_tokens', 0), usd=r.get('cost') or 0, ms=(_t.time() - t0) * 1000)
+        ids = [x for x in dict.fromkeys(str(x) for x in (r['data'] or {}).get('ids') or []) if x in have][:count]
+        if ids:
+            return ids
+    except reasoning.ClaudeError as e:
+        db.log_activity('ai', 'picking the worst points', run=int(run_id) if run_id else None, model='claude', ok=False, error=str(e), ms=(_t.time() - t0) * 1000)
+        log.warning('debunk ranking fell back to the verdict tags: %s', e)
+    bad = [p['id'] for p in pts if BAD_TAG.search(p.get('tag') or '')]
+    return (bad + [p['id'] for p in pts if p['id'] not in bad])[:count]
+
+
+def debunk(run_id, chat_id=None, lang=None, count=3, ids=None, blur=None, thumbs=None):
+    """A debunk video from the report, as ONE short in `lang` (default the report's own language): the points in
+    `ids` when the operator picked them (the Mini App's checklist), else the `count` most ridiculous timed points
+    (one-click debunk). Either way in the order they happen. With `chat_id` the rendered file goes to that Telegram
+    chat through StudioMate's bot (`_deliver`). Returns what was picked, for the bot's message."""
+    run = db.get_run(int(run_id))
+    if not run or run['kind'] != 'report':
+        raise ReportShortError('No such report.')
+    rep = json.loads(run['result'])
+    pts = [{'id': f'{si}.{ii}', **it} for si, s in enumerate(rep.get('sections') or [])
+           for ii, it in enumerate(s.get('items') or []) if _secs(it.get('t')) is not None]
+    if not pts:
+        raise ReportShortError('This report has no point with a time in the video.')
+    by = {p['id']: p for p in pts}
+    if ids:
+        picked = [x for x in dict.fromkeys(str(x) for x in ids) if x in by]
+        if not picked:
+            raise ReportShortError('None of the picked points has a time in the video.')
+        if len(picked) > MAX_CLIPS:
+            raise ReportShortError(f'Pick at most {MAX_CLIPS} points for one video.')
+    else:
+        picked = _rank(pts, max(1, min(int(count), MAX_CLIPS, len(pts))), run_id)
+    ids = sorted(picked, key=lambda x: _secs(by[x]['t']))
+    lang = _lang(run, lang)
+    v, plan, _ = make(run_id, '+'.join(ids), force=True, lang=lang)
+    # `thumbs`: the thumbnails to draw before the voice (each two Gemini calls), sent to the chat and, for the
+    # vertical one, used as the short's cover — the one-click debunk's options (BUG-2004).
+    thumbs = [a for a in (thumbs or []) if a in ASPECTS]
+    if chat_id or thumbs:
+        shorts.save_plan(v['id'], plan['id'], report={**plan['report'], 'debunk': {**({'chatId': int(chat_id)} if chat_id else {}), 'thumbs': thumbs}})
+    if blur is not None:
+        shorts.save_plan(v['id'], plan['id'], blur=bool(blur))
+    return {'videoId': v['id'], 'planId': plan['id'], 'count': len(ids), 'ids': ids, 'lang': lang,
+            'headlines': [_clean(by[x].get('headline')) for x in ids]}
+
+
+async def _deliver(vid, pid, rep, error=''):
+    """One-click debunk: the rendered short (its under-50MB Telegram copy) — or why there is none — to the chat that
+    asked, as the `slidebook-short-file` event StudioMate's bot already answers for a tap in the Mini App."""
+    import relay
+    chat = (rep.get('debunk') or {}).get('chatId')
+    if not chat:
+        return
+    ev = {'type': 'slidebook-short-file', 'chatId': chat, 'videoId': vid, 'planId': pid}
+    if error:
+        await relay.post({**ev, 'error': error})
+        return
+    p = shorts.get_plan(db.get_video(vid), pid)
+    r0 = (p.get('renders') or [None])[0] or {}
+    tg = r0.get('tg') or r0.get('url')
+    if not tg:
+        await relay.post({**ev, 'error': 'the short has no render on disk'})
+        return
+    title = ((p.get('report') or {}).get('package') or {}).get('title') or p.get('title') or 'Debunk short'
+    await relay.post({**ev, 'filePath': str(MEDIA / tg[len('/media/'):]), 'caption': f'🎯 {title}\n{short_tag(db.get_video(vid), p.get("report") or {})}\n{cost_line(vid)}'})
+
+
+def cost_line(vid):
+    """'💰 Gemini 412k tokens ≈ $0.31 · Claude $1.84 — this video so far': everything booked to the video (/api/cost)."""
+    v = db.get_video(vid)
+    if not v or not v.get('url'):
+        return ''
+    c = db.cost_for(core.video_key(v['url']))
+    g = c['gemini']
+    k = lambda n: f'{n / 1000:.0f}k' if n >= 1000 else str(n)
+    # ElevenLabs rows sit in the same bucket, billed by character (tin): named apart so the token count stays Gemini's.
+    el = {m: b for m, b in g['byModel'].items() if m.startswith('elevenlabs')}
+    el_chars, el_usd = sum(b['tin'] for b in el.values()), sum(b['usd'] for b in el.values())
+    gem = f"Gemini {k(g['tin'] + g['tout'] - el_chars)} tokens ≈ ${g['usd'] - el_usd:.2f}"
+    voice = f" · ElevenLabs {k(el_chars)} chars ≈ ${el_usd:.2f}" if el else ''
+    return f"💰 {gem}{voice} · Claude ${c['claude']['usd']:.2f} — this video so far"
+
+
 def status(run_id):
     out = []
     for v in db.list_videos():
@@ -659,7 +769,175 @@ def status(run_id):
                             'title': (r.get('package') or {}).get('title') or p['title'],
                             'state': (p.get('queue') or {}).get('state') or ('done' if rr else ''),
                             'error': (p.get('queue') or {}).get('error') or '', 'url': rr['url'] if rr else '',
-                            'youtube': {k: (r.get('publish') or {}).get(k) for k in ('state', 'videoId', 'error')}})
+                            'youtube': {k: (r.get('publish') or {}).get(k) for k in ('state', 'videoId', 'error')},
+                            'instagram': {k: (r.get('instagram') or {}).get(k) for k in ('state', 'permalink', 'error')}})
+    return out
+
+
+# ── Instagram Reels: PUBLIC at once (the one exception to the never-public rule, BUG-2002) ──
+
+def _caption(r):
+    """The Reel's caption: the title, the description, the hashtags — under Instagram's 2,200 characters."""
+    pk = r.get('package') or {}
+    if not (pk.get('title') or '').strip():
+        raise ReportShortError('Choose a title first.')
+    tags = [t for t in (pk.get('hashtags') or STANDARD_TAGS)]
+    parts = [_listing(r)['title'], (pk.get('description') or '').strip(), ' '.join(tags)]
+    cap = '\n\n'.join(x for x in parts if x)
+    return cap if len(cap) <= 2200 else (cap[:2150].rsplit(' ', 1)[0] + ' …')
+
+
+def publish_instagram(vid, pid, confirmed=False):
+    """The short to Instagram Reels through StudioMate's Page token. It is public the moment Instagram has processed
+    it, so the caller must have asked and must say `confirmed`. A Reel already up or going up is not sent twice."""
+    if not confirmed:
+        raise ReportShortError('An Instagram Reel is public at once: confirm it first.')
+    p = shorts.get_plan(db.get_video(vid), pid)
+    r = p.get('report') or {}
+    ig = r.get('instagram') or {}
+    if ig.get('state') in ('uploading', 'processing', 'publishing') or (ig.get('state') == 'done' and ig.get('mediaId')):
+        return instagram_status(vid, pid)
+    saved = export(vid, pid)
+    if not saved:
+        raise ReportShortError('This short has no render yet.')
+    out = _sm('/api/slidebook/instagram/upload', {'filePath': saved, 'caption': _caption(r), 'confirmed': True}, timeout=30)
+    shorts.save_plan(vid, pid, report={**r, 'instagram': {'uploadId': out['uploadId'], 'state': 'uploading', 'at': time.time()}})
+    return instagram_status(vid, pid)
+
+
+def instagram_status(vid, pid):
+    p = shorts.get_plan(db.get_video(vid), pid)
+    r = p.get('report') or {}
+    ig = dict(r.get('instagram') or {})
+    if ig.get('uploadId') and ig.get('state') in ('uploading', 'processing', 'publishing'):
+        try:
+            got = _sm(f'/api/slidebook/instagram/upload/{ig["uploadId"]}', timeout=15)
+            ig.update({k: got.get(k) for k in ('state', 'progress', 'mediaId', 'permalink', 'error') if got.get(k) is not None})
+        except ReportShortError as e:
+            ig.update(state='failed', error=str(e))
+        shorts.save_plan(vid, pid, report={**r, 'instagram': ig})
+    return ig
+
+
+# ── species pictures (BUG-2013) ───────────────────────────────────────────────
+# A plant, animal or other organism named in a narration is shown for two seconds while it is said: Gemini lists
+# the mentions (the first word as written, and the English Wikipedia title), the article's lead picture is fetched
+# once into media/pics, and the card overlays it, bottom-centred, over the lines not yet spoken.
+
+PIC_HOLD = 2.0
+PIC_W = 640
+PIC_BOTTOM = 1800
+WIKI_UA = 'SlideBook/0.1 (studio tool; local)'
+WIKI_RETRY = 7 * 86400
+
+
+def _species_in(text):
+    raw = shorts._ask('List every plant, animal, fungus, microbe or other living organism, species or kind that this narration names — a '
+                      'crop, a fruit, a vegetable, a seed, a spice, a herb, a fish, a bird, a bacterium — but not people, places, products, '
+                      'dishes or diseases. For each give "mention": the FIRST word of the mention exactly as it is written in the text '
+                      '(copy it unchanged, in whatever script, with any ending it carries), and "wiki": the English Wikipedia article '
+                      'title for that organism ("Peanut", "Chili pepper", "Cassava", "Chlorella", "Hibiscus sabdariffa"). At most 4, in '
+                      'the order mentioned, each organism once. Respond ONLY with JSON {"species":[{"mention":"...","wiki":"..."}]} — '
+                      '{"species":[]} when there is none.\n\n' + text, 0.1)
+    items = raw.get('species') if isinstance(raw, dict) else raw
+    return [x for x in items or [] if isinstance(x, dict) and x.get('mention') and x.get('wiki')][:4]
+
+
+def _norm_word(w):
+    return re.sub(r'[^\w\u0d00-\u0d7f]+', '', str(w)).lower()
+
+
+def mention_time(words, mention):
+    """When the first word of `mention` is spoken, from the card's timed words (None when it is not found). A Malayalam
+    word is matched by its stem: the mention copies the text's own ending, the word list carries the same word."""
+    head = _norm_word((mention or '').split()[0]) if (mention or '').split() else ''
+    if not head:
+        return None
+    for w in words or []:
+        n = _norm_word(w.get('w'))
+        if n and (n.startswith(head) or (head.startswith(n) and len(n) >= 4)):
+            return float(w['s'])
+    return None
+
+
+def wiki_picture(title):
+    """The lead picture of the English Wikipedia article `title`, fetched once into media/pics (900 px, JPEG) →
+    {url, title} or None. A miss is remembered for a week. A disambiguation or a missing page is resolved by search."""
+    import requests
+    from PIL import Image
+    from urllib.parse import quote
+    key = re.sub(r'\s+', '_', str(title).strip())
+    cache = db.get_setting('wikiPics') or {}
+    hit = cache.get(key)
+    if hit:
+        if hit.get('url') and shorts.pic_path(hit['url']):
+            return hit
+        if not hit.get('url') and time.time() - float(hit.get('at') or 0) < WIKI_RETRY:
+            return None
+    hdr = {'User-Agent': WIKI_UA}
+    found = {'url': None, 'at': time.time()}
+    try:
+        def summary(t):
+            r = requests.get(f'https://en.wikipedia.org/api/rest_v1/page/summary/{quote(t)}', headers=hdr, timeout=20)
+            return r.json() if r.status_code == 200 else {}
+        j = summary(key)
+        if not j or j.get('type') == 'disambiguation' or not (j.get('thumbnail') or {}).get('source'):
+            r = requests.get('https://en.wikipedia.org/w/api.php', headers=hdr, timeout=20,
+                             params={'action': 'query', 'list': 'search', 'srsearch': title, 'srlimit': 3, 'format': 'json'})
+            for h in (r.json().get('query') or {}).get('search') or []:
+                j = summary(h['title'].replace(' ', '_'))
+                if (j.get('thumbnail') or {}).get('source') and j.get('type') != 'disambiguation':
+                    break
+        src = (j.get('thumbnail') or {}).get('source')
+        if src:
+            # A resized thumbnail URL made by hand is refused (400) for outside clients since 2025; the pageimages API
+            # hands out an 800 px one itself. The summary's own 330 px thumbnail is the fallback.
+            try:
+                pi = requests.get('https://en.wikipedia.org/w/api.php', headers=hdr, timeout=20,
+                                  params={'action': 'query', 'prop': 'pageimages', 'pithumbsize': 800, 'titles': j.get('title') or title,
+                                          'format': 'json', 'redirects': 1}).json()
+                big = next((((pg.get('thumbnail') or {}).get('source')) for pg in (pi.get('query') or {}).get('pages', {}).values()), None)
+            except Exception:
+                big = None
+            data = requests.get(big or src, headers=hdr, timeout=60).content
+            im = Image.open(io.BytesIO(data)).convert('RGB')
+            im.thumbnail((900, 900))
+            shorts.PICS.mkdir(parents=True, exist_ok=True)
+            f = shorts.PICS / f'wiki-{hashlib.sha1(key.encode("utf-8")).hexdigest()[:16]}.jpg'
+            im.save(f, 'JPEG', quality=90)
+            found = {'url': f'/media/pics/{f.name}', 'title': j.get('title') or title, 'at': time.time()}
+    except Exception as e:
+        log.info('wikipedia picture for %r failed: %s', title, e)
+    cache[key] = found
+    db.set_setting('wikiPics', cache)
+    return found if found.get('url') else None
+
+
+def species_pics(vo):
+    """[{url, title, mention, from, to}] for one card's voice-over: every organism named, shown PIC_HOLD seconds from
+    the moment it is said (on the card's clock, LEAD included), never two at once."""
+    text = ' '.join(x for x in (vo.get('heading'), vo.get('body')) if x)
+    if not text.strip() or not vo.get('words'):
+        return []
+    try:
+        found = _species_in(text)
+    except Exception as e:
+        log.info('species lookup failed: %s', e)
+        return []
+    out, last = [], -1.0
+    for sp in found:
+        at = mention_time(vo['words'], sp['mention'])
+        if at is None or at < last:
+            continue
+        pic = wiki_picture(sp['wiki'])
+        if not pic:
+            continue
+        a = round(at + LEAD, 3)
+        b = round(min(a + PIC_HOLD, float(vo.get('dur') or 0) + LEAD), 3)
+        if b - a < 0.8:
+            continue
+        out.append({'url': pic['url'], 'title': pic['title'], 'mention': sp['mention'], 'from': a, 'to': b})
+        last = b
     return out
 
 
@@ -676,6 +954,9 @@ def _stage_voice(v, pid, progress):
     for n, x in enumerate(ids, 1):
         progress('Writing the voice-over' + (f' {n} of {len(ids)}' if len(ids) > 1 else ''))
         voices.append(voice(r['runId'], x, r.get('opts'), r.get('lang') or r.get('language'), closing=bool(refs) and n == len(ids)))
+    progress('Looking up the species it names')
+    for vo in voices:
+        vo['pics'] = species_pics(vo)
     shorts.save_plan(v['id'], pid, report={**r, 'voice': voices[0], 'voices': voices})
 
 
@@ -805,15 +1086,16 @@ def _stage_subs(v, pid, progress):
 async def work(vid, pid):
     """One report short through its stages: voice → framing → rendering → done (or failed, with the reason)."""
     v = db.get_video(vid)
+    rep = shorts.get_plan(v, pid).get('report') or {}
     if v['status'] != 'ready':
         if v['status'] == 'failed':
             shorts.set_queue(vid, pid, 'failed', f'The video download failed: {v["error"]}')
+            await _deliver(vid, pid, rep, error=f'the video download failed: {v["error"]}')
         else:
             await asyncio.sleep(3)
         await videos.publish(vid)
         return
     key = (vid, pid)
-    rep = shorts.get_plan(v, pid).get('report') or {}
     log = lambda kind, label, ok=True, error='': db.log_activity(kind, label, vid=vid, pid=pid, run=rep.get('runId'), item=rep.get('itemId'), ok=ok, error=error)
     last = ['']
 
@@ -828,6 +1110,12 @@ async def work(vid, pid):
 
     log('stage', 'Started')
 
+    # The thumbnails the one-click debunk asked for, first: they are the short's cover and go to the chat on their own.
+    if (rep.get('debunk') or {}).get('thumbs'):
+        shorts.set_queue(vid, pid, 'pictures')
+        await asyncio.to_thread(_short_thumbs, db.get_video(vid), pid, step)
+        rep = shorts.get_plan(db.get_video(vid), pid).get('report') or {}
+
     for state, kind, fn in (('voice', 'voice', _stage_voice), ('subtitles', 'subtitles', _stage_subs), ('framing', 'framing', _stage_framing),
                             ('rendering', 'reportrender', render)):
         if key in paths.aborted:
@@ -839,6 +1127,7 @@ async def work(vid, pid):
         if err and not err.startswith('Already rendered'):
             log('stage', shorts.LABELS[kind], ok=False, error=err)
             shorts.set_queue(vid, pid, 'failed', f'{shorts.LABELS[kind]}: {err}')
+            await _deliver(vid, pid, rep, error=f'{shorts.LABELS[kind]}: {err}')
             await videos.publish(vid)
             return
     if key in paths.aborted:
@@ -856,6 +1145,7 @@ async def work(vid, pid):
         log('step', f'Telegram copy ready ({(MEDIA / tg[len("/media/"):]).stat().st_size / 1048576:.1f} MB)')
     except Exception as e:
         log('stage', 'Telegram copy', ok=False, error=shorts.plain_os_error(e) if isinstance(e, OSError) else str(e)[-400:])
+    await _deliver(vid, pid, rep)
     # The points collected for this short stay saved until it has rendered; now they can go.
     r = shorts.get_plan(db.get_video(vid), pid).get('report') or {}
     if len(r.get('sequence') or r.get('itemIds') or []) > 1 and selection(r['runId']) == (r.get('sequence') or r['itemIds']):
@@ -909,19 +1199,29 @@ def _item_frame(run_id, iid):
         out.parent.mkdir(parents=True, exist_ok=True)
         paths_run([tool('ffmpeg'), '-y', '-v', 'error', '-ss', f'{t + 1:.2f}', '-i', str(src), '-frames:v', '1', '-q:v', '3', str(out)],
                        capture_output=True, creationflags=NO_WINDOW)
+        # The frame feeds the thumbnail: a private-platform video's faces and numbers are blurred before any picture is made of it.
+        if out.exists() and privacy.wanted(rec.get('url')):
+            privacy.blur_image(out)
     return f'/media/frames/{out.name}' if out.exists() else ''
 
 
-def thumb_state(run_id, iid, lang=None):
+ASPECTS = ('9:16', '16:9')   # the Short's own (vertical) and a landscape one for YouTube / the report cover (BUG-2004)
+
+
+def _aspect(a):
+    return a if a in ASPECTS else '9:16'
+
+
+def thumb_state(run_id, iid, lang=None, aspect='9:16'):
     ids = ids_of(iid)
     run = [report_item(run_id, x) for x in ids][0][0]
     lang = _lang(run, lang)
-    s = _thumb_entry(_scripts(run_id), ids, lang)
+    s = _thumb_entry(_scripts(run_id), ids, lang, _aspect(aspect))
     url = s.get('url') if s.get('url') and _media(s['url']) and _media(s['url']).exists() else ''
     picks = _photos(s.get('picks') or ([s['ref']] if s.get('ref') else [])) or [x for x in (_item_frame(run_id, i) for i in ids) if x][:3]
     people = {u: who(run_id, u) for u in picks}
     cast = [[u, people[u]['name']] for u in picks]
-    return {'lang': lang, 'prompt': s.get('prompt') or '', 'picks': picks, 'url': url, 'refs': frames(run_id),
+    return {'lang': lang, 'aspect': _aspect(aspect), 'prompt': s.get('prompt') or '', 'picks': picks, 'url': url, 'refs': frames(run_id),
             'names': _names(run_id), 'people': people,
             # The prompt was written for other photos or other names: it should be redrafted.
             'stale': bool(s.get('prompt')) and s.get('draftedFor') is not None and s.get('draftedFor') != cast}
@@ -932,32 +1232,71 @@ def _photos(urls):
     return [u for u in dict.fromkeys(urls or []) if isinstance(u, str) and _media(u) and _media(u).exists()][:6]
 
 
-def _thumb_key(ids, lang):
-    # The same points picked in another order are the same thumbnail: the key ignores the order.
-    return f'thumb:{"+".join(sorted(ids))}|{lang}'
+def _thumb_key(ids, lang, aspect='9:16'):
+    # The same points picked in another order are the same thumbnail: the key ignores the order. The landscape one
+    # is its own entry (own prompt, own picture).
+    return f'thumb:{"+".join(sorted(ids))}|{lang}' + ('|h' if aspect == '16:9' else '')
 
 
-def _thumb_entry(s, ids, lang):
+def _thumb_entry(s, ids, lang, aspect='9:16'):
     """The saved thumbnail work for these points: under the order-free key, else one saved before it existed
     (under the order the points were picked in)."""
-    have = s.get(_thumb_key(ids, lang))
-    if have:
-        return have
+    have = s.get(_thumb_key(ids, lang, aspect))
+    if have or aspect == '16:9':
+        return have or {}
     want = set(ids)
     return next((v for k, v in s.items() if k.startswith('thumb:') and k.endswith(f'|{lang}')
                  and set(k[len('thumb:'):-len(f'|{lang}')].split('+')) == want), {})
 
 
-def save_thumb(run_id, iid, lang, **fields):
+def save_thumb(run_id, iid, lang, aspect='9:16', **fields):
     ids = ids_of(iid)
     iid = '+'.join(ids)
     run, _, _ = report_item(run_id, ids[0])
     lang = _lang(run, lang)
+    aspect = _aspect(aspect)
     s = _scripts(run_id)
-    key = _thumb_key(ids, lang)
-    s[key] = {**_thumb_entry(s, ids, lang), **{k: v for k, v in fields.items() if v is not None}}
+    key = _thumb_key(ids, lang, aspect)
+    s[key] = {**_thumb_entry(s, ids, lang, aspect), **{k: v for k, v in fields.items() if v is not None}}
     db.set_setting(f'rs:{run_id}', s)
-    return thumb_state(run_id, iid, lang)
+    return thumb_state(run_id, iid, lang, aspect)
+
+
+def auto_thumb(run_id, iid, lang=None, aspect='9:16', chat_id=None, progress=None):
+    """One thumbnail with no questions asked: the prompt is drafted if there is none, the picture drawn (two Gemini
+    calls), and the picture sent to the Telegram chat that asked. For the one-click debunk and the Mini App buttons."""
+    aspect = _aspect(aspect)
+    st = thumb_state(run_id, iid, lang, aspect)
+    if not st['prompt'] or st.get('stale'):
+        if progress:
+            progress(f'Writing the {"landscape" if aspect == "16:9" else "vertical"} thumbnail prompt')
+        st = draft_thumb(run_id, iid, st['lang'], aspect=aspect)
+    if progress:
+        progress(f'Drawing the {"landscape" if aspect == "16:9" else "vertical"} thumbnail')
+    st = make_thumb(run_id, iid, st['lang'], aspect=aspect)
+    if chat_id and st.get('url'):
+        import relay
+        title = (report_item(run_id, ids_of(iid)[0])[2].get('headline') or '')[:80]
+        relay.post_sync({'type': 'slidebook-thumb', 'chatId': int(chat_id), 'imagePaths': [str(_media(st['url']))],
+                         'caption': f'🖼 {"Landscape" if aspect == "16:9" else "Vertical"} thumbnail — {title}'})
+    return st
+
+
+def _short_thumbs(v, pid, progress):
+    """The thumbnails a debunk short asked for (`report.debunk.thumbs`), made before its voice: the vertical one
+    becomes the short's own cover (`report.thumb`); each goes to the chat. A thumbnail that fails does not stop the
+    short — it is logged and the short goes on without it."""
+    r = shorts.get_plan(v, pid).get('report') or {}
+    d = r.get('debunk') or {}
+    for aspect in [a for a in (d.get('thumbs') or []) if a in ASPECTS]:
+        try:
+            st = auto_thumb(r['runId'], r['itemId'], r.get('lang') or r.get('language'), aspect, d.get('chatId'), progress)
+            if aspect == '9:16' and st.get('url'):
+                cur = shorts.get_plan(db.get_video(v['id']), pid).get('report') or {}
+                shorts.save_plan(v['id'], pid, report={**cur, 'thumb': st['url']})
+        except Exception as e:
+            log.warning('debunk short %s: %s thumbnail failed: %s', pid, aspect, e)
+            db.log_activity('stage', f'{aspect} thumbnail', vid=v['id'], pid=pid, ok=False, error=str(e)[:400])
 
 
 def _palette(path, n=5):
@@ -1021,13 +1360,16 @@ def _people(run_id, picks):
     return rows, distinct
 
 
-def draft_thumb(run_id, iid, lang=None, picks=None):
-    """Gemini writes the thumbnail prompt from the point(s): what the idea is and how to show it, vertical, dramatic light
-    in the video's own colours, and a title carrying the speaker's name. Kept, and editable before it is drawn."""
+def draft_thumb(run_id, iid, lang=None, picks=None, aspect='9:16'):
+    """Gemini writes the thumbnail prompt from the point(s): what the idea is and how to show it, vertical (or landscape
+    for the YouTube/report cover), dramatic light in the video's own colours, and a title carrying the speaker's name.
+    Kept, and editable before it is drawn."""
     ids = ids_of(iid)
     run, rep, it = report_item(run_id, ids[0])
     lang = _lang(run, lang)
-    picks = _photos(picks) or thumb_state(run_id, iid, lang)['picks']
+    aspect = _aspect(aspect)
+    shape = 'landscape 16:9 YouTube' if aspect == '16:9' else 'vertical 9:16 YouTube Shorts'
+    picks = _photos(picks) or thumb_state(run_id, iid, lang, aspect)['picks']
     colours = ', '.join(_palette(_media(picks[0]))) if picks else 'the video\'s own colours'
     rows, people = _people(run_id, picks)
     people = people or [it.get('speaker') or 'the speaker']
@@ -1038,14 +1380,14 @@ def draft_thumb(run_id, iid, lang=None, picks=None):
         sc = script(run_id, x, lang, make=True)
         points.append(f'verdict "{report_item(run_id, x)[2].get("tag") or ""}"; headline "{sc["heading"]}"; analysis "{sc["body"][:1200 // len(ids)]}"')
     raw = shorts._ask(
-        'You write prompts for an image model that makes vertical 9:16 YouTube Shorts thumbnails for a fact-checking channel. '
+        f'You write prompts for an image model that makes {shape} thumbnails for a fact-checking channel. '
         + ('The point being made: ' + points[0] + '. ' if len(points) == 1 else
            f'The Short covers {len(points)} points, and the thumbnail must sum them up in one idea: ' + ' | '.join(points) + '. ') +
         f'The attached photos, in order, are {photos}. The thumbnail must show {"all of them: " if len(people) > 1 else ""}{cast}, '
         'each one recognisable from his photo(s), and use the photos for the setting and colours too. '
         f'Write ONE prompt (English, 100-170 words) that says: the idea in one sentence (what the thumbnail must make a viewer feel or '
         f'understand), then how: a composition with {cast} large in the frame{" (say where each one stands and refer to each by his photo number)" if len(people) > 1 else ""}, '
-        'expressions and gestures that fit the verdict, one simple visual metaphor for the point, vertical 9:16, dramatic cinematic '
+        f'expressions and gestures that fit the verdict, one simple visual metaphor for the point, {shape.split(" YouTube")[0]}, dramatic cinematic '
         f'lighting with strong contrast built from the video\'s colour palette ({colours}). It must render a short bold title of at most '
         f'8 words in {lang} that includes {"the names" if len(people) > 1 else "the name"} {cast}, placed in the upper third, large and '
         'readable on a phone, and no other text, logos or watermarks. '
@@ -1053,7 +1395,7 @@ def draft_thumb(run_id, iid, lang=None, picks=None):
     prompt = ' '.join(str(raw.get('prompt') or '').split())
     if not prompt:
         raise ReportShortError('Gemini wrote no thumbnail prompt.')
-    return save_thumb(run_id, iid, lang, prompt=prompt, picks=picks, draftedFor=[[u, who(run_id, u)['name']] for u in picks])
+    return save_thumb(run_id, iid, lang, aspect, prompt=prompt, picks=picks, draftedFor=[[u, who(run_id, u)['name']] for u in picks])
 
 
 # ── a thumbnail title the operator gives is drawn exactly as given ───────────
@@ -1072,12 +1414,13 @@ def exact_title_line(title):
             f'add to it): "{title}"') if title else ''
 
 
-def make_thumb(run_id, iid, lang=None, prompt=None, picks=None):
-    """Draws the thumbnail with Gemini from the prompt and every picked photo, 9:16."""
+def make_thumb(run_id, iid, lang=None, prompt=None, picks=None, aspect='9:16'):
+    """Draws the thumbnail with Gemini from the prompt and every picked photo, 9:16 (or 16:9)."""
     from google.genai import types
     from PIL import Image
     import io
-    st = save_thumb(run_id, iid, lang, prompt=prompt, picks=_photos(picks) or None)
+    aspect = _aspect(aspect)
+    st = save_thumb(run_id, iid, lang, aspect, prompt=prompt, picks=_photos(picks) or None)
     if not st['prompt']:
         raise ReportShortError('Write the thumbnail prompt first.')
     if not st['picks']:
@@ -1096,17 +1439,17 @@ def make_thumb(run_id, iid, lang=None, prompt=None, picks=None):
             r = client.models.generate_content(
                 model=shorts.IMAGE_MODEL,
                 contents=[*photos, st['prompt'] + exact_title_line(given_title(st['prompt']))],
-                config=types.GenerateContentConfig(response_modalities=['IMAGE'], image_config=types.ImageConfig(aspect_ratio='9:16')))
+                config=types.GenerateContentConfig(response_modalities=['IMAGE'], image_config=types.ImageConfig(aspect_ratio=aspect)))
             parts = r.candidates[0].content.parts if r.candidates and r.candidates[0].content else None
             data = next((x.inline_data.data for x in parts or [] if x.inline_data and x.inline_data.data), None)
             if data:
                 THUMBS.mkdir(parents=True, exist_ok=True)
-                f = THUMBS / f'r{run_id}-{str(iid).replace(".", "_").replace("+", "-")[:40]}-{st["lang"][:2].lower()}-{time.time_ns()}.jpg'
+                f = THUMBS / f'r{run_id}-{str(iid).replace(".", "_").replace("+", "-")[:40]}-{st["lang"][:2].lower()}{"-h" if aspect == "16:9" else ""}-{time.time_ns()}.jpg'
                 Image.open(io.BytesIO(data)).convert('RGB').save(f, 'JPEG', quality=92)
                 old = _media(st.get('url'))
                 if old and old.exists():
                     old.unlink(missing_ok=True)
-                return save_thumb(run_id, iid, st['lang'], url=f'/media/thumbs/{f.name}')
+                return save_thumb(run_id, iid, st['lang'], aspect, url=f'/media/thumbs/{f.name}')
         except Exception as e:
             err = str(e)
     raise ReportShortError(f'Gemini drew no thumbnail: {err[:200]}')
@@ -1230,7 +1573,14 @@ def _lit(words, times, a, cols):
     return ' '.join(out)
 
 
-def card_ass(path, vo, tag, speaker, dur, opts):
+def short_tag(v, r):
+    """'FB 1124345660578699 · #22 · S19': the video being debunked and this short's number, on the card, in every
+    caption and in the upload title (BUG-2009)."""
+    t = core.source_tag(v.get('url') or '', r.get('recordId'))
+    return f'{t} · S{r["sid"]}' if r.get('sid') else t
+
+
+def card_ass(path, vo, tag, speaker, dur, opts, source=''):
     """The analysis: verdict badge, the headline in bold and the body in condensed type, every word lit as the voice
     reaches it, the body scrolling smoothly to keep the spoken line in view."""
     words = [w['w'] for w in vo['words']]
@@ -1245,8 +1595,11 @@ def card_ass(path, vo, tag, speaker, dur, opts):
         _style('Head', HEAD_FONT, 70, C('#FFFFFF'), C('#FFFFFF'), C('#000000'), '&H80000000', 1, 2, 2),
         _style('Body', BODY_FONT, 56, C('#FFFFFF'), C('#FFFFFF'), C('#000000'), '&H80000000', 1, 1, 1),
         _style('Bar', HEAD_FONT, 10, acc, acc, acc, acc, 1, 0, 0, 7),
+        _style('Src', BODY_FONT, 30, C('#94A3B8'), C('#94A3B8'), C('#000000'), '&H80000000', 1, 0, 0),
     ])
     end = shorts._ass_time(dur)
+    if source:
+        rows.append(f'Dialogue: 2,0:00:00.00,{end},Src,,0,0,0,,{{\\pos({W // 2},1870)\\fad(250,0)}}{shorts._esc(source)}')
     y = 250
     if tag:
         rows.append(f'Dialogue: 2,0:00:00.00,{end},Badge,,0,0,0,,{{\\pos({W // 2},{y})\\fad(250,0)}}{shorts._esc(tag.upper())}')
@@ -1383,9 +1736,23 @@ def render(v, pid, progress):
     thumb = thumb if thumb and thumb.exists() else None
     cards = [LEAD + vo['dur'] + TAIL if vo else 0.0 for vo in voices]
     titled = [not g.get('insert') and len(g['segments']) > 1 and is_contradiction(g['tag']) for g in groups]
-    lengths = [float(g['dur']) if g.get('insert') else
-               sum(sg['range'][1] - sg['range'][0] for sg in g['segments']) + (TITLE_HOLD if titled[gi] else 0) + cards[gi]
-               for gi, g in enumerate(groups)]
+    # A short source, or points whose clips are the same seconds over again: the clip plays ONCE (the span of every
+    # point's moments), then every point's narration back to back (Nishad, 2026-11-30, BUG-2010). Repeating the same
+    # ten seconds before each card wasted the viewer's time.
+    segs_all = sorted((sg for g in groups if not g.get('insert') for sg in g['segments']), key=lambda sg: sg['range'][0])
+    union = [segs_all[0]['range'][0], max(sg['range'][1] for sg in segs_all)] if segs_all else None
+    vdur = float(v.get('duration') or rec.get('duration') or 0)
+    one_clip = bool(union) and len(points) > 1 and not any(g.get('insert') for g in groups) and (
+        (0 < vdur <= SHORT_SOURCE) or sum(sg['range'][1] - sg['range'][0] for sg in segs_all) > 1.3 * (union[1] - union[0]))
+    if one_clip:
+        union[1] = min(union[1], union[0] + MAX_CLIP_TIME)
+        titled = [False for _ in groups]
+        lengths = [cards[gi] for gi, g in enumerate(groups)]
+        lengths[0] += union[1] - union[0]
+    else:
+        lengths = [float(g['dur']) if g.get('insert') else
+                   sum(sg['range'][1] - sg['range'][0] for sg in g['segments']) + (TITLE_HOLD if titled[gi] else 0) + cards[gi]
+                   for gi, g in enumerate(groups)]
     odur = _seconds(outro) if outro else 0.0
     main = (THUMB_HOLD if thumb else 0.0) + sum(lengths)
     total = main + odur
@@ -1404,10 +1771,23 @@ def render(v, pid, progress):
         for si, sg in enumerate(g['segments']):
             seg_ass(work / f'seg{gi}_{si}.ass', lines_of(sg), sg['range'][0], sg['range'][1], opts,
                     report_html._clock(sg['at']) if many and sg.get('at') is not None else '')
-        card_ass(work / f'card{gi}.ass', voices[gi], g['tag'], g['speaker'], cards[gi], opts)
+        card_ass(work / f'card{gi}.ass', voices[gi], g['tag'], g['speaker'], cards[gi], opts, short_tag(v, r))
         if titled[gi]:
             title_ass(work / f'title{gi}.ass', g['tag'], voices[gi].get('heading') or p['title'], TITLE_HOLD, opts)
-    fp = _fingerprint({'src': _stat(src), 'groups': [[sg['range'] for sg in g['segments']] for g in groups], 'crop': [cw, ch],
+    # Faces and phone numbers pixelated in every clip of a private-platform video (privacy.py, BUG-1999): each segment
+    # becomes a blurred copy at the source's size and rate, kept with the modules, and the clip module reads that.
+    blur = privacy.blur_on(p, v)
+
+    def blurred(s0, sd):
+        out = MODULES / f'blur-{_fingerprint({"src": _stat(src), "range": [s0, sd], "v": 1})[:24]}.mp4'
+        if not (out.is_file() and out.stat().st_size):
+            MODULES.mkdir(parents=True, exist_ok=True)
+            privacy.blur_clip(src, s0, sd, out, progress)
+        return out
+
+    if one_clip:
+        seg_ass(work / 'union.ass', lines_of(segs_all[0]), union[0], union[1], opts, '')
+    fp = _fingerprint({'src': _stat(src), 'groups': [[sg['range'] for sg in g['segments']] for g in groups], 'crop': [cw, ch], 'blur': blur, 'oneClip': union if one_clip else None,
                        'tracks': [path_of(sg) for g in groups for sg in g['segments']], 'voices': [_stat(f) for f in voice_fs if f], 'inserts': [_stat(Path(g['insert'])) for g in groups if g.get('insert')],
                        'ass': sorted((f.name, f.read_text(encoding='utf-8')) for f in work.glob('*.ass')),
                        'outro': _stat(outro), 'music': _stat(music), 'thumb': _stat(thumb), 'logo': _stat(LOGO_PNG), 'opts': opts, 'v': 6})
@@ -1455,29 +1835,56 @@ def render(v, pid, progress):
                      f'fade=t=in:d={FADE:.3f},fade=t=out:st={max(0.0, dur - FADE):.3f}:d={FADE:.3f}[vc];{audio}')
             parts_of.append(module('insert', {'src': _stat(ins), 'dur': dur}, ['-i', str(ins)], graph))
             continue
-        for si, sg in enumerate(g['segments']):
+        if one_clip:
+            if gi == 0:
+                u0, u1 = union
+                ud = u1 - u0
+                graph = (f"[0:v]crop=w={cw}:h={ch}:x='{facetrack.crop_x_expr(path_of(segs_all[0]), vw, cw)}':y={cy},scale={W}:{H},setsar=1,fps=30,"
+                         f"format=yuv420p,ass=filename=union.ass:fontsdir=.:shaping=complex,"
+                         f"fade=t=in:d={FADE:.3f},fade=t=out:st={max(0.0, ud - FADE):.3f}:d={FADE:.3f}[vc];"
+                         f'[0:a]{norm},afade=t=in:d=0.12,afade=t=out:st={max(0.0, ud - 0.35):.3f}:d=0.35[ac]')
+                clip_in = ['-i', str(blurred(u0, ud))] if blur else ['-ss', f'{u0:.3f}', '-t', f'{ud:.3f}', '-i', str(src)]
+                parts_of.append(module('clip', {'src': _stat(src), 'range': [u0, u1], 'ass': ass('union.ass'), 'blur': blur}, clip_in, graph))
+            segs = []
+        else:
+            segs = g['segments']
+        for si, sg in enumerate(segs):
             s0, s1 = sg['range']
             sd = s1 - s0
             graph = (f"[0:v]crop=w={cw}:h={ch}:x='{facetrack.crop_x_expr(path_of(sg), vw, cw)}':y={cy},scale={W}:{H},setsar=1,fps=30,"
                      f"format=yuv420p,ass=filename=seg{gi}_{si}.ass:fontsdir=.:shaping=complex,"
                      f"fade=t=in:d={FADE:.3f},fade=t=out:st={max(0.0, sd - FADE):.3f}:d={FADE:.3f}[vc];"
                      f'[0:a]{norm},afade=t=in:d=0.12,afade=t=out:st={max(0.0, sd - 0.35):.3f}:d=0.35[ac]')
-            parts_of.append(module('clip', {'src': _stat(src), 'range': [s0, s1], 'ass': ass(f'seg{gi}_{si}.ass')},
-                                   ['-ss', f'{s0:.3f}', '-t', f'{sd:.3f}', '-i', str(src)], graph))
+            clip_in = ['-i', str(blurred(s0, sd))] if blur else ['-ss', f'{s0:.3f}', '-t', f'{sd:.3f}', '-i', str(src)]
+            parts_of.append(module('clip', {'src': _stat(src), 'range': [s0, s1], 'ass': ass(f'seg{gi}_{si}.ass'), 'blur': blur},
+                                   clip_in, graph))
             if titled[gi] and si == 0:
                 graph = (f'color=c=black:s={W}x{H}:r=30:d={TITLE_HOLD:.3f},format=yuv420p,ass=filename=title{gi}.ass:fontsdir=.:shaping=complex[vc];'
                          f'anullsrc=r=48000:cl=stereo,atrim=duration={TITLE_HOLD:.3f}[ac]')
                 parts_of.append(module('title', {'ass': ass(f'title{gi}.ass')}, [], graph))
-        last = g['segments'][-1]['range']
+        last = union if one_clip else g['segments'][-1]['range']
         still = work / f'last{gi}.png'
         card = cards[gi]
         at = max(0.0, last[1] - 0.08)
-        left = int(facetrack.left_at(path_of(g['segments'][-1]), last[1] - last[0], vw, cw))
+        left = int(facetrack.left_at(path_of(segs_all[0] if one_clip else g['segments'][-1]), last[1] - last[0], vw, cw))
+        # The species pictures (BUG-2013): each one an input looped for its two seconds, faded in and out through its
+        # alpha, shifted to its moment and laid bottom-centred OVER the text (the lines not yet spoken), under the fade.
+        pics = [x for x in (voices[gi].get('pics') or []) if shorts.pic_path(x['url']) and x['to'] > x['from']]
+        pic_in, pic_g, cur = [], [], 'c0'
+        for j, x in enumerate(pics):
+            d = x['to'] - x['from']
+            pic_in += ['-loop', '1', '-framerate', '30', '-t', f'{d:.3f}', '-i', str(shorts.pic_path(x['url']))]
+            pic_g.append(f'[{2 + j}:v]scale={PIC_W}:-2,format=rgba,pad=iw+24:ih+24:12:12:color=black@0.7,'
+                         f'fade=t=in:st=0:d=0.3:alpha=1,fade=t=out:st={max(0.0, d - 0.3):.3f}:d=0.3:alpha=1,setpts=PTS-STARTPTS+{x["from"]:.3f}/TB[p{j}]')
+            pic_g.append(f'[{cur}][p{j}]overlay=x=(W-w)/2:y={PIC_BOTTOM}-h:eof_action=pass:format=auto[c{j + 1}]')
+            cur = f'c{j + 1}'
         graph = (f'[0:v]crop={cw}:{ch}:{left}:{cy},scale={W}:{H},setsar=1,gblur=sigma=30,eq=brightness=-0.30:saturation=0.7,fps=30,'
-                 f'format=yuv420p,ass=filename=card{gi}.ass:fontsdir=.:shaping=complex,fade=t=in:d={FADE:.3f},fade=t=out:st={card - FADE:.3f}:d={FADE:.3f}[vc];'
+                 f'format=yuv420p,ass=filename=card{gi}.ass:fontsdir=.:shaping=complex[c0];' + ''.join(g_ + ';' for g_ in pic_g) +
+                 f'[{cur}]format=yuv420p,fade=t=in:d={FADE:.3f},fade=t=out:st={card - FADE:.3f}:d={FADE:.3f}[vc];'
                  f'[1:a]{norm},adelay={int(LEAD * 1000)}:all=1,apad=whole_dur={card:.3f},atrim=duration={card:.3f}[ac]')
-        parts_of.append(module('card', {'src': _stat(src), 'still': at, 'voice': _stat(voice_fs[gi]), 'ass': ass(f'card{gi}.ass')},
-                               ['-loop', '1', '-framerate', '30', '-t', f'{card:.3f}', '-i', str(still), '-i', str(voice_fs[gi])], graph,
+        parts_of.append(module('card', {'src': _stat(src), 'still': at, 'voice': _stat(voice_fs[gi]), 'ass': ass(f'card{gi}.ass'),
+                                        'pics': [[_stat(shorts.pic_path(x['url'])), x['from'], x['to']] for x in pics]},
+                               ['-loop', '1', '-framerate', '30', '-t', f'{card:.3f}', '-i', str(still), '-i', str(voice_fs[gi]), *pic_in], graph,
                                before=lambda at=at, still=still: paths_run([*ff, '-ss', f'{at:.3f}', '-i', str(src), '-frames:v', '1', str(still)],
                                                                            check=True, capture_output=True, creationflags=NO_WINDOW)))
     log.info('report short %s: %d modules made, %d reused', pid, len(made), len(reused))
@@ -1721,9 +2128,37 @@ def _propose_dois(cites):
     return (out + [''] * len(cites))[:len(cites)]
 
 
+def _crossref_search(cite):
+    """Crossref's bibliographic search for a citation — the fallback when Gemini has no DOI or its DOI does not check
+    out. The candidates are still put through _verified, so a wrong hit is dropped, never listed."""
+    import time as _t
+    import urllib.parse
+    import urllib.request
+    global _last_crossref
+    surname, year, journal, ctx = cite
+    wait = 1.0 - (_t.time() - _last_crossref)
+    if wait > 0:
+        _t.sleep(wait)
+    _last_crossref = _t.time()
+    q = urllib.parse.urlencode({'query.author': surname, 'query.bibliographic': f'{surname} {year} {journal}'.strip(), 'rows': 5,
+                                'filter': f'from-pub-date:{year - 1},until-pub-date:{year + 1}'})
+    req = urllib.request.Request(f'https://api.crossref.org/works?{q}', headers={'User-Agent': 'SlideBook/1.0 (reference check)'})
+    try:
+        with urllib.request.urlopen(req, timeout=25) as resp:
+            return [m.get('DOI') for m in json.load(resp)['message'].get('items') or [] if m.get('DOI')]
+    except Exception as e:
+        log.info('crossref search failed for %s %s: %s', surname, year, e)
+        return []
+
+
+RETRY_FAILED_REFS = 7 * 86400
+
+
 def references(vid, pid):
     """The peer-reviewed studies the short quotes, each confirmed against its DOI's Crossref record, kept on the short
-    as report.references. Checked citations are cached, so a study is looked up once."""
+    as report.references. A found study is cached for good; a lookup that found nothing is retried after a week
+    (BUG-2010: a None cached for ever meant a study was never listed once a first attempt failed). Gemini's DOI is
+    tried first, then Crossref's own search, every candidate verified against the cited author and year."""
     p = shorts.get_plan(db.get_video(vid), pid)
     r = p['report']
     lang = r.get('lang') or r.get('language')
@@ -1740,27 +2175,83 @@ def references(vid, pid):
                 cites.append(c)
     cache = db.get_setting('referenceCache') or {}
     key = lambda c: f'{c[0]}|{c[1]}|{c[2]}'.lower()
-    todo = [c for c in cites if key(c) not in cache]
+
+    def stale(v):
+        return v is None or (isinstance(v, dict) and v.get('failedAt') and time.time() - v['failedAt'] > RETRY_FAILED_REFS)
+
+    todo = [c for c in cites if key(c) not in cache or stale(cache.get(key(c)))]
     if todo:
-        for c, doi in zip(todo, _propose_dois(todo)):
-            try:
-                cache[key(c)] = _verified(c, doi) if doi else None
-            except Exception as e:
-                log.info('crossref check failed for %s %s (%s): %s', c[0], c[1], doi, e)
+        proposed = _propose_dois(todo)
+        for c, doi in zip(todo, proposed):
+            found = None
+            for cand in [d for d in [doi] + _crossref_search(c) if d]:
+                try:
+                    found = _verified(c, cand)
+                except Exception as e:
+                    log.info('crossref check failed for %s %s (%s): %s', c[0], c[1], cand, e)
+                if found:
+                    break
+            cache[key(c)] = found or {'failedAt': time.time()}
         db.set_setting('referenceCache', cache)
     found = []
     for c in cites:
         ref = cache.get(key(c))
-        if ref and ref['doi'] not in {f['doi'] for f in found}:
+        if ref and ref.get('doi') and ref['doi'] not in {f['doi'] for f in found}:
             found.append(ref)
-    shorts.save_plan(vid, pid, report={**shorts.get_plan(db.get_video(vid), pid)['report'], 'references': found})
+    # A named source that is one of the listed studies ("Cochrane review 2010" beside the Cochrane DOI) is not said twice.
+    listed = ' '.join(f'{f.get("cite", "")} {f.get("journal", "")} {f.get("title", "")}' for f in found).lower()
+    mentions = [m for m in _mentions(vid, pid)
+                if not any(w in listed for w in re.findall(r'[a-z]{5,}|\d{4}', m.lower()) if w not in ('review', 'study', 'guideline', 'report'))]
+    shorts.save_plan(vid, pid, report={**shorts.get_plan(db.get_video(vid), pid)['report'], 'references': found, 'mentions': mentions})
     return found
 
 
-def _ref_lines(refs, lang):
-    if not refs:
+def _mentions(vid, pid):
+    """The sources the narration names WITHOUT an author-year citation — a WHO guideline, a CDC advisory, a Cochrane
+    review named by body and year — as the narration names them (no link is invented). Listed under the studies so the
+    description says everything the voice said (BUG-2010)."""
+    p = shorts.get_plan(db.get_video(vid), pid)
+    r = p['report']
+    text = ' '.join((vo.get('heading') or '') + ' ' + (vo.get('body') or '') for vo in (r.get('voices') or []))
+    if not text.strip():
+        return []
+    try:
+        raw = shorts._ask('From this narration, list every institutional or named source it relies on that is NOT an author-year '
+                          'citation: guidelines, advisories, reviews, reports (e.g. "WHO 2015 guideline on sugars", "CDC advice on '
+                          'infant botulism", "Cochrane review 2010"). Name each exactly as the narration does, in English, with the '
+                          'year when the narration gives one; never add a source the narration does not name and never add links. '
+                          'Respond ONLY with JSON {"sources":["...", "..."]}.\n\n' + text[:6000], 0.0)
+        return [' '.join(str(x).split())[:160] for x in (raw.get('sources') or []) if str(x).strip()][:8]
+    except Exception as e:
+        log.info('mentions lookup failed: %s', e)
+        return []
+
+
+def refresh_references(vid, pid):
+    """Recompute the studies and the named sources for a short and rewrite the block in its saved description, keeping
+    everything the operator wrote above it (BUG-2010). Returns the package."""
+    refs = references(vid, pid)
+    p = shorts.get_plan(db.get_video(vid), pid)
+    r = p['report']
+    lang = r.get('lang') or r.get('language') or 'English'
+    pk = r.get('package') or {}
+    desc = pk.get('description') or ''
+    for head in REF_HEAD.values():
+        i = desc.find(head)
+        if i >= 0:
+            desc = desc[:i].rstrip()
+    desc += _ref_lines(refs, lang, r.get('mentions'))
+    _save_package(vid, pid, description=desc)
+    return package_state(vid, pid)
+
+
+def _ref_lines(refs, lang, mentions=None):
+    """The numbered studies, then the named sources, under one heading — '' when there is nothing to say."""
+    mentions = [m for m in (mentions or []) if m]
+    if not refs and not mentions:
         return ''
     rows = [f'{n}. {x["cite"]}. {x["title"]}. {x["journal"]}. {x["url"]}' for n, x in enumerate(refs, 1)]
+    rows += [f'• {m}' for m in mentions]
     return f'\n\n{REF_HEAD.get(lang, REF_HEAD["English"])}\n' + '\n'.join(rows)
 
 
@@ -1837,7 +2328,7 @@ def package_description(vid, pid, title=None):
     if yt or rec.get('url'):
         desc += f'\n\nOriginal video: {f"https://www.youtube.com/watch?v={yt}" if yt else rec["url"]}'
     refs = p['report'].get('references')
-    desc += _ref_lines(references(vid, pid) if refs is None else refs, lang)
+    desc += _ref_lines(references(vid, pid) if refs is None else refs, lang, (shorts.get_plan(db.get_video(vid), pid)['report']).get('mentions'))
     tags = _tags(raw.get('hashtags') or [], short=float(p.get('length') or 0) <= shorts.LIMIT)
     _save_package(vid, pid, title=title, description=desc, hashtags=tags)
     return package_state(vid, pid)
@@ -1921,21 +2412,52 @@ def publish(vid, pid, privacy, publish_at='', confirmed=False):
     saved = export(vid, pid)
     if not saved:
         raise ReportShortError('This short has no render yet.')
+    meta = _listing(r)
+    db.set_setting('publishPrefs', {**publish_prefs(), 'privacy': privacy, **({'at': publish_at} if publish_at else {})})
+    out = _sm('/api/slidebook/youtube/upload', {
+        'filePath': saved, **{k: meta[k] for k in ('title', 'description', 'tags', 'thumbnailPath')},
+        'privacy': privacy, 'publishAt': publish_at or None, 'confirmed': bool(confirmed)}, timeout=30)
+    shorts.save_plan(vid, pid, report={**r, 'publish': {'uploadId': out['uploadId'], 'privacy': privacy, 'publishAt': publish_at,
+                                                       'state': 'uploading', 'at': time.time(), 'uploaded': _sent(meta)}})
+    return publish_status(vid, pid)
+
+
+def _listing(r):
+    """What goes to YouTube for this short, from its package: title, the description with the hashtags under it, the
+    tags, and the thumbnail file (when there is one)."""
     pk = r.get('package') or {}
     if not (pk.get('title') or '').strip():
         raise ReportShortError('Choose a title first.')
     tags = [t for t in (pk.get('hashtags') or STANDARD_TAGS)]
     desc = (pk.get('description') or '').strip()
-    desc = f'{desc}\n\n{" ".join(tags)}'.strip()
     st = thumb_state(r['runId'], r['itemId'], r.get('lang') or r.get('language'))
     thumb = _media(st.get('url') or r.get('thumb'))
-    db.set_setting('publishPrefs', {**publish_prefs(), 'privacy': privacy, **({'at': publish_at} if publish_at else {})})
-    out = _sm('/api/slidebook/youtube/upload', {
-        'filePath': saved, 'title': pk['title'], 'description': desc, 'tags': [t.lstrip('#') for t in tags],
-        'privacy': privacy, 'publishAt': publish_at or None, 'confirmed': bool(confirmed),
-        'thumbnailPath': str(thumb) if thumb and thumb.exists() else None}, timeout=30)
-    shorts.save_plan(vid, pid, report={**r, 'publish': {'uploadId': out['uploadId'], 'privacy': privacy, 'publishAt': publish_at,
-                                                       'state': 'uploading', 'at': time.time()}})
+    rec = db.get_record(r['recordId'], full=False) if r.get('recordId') else None
+    tag = short_tag({'url': rec['url']}, r) if rec else ''
+    title = pk['title'].strip()
+    if tag and tag not in title:
+        title = f'{title[:100 - len(tag) - 3].rstrip()} [{tag}]'
+    return {'title': title, 'description': f'{desc}\n\n{" ".join(tags)}'.strip(), 'tags': [t.lstrip('#') for t in tags],
+            'thumbnailPath': str(thumb) if thumb and thumb.exists() else None}
+
+
+def _sent(meta):
+    """The listing as it was last sent to YouTube — the panel compares the package to this to offer an Update."""
+    return {'title': meta['title'], 'description': meta['description'], 'tags': meta['tags'], 'thumb': meta['thumbnailPath'] or ''}
+
+
+def publish_update(vid, pid):
+    """The title, description, hashtags and thumbnail of a short already on YouTube, changed there to what the package
+    says now (BUG-2000). Privacy is not touched."""
+    p = shorts.get_plan(db.get_video(vid), pid)
+    r = p.get('report') or {}
+    pub = dict(r.get('publish') or {})
+    if not pub.get('videoId'):
+        raise ReportShortError('This short is not on YouTube yet.')
+    meta = _listing(r)
+    out = _sm('/api/slidebook/youtube/update', {'videoId': pub['videoId'], **meta}, timeout=60)
+    pub.update({'uploaded': _sent(meta), 'updatedAt': time.time(), 'error': out.get('warning') or ''})
+    shorts.save_plan(vid, pid, report={**r, 'publish': pub})
     return publish_status(vid, pid)
 
 
@@ -1968,4 +2490,9 @@ def publish_status(vid, pid):
         shorts.save_plan(vid, pid, report={**r, 'publish': pub})
     if pub.get('videoId'):
         pub['url'] = f'https://youtu.be/{pub["videoId"]}'
+        # Changed since it went up? (An upload made before this was recorded has no snapshot and counts as changed.)
+        try:
+            pub['stale'] = _sent(_listing(r)) != (pub.get('uploaded') or None)
+        except ReportShortError:
+            pub['stale'] = False
     return pub

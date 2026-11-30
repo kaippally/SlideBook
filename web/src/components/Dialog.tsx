@@ -1,6 +1,7 @@
 import { useEffect, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { api } from '../lib/api';
+import { installExternalLinks } from '../lib/open';
 
 // Every dialog answers the same two keys: Esc closes, Enter accepts (not inside a textarea).
 const stack: number[] = [];
@@ -73,40 +74,28 @@ export function askConfirm(title: string, text: string, { label = 'OK', danger =
 // The app checks GitHub on every launch (app/updater.py). A downloaded update is offered with its change list;
 // after it is applied, the new version says once what changed.
 
-type UpdateInfo = { state: string; version: string; notes: string; current: string; applied?: { version: string; notes: string } };
+type UpdateInfo = { version: string; build: number; built: string };
 
+// The updater and the exe are gone (BUG-2007): SlideBook is the PM2 service, deployed by build.ps1. What the window
+// title used to say ("SlideBook 0.1.0 · build N") the browser tab says now, re-read each minute so a restarted
+// service shows its new number.
 function UpdateNotice() {
-  const [u, setU] = useState<UpdateInfo | null>(null);
-  const [later, setLater] = useState(false);
   useEffect(() => {
-    const load = () => void api<UpdateInfo>('/api/update').then(setU).catch(() => {});
+    const load = () => void api<UpdateInfo>('/api/update').then(u => {
+      const page = location.pathname.startsWith('/videos') ? 'SlideBook Videos' : location.pathname.startsWith('/output') ? 'SlideBook Output' : 'SlideBook';
+      document.title = `${page} ${u.version} · build ${u.build} (${u.built})`;
+    }).catch(() => {});
     load();
     const t = window.setInterval(load, 60000);
     return () => window.clearInterval(t);
   }, []);
-  if (u?.applied) {
-    const close = () => { void api('/api/update/seen', { method: 'POST' }).catch(() => {}); setU({ ...u, applied: undefined }); };
-    return (
-      <Dialog title={`SlideBook updated to ${u.applied.version}`} onClose={close} onAccept={close} acceptLabel="OK" width="w-[560px]">
-        <p className="mb-2 text-slate-400">What changed:</p>
-        <div className="whitespace-pre-line">{u.applied.notes || 'No notes for this release.'}</div>
-      </Dialog>
-    );
-  }
-  if (u?.state === 'ready' && !later) {
-    return (
-      <Dialog title={`SlideBook ${u.version} is ready`} onClose={() => setLater(true)} acceptLabel="Restart and update" width="w-[560px]"
-        onAccept={() => void api('/api/update/apply', { method: 'POST' }).catch(e => notify(`Update: ${e?.message ?? e}`, 'error'))}>
-        <p className="mb-2 text-slate-400">You have {u.current}. It updates now, or by itself the next time SlideBook starts. What changed:</p>
-        <div className="whitespace-pre-line">{u.notes || 'No notes for this release.'}</div>
-      </Dialog>
-    );
-  }
   return null;
 }
 
 export function NoticeHost() {
   const [list, setList] = useState<Notice[]>([]);
+  // Every React root mounts this, so every page gets the outside-link opener (lib/open.ts).
+  useEffect(() => { installExternalLinks(); }, []);
   const [ask, setAsk] = useState<Ask | null>(asking);
   useEffect(() => { subs.add(setList); return () => { subs.delete(setList); }; }, []);
   useEffect(() => { askSubs.add(setAsk); return () => { askSubs.delete(setAsk); }; }, []);

@@ -3,7 +3,7 @@ from pathlib import Path
 
 from aiohttp import WSMsgType, web
 
-import analysis, bot, core, db, relay, shorts, videos
+import analysis, bot, core, db, relay, shorts, tts, videos
 from paths import DATA, DIST, FONTS, MEDIA, PORT, USER_SFX
 
 log = logging.getLogger('slidebook')
@@ -497,7 +497,7 @@ async def analyse(req):
     book_id = body.get('bookId')
     if body.get('mode') == 'live':
         book_id = (core.state.get('live') or {}).get('bookId')
-    opts = {k: body[k] for k in ('language', 'stanceId', 'instruction', 'kind', 'examine', 'speakers', 'context', 'expectation', 'notify', 'transcribeOnly')
+    opts = {k: body[k] for k in ('language', 'stanceId', 'instruction', 'kind', 'examine', 'speakers', 'context', 'expectation', 'notify', 'transcribeOnly', 'debunk')
             if body.get(k)}
     if body.get('lang') in LANGS:
         opts['language'] = LANGS[body['lang']]
@@ -705,7 +705,7 @@ async def reports_list(_):
             cover = result.get('cover') if str(result.get('cover') or '').startswith('/media/') else thumb
             out.append({'id': run['id'], 'version': run['version'], 'request': run['prompt'], 'title': title, 'createdAt': run['created_at'], 'cover': cover,
                         'language': (run.get('usage') or {}).get('language', ''),
-                        'recordId': rec['id'], 'recordTitle': rec['title'], 'url': rec['url']})
+                        'recordId': rec['id'], 'recordTitle': rec['title'], 'url': rec['url'], 'sourceTag': core.source_tag(rec['url'], rec['id'])})
     return ok(sorted(out, key=lambda x: -x['createdAt']))
 
 
@@ -751,6 +751,7 @@ async def run_report_html(req):
         raise web.HTTPNotFound(text='no such report')
     rec = db.get_record(run['record_id'], full=False) or {}
     page = report_html.render(json.loads(run['result']), url=rec.get('url', ''), video_id=analysis.youtube_id(rec.get('url') or ''),
+                              source=core.source_tag(rec.get('url', ''), rec.get('id')),
                               made_at=run['created_at'], screen=req.query.get('screen') == '1',
                               tally=_report_tally(run, rec), language=(run.get('usage') or {}).get('language', ''), run_id=run['id'] if req.query.get('app') == '1' else None)
     return web.Response(text=page, content_type='text/html', charset='utf-8', headers={'Cache-Control': 'no-store'})
@@ -867,7 +868,8 @@ async def run_get(req):
     if not run:
         raise web.HTTPNotFound(text='no such run')
     rec = db.get_record(run['record_id'], full=False) or {}
-    return ok({**run, 'url': rec.get('url'), 'title': rec.get('title'), 'videoId': analysis.youtube_id(rec.get('url') or '')})
+    return ok({**run, 'url': rec.get('url'), 'title': rec.get('title'), 'videoId': analysis.youtube_id(rec.get('url') or ''),
+               'sourceTag': core.source_tag(rec.get('url') or '', rec.get('id'))})
 
 
 # ── report shorts (a report point → a finished vertical Short) ───────────────
@@ -891,8 +893,8 @@ def _rs_bad(fn):
 @routes.get('/api/short-defaults')
 @_rs_bad
 async def short_defaults_get(_, rs):
-    import tts
-    return ok({'defaults': rs.defaults(), 'assets': rs.assets(), 'voices': tts.VOICES, 'paces': list(tts.PACES)})
+    voices = await asyncio.to_thread(tts.voices)
+    return ok({'defaults': rs.defaults(), 'assets': rs.assets(), 'voices': voices, 'paces': list(tts.PACES), 'provider': tts.provider()})
 
 
 @routes.put('/api/short-defaults')
@@ -1007,6 +1009,62 @@ async def report_shorts_many(req, rs):
     return ok(out)
 
 
+@routes.post('/api/runs/{id}/shorts/debunk')
+@_rs_bad
+async def report_debunk(req, rs):
+    """A debunk video from this report as ONE short in the given language (default the report's own): the points in
+    `ids` when the operator picked them, else the `count` most ridiculous (Claude ranks them — one-click debunk).
+    `chatId` gets the rendered file through StudioMate's bot."""
+    body = (await req.json()) if req.can_read_body else {}
+    out = await asyncio.to_thread(rs.debunk, req.match_info['id'], body.get('chatId'), body.get('lang'), int(body.get('count') or 3),
+                                  body.get('ids') or None, body.get('blur') if isinstance(body.get('blur'), bool) else None,
+                                  body.get('thumbs') if isinstance(body.get('thumbs'), list) else None)
+    asyncio.ensure_future(shorts.queue_worker())
+    await videos.publish(out['videoId'])
+    return ok(out)
+
+
+DEBUNK_OPTS = ('english', 'malayalam', 'thumbV', 'thumbH')
+
+
+@routes.get('/api/records/{id}/debunk-options')
+async def debunk_options_get(req):
+    """The one-click debunk's options for this video — which reports (English, Malayalam) and which thumbnails
+    (vertical, landscape) — as set from the link menu, the transcript message in Telegram, or the Mini App. Each
+    option is a Gemini charge, so nothing is on unless it was asked for (BUG-2004)."""
+    r = record_or_404(req.match_info['id'], full=False)
+    return ok({k: bool((db.get_setting(f'debunk:{r["id"]}') or {}).get(k)) for k in DEBUNK_OPTS})
+
+
+@routes.put('/api/records/{id}/debunk-options')
+async def debunk_options_put(req):
+    r = record_or_404(req.match_info['id'], full=False)
+    body = await req.json()
+    cur = db.get_setting(f'debunk:{r["id"]}') or {}
+    cur.update({k: bool(body[k]) for k in DEBUNK_OPTS if k in body})
+    db.set_setting(f'debunk:{r["id"]}', cur)
+    return ok({k: bool(cur.get(k)) for k in DEBUNK_OPTS})
+
+
+@routes.post('/api/videos/{id}/plans/{pid}/thumb-auto')
+@_rs_bad
+async def plan_thumb_auto(req, rs):
+    """One thumbnail for a report short with no questions (prompt drafted if needed, picture drawn, sent to `chatId`):
+    the Mini App's Vertical / Horizontal thumbnail buttons. Two Gemini calls."""
+    v = video_or_404(req)
+    body = (await req.json()) if req.can_read_body else {}
+    p = shorts.get_plan(v, int(req.match_info['pid']))
+    r = p.get('report') or {}
+    if not r.get('runId'):
+        return bad('That short is not a report short.')
+    aspect = body.get('aspect') if body.get('aspect') in rs.ASPECTS else '9:16'
+    st = await asyncio.to_thread(rs.auto_thumb, r['runId'], r['itemId'], r.get('lang') or r.get('language'), aspect, body.get('chatId'))
+    if aspect == '9:16' and st.get('url'):
+        shorts.save_plan(v['id'], p['id'], report={**(shorts.get_plan(db.get_video(v['id']), p['id']).get('report') or {}), 'thumb': st['url']})
+        await videos.publish(v['id'])
+    return ok({'aspect': aspect, 'url': st.get('url') or ''})
+
+
 @routes.get('/api/runs/{id}/items/{iid}/script')
 @_rs_bad
 async def report_item_script(req, rs):
@@ -1091,6 +1149,32 @@ async def short_publish(req, rs):
 async def short_publish_private(req, rs):
     """The one-click upload (Shorts tab, Telegram app): always Private; writes a missing title or description first."""
     out = await asyncio.to_thread(rs.publish_private, int(req.match_info['id']), int(req.match_info['pid']))
+    await videos.publish(int(req.match_info['id']))
+    return ok(out)
+
+
+@routes.post('/api/videos/{id}/plans/{pid}/instagram')
+@_rs_bad
+async def short_instagram(req, rs):
+    """The short to Instagram Reels — PUBLIC at once (the one exception to the never-public rule, BUG-2002). The body
+    must carry `confirmed: true`: the desktop and the Mini App ask first."""
+    b = (await req.json()) if req.can_read_body else {}
+    out = await asyncio.to_thread(rs.publish_instagram, int(req.match_info['id']), int(req.match_info['pid']), b.get('confirmed') is True)
+    await videos.publish(int(req.match_info['id']))
+    return ok(out)
+
+
+@routes.get('/api/videos/{id}/plans/{pid}/instagram')
+@_rs_bad
+async def short_instagram_status(req, rs):
+    return ok(await asyncio.to_thread(rs.instagram_status, int(req.match_info['id']), int(req.match_info['pid'])))
+
+
+@routes.post('/api/videos/{id}/plans/{pid}/publish-update')
+@_rs_bad
+async def short_publish_update(req, rs):
+    """A short already on YouTube: its title, description, hashtags and thumbnail changed there to the package's current ones."""
+    out = await asyncio.to_thread(rs.publish_update, int(req.match_info['id']), int(req.match_info['pid']))
     await videos.publish(int(req.match_info['id']))
     return ok(out)
 
@@ -1246,6 +1330,11 @@ async def house_rules_put(req):
 async def settings_get(_):
     return ok({
         'hasGeminiKey': bool(analysis.gemini_key()),
+        'hasElevenKey': bool(tts.eleven_key()),
+        'ttsProvider': tts.provider(),
+        'elevenModel': tts.eleven_model(),
+        'elevenModels': list(tts.ELEVEN_MODELS),
+        'elevenMalayalam': list(tts.ELEVEN_MALAYALAM),
         'critique': analysis.critique(),
         'port': PORT,
         'cardLook': db.get_setting('cardLook'),
@@ -1257,6 +1346,12 @@ async def settings_put(req):
     body = await req.json()
     if body.get('geminiKey'):
         db.set_setting('geminiKey', body['geminiKey'].strip())
+    if body.get('elevenKey'):
+        db.set_setting('elevenKey', body['elevenKey'].strip())
+    if body.get('ttsProvider') in tts.PROVIDERS:
+        db.set_setting('ttsProvider', body['ttsProvider'])
+    if body.get('elevenModel') in tts.ELEVEN_MODELS:
+        db.set_setting('elevenModel', body['elevenModel'])
     if 'critique' in body:
         db.set_setting('critique', body['critique'])
     if 'cardLook' in body:
@@ -1507,6 +1602,33 @@ async def plan_telegram_copy(req):
     return ok({'url': tg, 'path': str((MEDIA / tg[len('/media/'):]).resolve())})
 
 
+@routes.get('/api/cost')
+async def cost(req):
+    """What one video cost: `vkey` or `url`. Gemini priced from its tokens by the table (/api/prices), Claude from the
+    dollars its runs reported. Used for the line under a delivered debunk short and the bot's /cost."""
+    q = req.query
+    key = q.get('vkey') or (core.video_key(q['url']) if q.get('url') else '')
+    if not key:
+        return bad('vkey or url')
+    return ok(db.cost_for(key))
+
+
+@routes.get('/api/cost/summary')
+async def cost_summary(_):
+    return ok(db.cost_summary())
+
+
+@routes.get('/api/prices')
+async def prices_get(_):
+    return ok({'prices': db.prices(), 'defaults': db.PRICES_DEFAULT, 'keys': list(db.PRICE_KEYS)})
+
+
+@routes.put('/api/prices')
+async def prices_put(req):
+    body = await req.json()
+    return ok({'prices': db.set_prices(body.get('prices') or body), 'defaults': db.PRICES_DEFAULT, 'keys': list(db.PRICE_KEYS)})
+
+
 @routes.get('/api/activity')
 async def activity(req):
     """The Shorts activity feed: every Gemini call (purpose, model, tokens, success or failure) and every render
@@ -1683,43 +1805,59 @@ async def soundfx_open(_):
     return ok()
 
 
-open_window_hook = None   # set by the desktop shell: lets a second launch open its window in this process
-
-
-app_version = ''
-app_build = 0
+# The desktop shell (pywebview + PyInstaller), the updater and the exe were removed on 2026-11-30 (BUG-2007): SlideBook
+# is the PM2 service alone and its UI is a browser tab (SlideBook.cmd opens it). What is left of them is the build
+# stamp the page shows in its title, and a native folder dialog for the clip export.
+VERSION = '0.1.0'
 
 
 @routes.get('/api/update')
 async def update_get(_):
-    import updater
-    return ok({**updater.info(app_version), 'build': app_build})
+    from build_info import BUILD, BUILT
+    return ok({'state': 'none', 'version': VERSION, 'current': VERSION, 'build': BUILD, 'built': BUILT})
 
 
-@routes.post('/api/update/apply')
-async def update_apply(_):
-    import updater, sys
-    r = updater.pending(app_version)
-    if not r:
-        return bad('No update is waiting.')
-    asyncio.get_running_loop().call_later(0.3, updater.apply, r, sys.argv[1:])
+@routes.post('/api/open')
+async def open_url(req):
+    """A link opened in the default browser by the server. The UI lives in a browser popup (the Videos window), and a
+    popup's own target=_blank links are what Edge's popup blocker eats (BUG-2010) — the server has no blocker."""
+    import os
+    url = str(((await req.json()) if req.can_read_body else {}).get('url') or '')
+    if not url.startswith(('http://', 'https://')):
+        return bad('not a web link')
+    os.startfile(url)
     return ok()
 
 
-@routes.post('/api/update/seen')
-async def update_seen(_):
-    import updater
-    updater.seen()
-    return ok()
+@routes.post('/api/videos/{id}/plans/{pid}/references')
+@_rs_bad
+async def plan_references(req, rs):
+    """Recompute the studies and named sources a short quotes and rewrite that block in its saved description."""
+    v = video_or_404(req)
+    out = await asyncio.to_thread(rs.refresh_references, v['id'], int(req.match_info['pid']))
+    await videos.publish(v['id'])
+    return ok(out)
 
 
-@routes.post('/api/open-window')
-async def open_window(req):
-    if not open_window_hook:
-        return bad('no desktop shell', 404)
-    body = await req.json()
-    open_window_hook(body.get('path') or '/', body.get('title') or 'SlideBook', int(body.get('width') or 1500), int(body.get('height') or 950))
-    return ok()
+@routes.post('/api/folder-dialog')
+async def folder_dialog(req):
+    """A native pick-a-folder dialog, from a helper process (tkinter wants a main thread of its own). PM2 runs the
+    service in the signed-in session, so the dialog appears on the desktop. '' when cancelled."""
+    import subprocess
+    import sys
+    body = (await req.json()) if req.can_read_body else {}
+    start = str(body.get('start') or '')
+    code = ('import sys,tkinter as tk;from tkinter import filedialog as fd;r=tk.Tk();r.withdraw();r.attributes("-topmost",True);'
+            'print(fd.askdirectory(initialdir=sys.argv[1] or None, title="Save the clip in…") or "")')
+
+    def ask():
+        p = subprocess.run([sys.executable, '-c', code, start], capture_output=True, text=True, timeout=600,
+                           creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+        return p.stdout.strip()
+    try:
+        return ok({'folder': await asyncio.to_thread(ask)})
+    except Exception as e:
+        return bad(f'The folder dialog could not open: {e}')
 
 
 @routes.post('/api/reveal')
@@ -1819,4 +1957,14 @@ def run_forever(ready=None):
 
 
 if __name__ == '__main__':
+    # The service (PM2 `slidebook`): if a stray copy still holds the port, wait for it instead of crash-looping.
+    import socket
+    import time as _time
+    while True:
+        with socket.socket() as s:
+            s.settimeout(1)
+            if s.connect_ex(('127.0.0.1', PORT)) != 0:
+                break
+        print(f'SlideBook: port {PORT} is held by another copy, waiting for it to close', flush=True)
+        _time.sleep(10)
     run_forever()

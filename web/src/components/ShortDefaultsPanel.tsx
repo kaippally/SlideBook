@@ -14,6 +14,8 @@ export interface ShortDefaults {
   subSize: number; subY: number; highlight: string; track: boolean; fullRes: boolean; watermark: boolean;
 }
 interface Asset { id: string; name: string; path: string; exists: boolean }
+/** A voice of the current provider (Settings → Voice): Gemini's id is its name; ElevenLabs' is the account's voice id. */
+interface Voice { id: string; name: string; labels: string; premade?: boolean }
 interface Assets { outros: Asset[]; music: Asset[] }
 interface LibFile { name: string; path: string; added: boolean }
 interface Item { id: string; tag: string; headline: string; t: string }
@@ -48,7 +50,8 @@ export function ShortDefaultsPanel({ runId, itemId, lang, onLang, onPreview, onM
   const videos = useVideos();
   const [d, setD] = useState<ShortDefaults | null>(null);
   const [assets, setAssets] = useState<Assets>({ outros: [], music: [] });
-  const [voices, setVoices] = useState<string[]>([]);
+  const [voices, setVoices] = useState<Voice[]>([]);
+  const [provider, setProvider] = useState('gemini');
   const [paces, setPaces] = useState<string[]>([]);
   const [items, setItems] = useState<Item[]>([]);
   const [script, setScript] = useState<Script | null>(null);
@@ -63,8 +66,8 @@ export function ShortDefaultsPanel({ runId, itemId, lang, onLang, onPreview, onM
   const saveTimer = useRef<number>();
 
   useEffect(() => {
-    void attempt(api<{ defaults: ShortDefaults; assets: Assets; voices: string[]; paces: string[] }>('/api/short-defaults'), 'Short defaults')
-      .then(r => { if (r) { setD(r.defaults); setAssets(r.assets); setVoices(r.voices); setPaces(r.paces); } });
+    void attempt(api<{ defaults: ShortDefaults; assets: Assets; voices: Voice[]; paces: string[]; provider: string }>('/api/short-defaults'), 'Short defaults')
+      .then(r => { if (r) { setD(r.defaults); setAssets(r.assets); setVoices(r.voices); setPaces(r.paces); setProvider(r.provider); } });
   }, []);
   useEffect(() => {
     setItems([]); setTag('');
@@ -225,8 +228,14 @@ export function ShortDefaultsPanel({ runId, itemId, lang, onLang, onPreview, onM
           <label className="flex items-center gap-2 text-[11px] text-slate-400"><input type="checkbox" checked={d.musicUnderOutro} onChange={e => patch({ musicUnderOutro: e.target.checked })} />Keep playing under the outro</label>
         </Section>
 
-        <Section title="AI voice">
-          <Row label="Voice"><select value={d.voice} onChange={e => patch({ voice: e.target.value })} className={field}>{voices.map(v => <option key={v}>{v}</option>)}</select></Row>
+        <Section title={provider === 'elevenlabs' ? 'AI voice — ElevenLabs' : 'AI voice — Gemini'}>
+          <Row label="Voice">
+            <select value={d.voice} onChange={e => patch({ voice: e.target.value })} className={field}>
+              {!voices.some(v => v.id === d.voice) && <option value={d.voice}>{voices.length ? `${d.voice} (not in this account — the first voice is used)` : d.voice}</option>}
+              {voices.map(v => <option key={v.id} value={v.id} title={v.labels}>{v.name}{v.labels ? ` — ${v.labels}` : ''}</option>)}
+            </select>
+          </Row>
+          {voices.some(v => v.premade) && <p className="text-[10px] text-slate-500">ElevenLabs&apos; standard voices: the key cannot read the account&apos;s own list (give it the <b>Voices: read</b> permission in ElevenLabs → API keys to see those).</p>}
           <Row label="Pace"><select value={d.pace} onChange={e => patch({ pace: e.target.value })} className={field}>{paces.map(v => <option key={v}>{v}</option>)}</select></Row>
         </Section>
 

@@ -396,8 +396,13 @@ export function VideoBrowser() {
   };
   const pickFolder = async (): Promise<string> => {
     const last = (await api<{ folder: string }>('/api/videos/clip-folder').catch(() => ({ folder: '' }))).folder;
-    if (window.pywebview?.api?.pick_folder) return window.pywebview.api.pick_folder(last);
-    return new Promise(resolve => setFolderAsk({ initial: last, resolve }));
+    // A native folder dialog from the server (it runs on this PC); the typed-path dialog if that cannot open.
+    try {
+      const r = await api<{ folder: string }>('/api/folder-dialog', { method: 'POST', json: { start: last } });
+      return r.folder;
+    } catch {
+      return new Promise(resolve => setFolderAsk({ initial: last, resolve }));
+    }
   };
   const run = async (action: 'factcheck' | 'summary' | 'clip' | 'subtitles', folder?: string) => {
     if (!sel) return;

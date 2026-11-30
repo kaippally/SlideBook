@@ -1,0 +1,99 @@
+"""The pure functions a regression slips through first (FIX_PLAN SB-25 / SB-44). Run by build.ps1 before anything is
+deployed: `python -m unittest discover -s tests`. No network, no Gemini, no database writes."""
+import os
+import sys
+import unittest
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'app'))
+sys.argv = ['test']
+
+
+class SourceTag(unittest.TestCase):
+    def test_platform_ids(self):
+        import core
+        self.assertEqual(core.source_tag('https://www.facebook.com/reel/1124345660578699', 22), 'FB 1124345660578699 · #22')
+        self.assertEqual(core.source_tag('https://www.facebook.com/share/r/1Fezf6ihze/'), 'FB 1Fezf6ihze')
+        self.assertEqual(core.source_tag('https://youtu.be/dQw4w9WgXcQ?si=abc'), 'YT dQw4w9WgXcQ')
+        self.assertEqual(core.source_tag('https://www.instagram.com/reel/C1a2b3D4/'), 'IG C1a2b3D4')
+
+
+class TranscriptReview(unittest.TestCase):
+    def test_commentary_is_not_speech(self):
+        import analysis
+        for t in ['The transcript does not contain any mention of diabetes.', '[Music]', 'I cannot transcribe this audio.',
+                  'There is no speech in this clip.', 'Unfortunately, this part has no audible dialogue.']:
+            self.assertTrue(analysis.is_meta_line(t), t)
+        for t in ['This cream does not contain steroids.', 'I cannot believe they sell this.', 'I am sorry for your loss, he said.',
+                  'There is no cure for diabetes in Ayurveda, he says.']:
+            self.assertFalse(analysis.is_meta_line(t), t)
+
+
+class References(unittest.TestCase):
+    def test_citation_in_malayalam_text(self):
+        import report_shorts as rs
+        c = rs.citations('Cochrane review (Ngamjarus et al., 2010) വിശ്വസനീയമായ തെളിവ് കണ്ടില്ല.')
+        self.assertEqual((c[0][0], c[0][1]), ('Ngamjarus', 2010))
+
+    def test_description_block_lists_studies_and_named_sources(self):
+        import report_shorts as rs
+        ref = {'cite': 'Ngamjarus et al. 2010', 'title': 'Roselle for hypertension', 'journal': 'Cochrane Database', 'url': 'https://doi.org/10.1002/x'}
+        block = rs._ref_lines([ref], 'Malayalam', ['WHO 2015 guideline on sugars', 'CDC advice on infant botulism'])
+        self.assertIn(rs.REF_HEAD['Malayalam'], block)
+        self.assertIn('1. Ngamjarus et al. 2010', block)
+        self.assertIn('• WHO 2015 guideline on sugars', block)
+        self.assertEqual(rs._ref_lines([], 'English', []), '')
+        # Named sources alone still produce the block: the description says everything the voice said.
+        self.assertIn('• CDC', rs._ref_lines([], 'English', ['CDC advice on infant botulism']))
+
+
+class ChemicalFormulas(unittest.TestCase):
+    def test_formulas_are_spelled_in_malayalam(self):
+        import tts
+        self.assertEqual(tts.chemical_spoken('H2O'), 'എച്ച് ടൂ ഓ')
+        self.assertEqual(tts.chemical_spoken('CO2 കൂടുന്നു'), 'സി ഓ ടൂ കൂടുന്നു')
+        self.assertEqual(tts.chemical_spoken('NaCl'), 'എൻ ഏ സി എൽ')
+        self.assertEqual(tts.chemical_spoken('C6H12O6.'), 'സി സിക്സ് എച്ച് ട്വെൽവ് ഓ സിക്സ്.')
+        for plain in ('No', 'Hi', 'I', 'A', 'Dr', 'Steps'):
+            self.assertEqual(tts.chemical_spoken(plain), plain)
+        said, shown, counts = tts.malayalam_spoken('അതേ H2O തന്നെ.')
+        self.assertEqual(shown, ['അതേ', 'H2O', 'തന്നെ.'])
+        self.assertEqual(counts, [1, 3, 1])
+
+
+class ElevenWordTimes(unittest.TestCase):
+    def test_character_times_become_word_times(self):
+        import tts
+        al = {'characters': list('hi there'), 'character_start_times_seconds': [0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7],
+              'character_end_times_seconds': [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8]}
+        w = tts.eleven_word_times('hi there', al)
+        self.assertEqual([x['w'] for x in w], ['hi', 'there'])
+        self.assertEqual((w[0]['s'], w[0]['e'], w[1]['s'], w[1]['e']), (0.0, 0.2, 0.3, 0.8))
+        # The shown words differ from what was read (lakh/crore numbers): divided across the spoken span, never empty.
+        w = tts.eleven_word_times('1,35,000 രൂപ', al)
+        self.assertEqual(len(w), 2)
+        self.assertEqual(w[0]['s'], 0.0)
+        self.assertAlmostEqual(w[1]['e'], 0.8, places=2)
+        self.assertEqual(tts.eleven_word_times('x', {}), [])
+
+
+class SpeciesMention(unittest.TestCase):
+    def test_mention_is_timed_by_its_first_word(self):
+        import report_shorts as rs
+        words = [{'w': 'അതേ', 's': 0.0, 'e': 0.4}, {'w': 'കപ്പലണ്ടിയും', 's': 0.5, 'e': 1.1}, {'w': 'Chlorella', 's': 1.2, 'e': 1.9},
+                 {'w': 'വന്നത്', 's': 2.0, 'e': 2.4}]
+        self.assertEqual(rs.mention_time(words, 'കപ്പലണ്ടിയും'), 0.5)
+        self.assertEqual(rs.mention_time(words, 'കപ്പലണ്ടി'), 0.5)
+        self.assertEqual(rs.mention_time(words, 'chlorella vulgaris'), 1.2)
+        self.assertIsNone(rs.mention_time(words, 'peanut'))
+        self.assertIsNone(rs.mention_time(words, ''))
+
+
+class ShortTag(unittest.TestCase):
+    def test_short_tag_carries_record_and_short_number(self):
+        import report_shorts as rs
+        self.assertEqual(rs.short_tag({'url': 'https://www.facebook.com/reel/1124345660578699'}, {'recordId': 22, 'sid': 19}),
+                         'FB 1124345660578699 · #22 · S19')
+
+
+if __name__ == '__main__':
+    unittest.main()

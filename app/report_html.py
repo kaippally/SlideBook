@@ -238,7 +238,7 @@ SHORTS_JS = '''<script>
 </script>'''
 
 
-def render(rep, url='', video_id=None, made_at=None, screen=False, tally=None, language='', run_id=None):
+def render(rep, url='', video_id=None, made_at=None, screen=False, tally=None, language='', run_id=None, source=''):
     if video_id:
         url = f'https://www.youtube.com/watch?v={video_id}'   # never the share link with its si= tracker
     def link(t):
@@ -282,7 +282,7 @@ def render(rep, url='', video_id=None, made_at=None, screen=False, tally=None, l
     return f'''<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>{_e(rep.get("title"))}</title>
 {'<base target="_blank">' if screen else ''}<style>{faces}{CSS}</style></head><body class="{'screen' if screen else ''}">
 {brand}<h1>{_e(rep.get("title"))}</h1>{f'<p class="sub">{_e(rep["subtitle"])}</p>' if rep.get('subtitle') else ''}
-<div class="src">{f'<a href="{_e(url)}">{_e(url)}</a> · ' if url else ''}{_e(stamp)}</div>
+<div class="src">{f'<b>{_e(source)}</b> · ' if source else ''}{f'<a href="{_e(url)}">{_e(url)}</a> · ' if url else ''}{_e(stamp)}</div>
 {f'<img class="cover" src="{_e(rep["cover"])}" alt="">' if rep.get('cover') else ''}
 {f'<div class="summary">{summary}</div>' if summary else ''}
 {sections}

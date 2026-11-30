@@ -1,5 +1,5 @@
 import { isCardKind } from '../lib/cardKinds';
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { api, useJobs } from '../lib/api';
 import { CardFace } from './CardFace';
 import { DEFAULT_CARD_STYLE } from '../lib/cardStyle';
@@ -66,10 +66,29 @@ export function BooksPanel({ books, viewId, liveId, stances, activeStance, onOpe
   const [kind, setKind] = useState<'single' | 'debate' | 'panel'>('single');
   const [rename, setRename] = useState<BookSummary | null>(null);
   const [regroup, setRegroup] = useState<BookSummary | null>(null);
-  const [del, setDel] = useState<BookSummary | null>(null);
+  // Several books at once: Ctrl+click toggles one into the amber selection, × on any selected book (or the Delete button
+  // in the strip) deletes them all after one question; a plain click opens and clears the selection; Esc clears it.
+  const [del, setDel] = useState<BookSummary[]>([]);
+  const [sel, setSel] = useState<Set<string>>(() => new Set());
   const [claude, setClaude] = useState<{ mode: 'reanalyse' | 'ask'; recordId: number } | null>(null);
   const [text, setText] = useState('');
   const listMode = prefs.size <= MIN;
+  const selected = useMemo(() => books.filter(b => sel.has(b.id)), [books, sel]);
+  useEffect(() => {
+    if (!sel.size) return;
+    const k = (e: KeyboardEvent) => { if (e.key === 'Escape' && !del.length && !rename && !regroup && !claude) setSel(new Set()); };
+    window.addEventListener('keydown', k);
+    return () => window.removeEventListener('keydown', k);
+  }, [sel.size, del.length, rename, regroup, claude]);
+  const click = (e: React.MouseEvent, b: BookSummary) => {
+    if (e.ctrlKey || e.metaKey) {
+      setSel(cur => { const n = new Set(cur); if (n.has(b.id)) n.delete(b.id); else n.add(b.id); return n; });
+      return;
+    }
+    setSel(new Set());
+    onOpen(b.id);
+  };
+  const askDelete = (b?: BookSummary) => setDel(b && !sel.has(b.id) ? [b] : selected.length ? selected : b ? [b] : []);
 
   const analyse = async () => {
     const u = url.trim();
@@ -94,8 +113,8 @@ export function BooksPanel({ books, viewId, liveId, stances, activeStance, onOpe
   }, [shown, q]);
 
   const tile = (b: BookSummary) => {
-    const live = b.id === liveId, open = b.id === viewId;
-    const ring = live ? 'border-emerald-500 ring-1 ring-emerald-500/60' : open ? 'border-sky-500' : 'border-slate-800 hover:border-slate-600';
+    const live = b.id === liveId, open = b.id === viewId, picked = sel.has(b.id);
+    const ring = picked ? 'border-amber-500 ring-1 ring-amber-500/60' : live ? 'border-emerald-500 ring-1 ring-emerald-500/60' : open ? 'border-sky-500' : 'border-slate-800 hover:border-slate-600';
     const actions = (
       <div className="absolute top-1 right-1 hidden group-hover:flex gap-0.5">
         {b.recordId && <>
@@ -104,12 +123,12 @@ export function BooksPanel({ books, viewId, liveId, stances, activeStance, onOpe
         </>}
         <button onClick={e => { e.stopPropagation(); setText(b.title); setRename(b); }} className="w-5 h-5 rounded bg-black/75 text-[10px]" title="Rename">✎</button>
         <button onClick={e => { e.stopPropagation(); setText(b.group); setRegroup(b); }} className="w-5 h-5 rounded bg-black/75 text-[10px]" title="Group">▤</button>
-        <button onClick={e => { e.stopPropagation(); setDel(b); }} className="w-5 h-5 rounded bg-black/75 text-[11px] text-rose-400" title="Delete">×</button>
+        <button onClick={e => { e.stopPropagation(); askDelete(b); }} className="w-5 h-5 rounded bg-black/75 text-[11px] text-rose-400" title={picked && selected.length > 1 ? `Delete the ${selected.length} selected books` : 'Delete'}>×</button>
       </div>
     );
     if (listMode) {
       return (
-        <div key={b.id} onClick={() => onOpen(b.id)} className={`group relative grid grid-cols-[minmax(0,1fr)_3rem_3rem] gap-2 px-2 py-1 border-l-2 cursor-pointer text-[11px] ${live ? 'border-emerald-500 bg-emerald-950/30' : open ? 'border-sky-500 bg-sky-950/20' : 'border-transparent hover:bg-slate-900'}`}>
+        <div key={b.id} onClick={e => click(e, b)} className={`group relative grid grid-cols-[minmax(0,1fr)_3rem_3rem] gap-2 px-2 py-1 border-l-2 cursor-pointer text-[11px] ${picked ? 'border-amber-500 bg-amber-950/30' : live ? 'border-emerald-500 bg-emerald-950/30' : open ? 'border-sky-500 bg-sky-950/20' : 'border-transparent hover:bg-slate-900'}`}>
           <span className="truncate text-slate-200" title={b.sourceTitle}>{b.title}</span>
           <span className="text-right tabular-nums text-slate-400">{b.pageCount}</span>
           <span className="text-right tabular-nums text-slate-500">{b.cards}</span>
@@ -118,7 +137,7 @@ export function BooksPanel({ books, viewId, liveId, stances, activeStance, onOpe
       );
     }
     return (
-      <div key={b.id} onClick={() => onOpen(b.id)} className={`group relative rounded border-2 overflow-hidden cursor-pointer bg-[#0d1016] ${ring}`} style={{ width: prefs.size }}>
+      <div key={b.id} onClick={e => click(e, b)} className={`group relative rounded border-2 overflow-hidden cursor-pointer bg-[#0d1016] ${ring}`} style={{ width: prefs.size }}>
         <Cover b={b} w={prefs.size - 4} />
         <div className="px-1.5 py-1">
           <div className="text-[11px] text-slate-200 leading-tight line-clamp-2" title={b.title}>{b.title}</div>
@@ -182,6 +201,14 @@ export function BooksPanel({ books, viewId, liveId, stances, activeStance, onOpe
         <span className="ml-auto text-slate-500 tabular-nums">{q ? `${shown.length}/${books.length}` : books.length}</span>
       </div>
 
+      {selected.length > 0 && (
+        <div className="flex items-center gap-2 px-2 py-1 border-b border-amber-900/60 bg-amber-950/20 text-[10px] text-amber-200">
+          <span className="tabular-nums">{selected.length} selected</span>
+          <span className="text-amber-200/60">Ctrl+click adds or removes</span>
+          <button onClick={() => askDelete()} className="ml-auto px-2 py-0.5 rounded border border-rose-800 text-rose-300 hover:border-rose-500">Delete {selected.length}</button>
+          <button onClick={() => setSel(new Set())} className="px-1.5 py-0.5 rounded border border-slate-700 text-slate-300 hover:border-slate-500">Clear <span className="opacity-50">esc</span></button>
+        </div>
+      )}
       <div className="flex-1 overflow-y-auto">
         {listMode && <div className="grid grid-cols-[minmax(0,1fr)_3rem_3rem] gap-2 px-2 py-1 text-[9px] uppercase tracking-wider text-slate-500 border-b border-slate-800"><span>Title</span><span className="text-right">Pages</span><span className="text-right">Cards</span></div>}
         {groups.map(g => {
@@ -216,9 +243,20 @@ export function BooksPanel({ books, viewId, liveId, stances, activeStance, onOpe
       )}
       {claude?.mode === 'reanalyse' && <ReanalyseDialog recordId={claude.recordId} onClose={() => setClaude(null)} />}
       {claude?.mode === 'ask' && <AskDialog recordId={claude.recordId} onClose={() => setClaude(null)} />}
-      {del && (
-        <Dialog title="Delete book?" danger acceptLabel="Delete" onClose={() => setDel(null)} onAccept={async () => { await attempt(api(`/api/books/${del.id}`, { method: 'DELETE' }), 'Delete'); setDel(null); }}>
-          <p><b className="text-slate-100">{del.title}</b> — {del.pageCount} pages{del.id === liveId ? ', currently ON AIR' : ''}. This cannot be undone.</p>
+      {del.length > 0 && (
+        <Dialog title={del.length > 1 ? `Delete ${del.length} books?` : 'Delete book?'} danger acceptLabel={del.length > 1 ? `Delete ${del.length}` : 'Delete'} onClose={() => setDel([])}
+          onAccept={async () => {
+            for (const b of del) await attempt(api(`/api/books/${b.id}`, { method: 'DELETE' }), `Delete ${b.title}`);
+            setDel([]); setSel(new Set());
+          }}>
+          {del.length === 1
+            ? <p><b className="text-slate-100">{del[0]!.title}</b> — {del[0]!.pageCount} pages{del[0]!.id === liveId ? ', currently ON AIR' : ''}. This cannot be undone.</p>
+            : <div className="flex flex-col gap-1">
+                <ul className="max-h-48 overflow-y-auto text-[11px]">
+                  {del.map(b => <li key={b.id} className="truncate"><b className="text-slate-100">{b.title}</b> <span className="text-slate-500">— {b.pageCount} pages{b.id === liveId ? ', currently ON AIR' : ''}</span></li>)}
+                </ul>
+                <p className="text-slate-400">This cannot be undone.</p>
+              </div>}
         </Dialog>
       )}
     </div>

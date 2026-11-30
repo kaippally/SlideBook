@@ -487,6 +487,9 @@ def update_plan(v, pid, body):
         fields['keep'] = norm_keep(body['keep'], fields.get('span') or p['span'], len(lines))
     if isinstance(body.get('layout'), dict):
         fields['layout'] = body['layout']
+    # The privacy blur (faces and phone numbers in the clips, privacy.py): true/false overrides the platform default.
+    if isinstance(body.get('blur'), bool):
+        fields['blur'] = body['blur']
     if isinstance(body.get('sfx'), list):
         fields['sfx'] = [{'t': float(s['t']), 'file': str(s['file']), 'gain': float(s.get('gain', -4)), 'why': str(s.get('why') or '')}
                          for s in body['sfx'] if s.get('file')]

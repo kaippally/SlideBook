@@ -7,22 +7,26 @@ export const needsSignIn = (error: string) => /google sign-in|invalid_grant|no g
 
 /** When StudioMate's Google sign-in has run out: one button opens the sign-in in the browser, then `retry` is called
  *  every few seconds until it works (the caller stops rendering this once it does), for up to five minutes. */
-export function YoutubeSignIn({ error, retry }: { error: string; retry: () => Promise<boolean> }) {
+export function YoutubeSignIn({ error, retry, auto, onSignedIn }: { error: string; retry: () => Promise<boolean>; auto?: boolean; onSignedIn?: () => void }) {
   const [waiting, setWaiting] = useState(false);
   const tries = useRef(0);
+  const opened = useRef(false);
   useEffect(() => {
     if (!waiting) return;
     tries.current = 0;
     const t = window.setInterval(() => {
       tries.current += 1;
       if (tries.current > 75) { setWaiting(false); return; }
-      void retry().then(ok => { if (ok) setWaiting(false); });
+      void retry().then(ok => { if (ok) { setWaiting(false); onSignedIn?.(); } });
     }, 4000);
     return () => window.clearInterval(t);
-  }, [waiting, retry]);
+  }, [waiting, retry, onSignedIn]);
   const open = async () => {
     if (await attempt(api('/api/youtube/signin', { method: 'POST' }), 'Sign in')) setWaiting(true);
   };
+  // `auto`: the sign-in window opens by itself the moment this appears (once), and the failed action runs again
+  // through `onSignedIn` as soon as the sign-in works — for an Update that failed on an expired sign-in.
+  useEffect(() => { if (auto && !opened.current) { opened.current = true; void open(); } }, [auto]);
   return (
     <div className="rounded border border-amber-600/60 bg-amber-950/30 p-3 flex flex-col gap-2 text-[12px]">
       <span className="text-amber-200">{error}</span>

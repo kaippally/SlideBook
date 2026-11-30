@@ -57,6 +57,14 @@ if 'plans' not in {r[1] for r in _con.execute('PRAGMA table_info(videos)')}:
     _con.execute("ALTER TABLE videos ADD COLUMN plans TEXT NOT NULL DEFAULT '[]'")
 if 'senders' not in {r[1] for r in _con.execute('PRAGMA table_info(videos)')}:
     _con.execute("ALTER TABLE videos ADD COLUMN senders TEXT NOT NULL DEFAULT '[]'")
+# Cost per video (BUG-1998): which video a call was for (vkey), the audio/image share of its tokens (priced apart),
+# and the dollars a Claude call reported itself.
+_acols = {r[1] for r in _con.execute('PRAGMA table_info(activity)')}
+for _c, _ddl in (('vkey', "TEXT NOT NULL DEFAULT ''"), ('tin_audio', 'INTEGER NOT NULL DEFAULT 0'), ('tout_audio', 'INTEGER NOT NULL DEFAULT 0'),
+                 ('tout_image', 'INTEGER NOT NULL DEFAULT 0'), ('usd', 'REAL NOT NULL DEFAULT 0')):
+    if _c not in _acols:
+        _con.execute(f'ALTER TABLE activity ADD COLUMN {_c} {_ddl}')
+_con.execute('CREATE INDEX IF NOT EXISTS activity_vkey ON activity(vkey)')
 _con.commit()
 
 
@@ -281,11 +289,139 @@ def list_jobs(limit=30):
     return [_job(r) for r in rows]
 
 
-def log_activity(kind, label, vid=None, pid=None, run=None, item=None, model='', tin=0, tout=0, ok=True, error='', ms=0):
+def _vkey_of(vkey, vid, run):
+    """The video a call was for, from whatever the caller knew: the key itself, the report run, or the library video."""
+    if vkey:
+        return vkey
+    if run:
+        r = get_run(run)
+        if r:
+            return r['vkey']
+    if vid:
+        v = get_video(vid)
+        if v and v.get('url'):
+            import core
+            return core.video_key(v['url'])
+    return ''
+
+
+def log_activity(kind, label, vid=None, pid=None, run=None, item=None, model='', tin=0, tout=0, ok=True, error='', ms=0,
+                 vkey='', tin_audio=0, tout_audio=0, tout_image=0, usd=0.0):
+    vkey = _vkey_of(vkey, vid, run) if kind == 'ai' else (vkey or '')
     with _lock:
-        _con.execute('INSERT INTO activity(at,kind,label,vid,pid,run,item,model,tin,tout,ok,error,ms) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)',
-                     (time.time(), kind, label[:300], vid, pid, run, item, model, int(tin or 0), int(tout or 0), 1 if ok else 0, (error or '')[:600], int(ms)))
+        _con.execute('INSERT INTO activity(at,kind,label,vid,pid,run,item,model,tin,tout,ok,error,ms,vkey,tin_audio,tout_audio,tout_image,usd) '
+                     'VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                     (time.time(), kind, label[:300], vid, pid, run, item, model, int(tin or 0), int(tout or 0), 1 if ok else 0, (error or '')[:600], int(ms),
+                      vkey, int(tin_audio or 0), int(tout_audio or 0), int(tout_image or 0), float(usd or 0)))
         _con.commit()
+
+
+# ── what a video cost (BUG-1998) ──────────────────────────────────────────────
+# Gemini is priced here from its tokens by the table below (USD per million; audio in, audio out and image out are
+# priced apart from text). Claude reports its own dollars (`claude -p` → total_cost_usd), kept on the run or the
+# activity row. The 3.x Gemini rates are PLACEHOLDERS copied from the 2.5 generation: set them from Google's price
+# list in Settings → AI prices.
+
+PRICES_DEFAULT = {
+    'gemini-2.5-flash': {'in': 0.30, 'in_audio': 1.00, 'out': 2.50, 'out_audio': 0.0, 'out_image': 0.0},
+    'gemini-3.1-flash-image': {'in': 0.30, 'in_audio': 1.00, 'out': 2.50, 'out_audio': 0.0, 'out_image': 30.0},
+    'gemini-3.8-flash-tts': {'in': 0.50, 'in_audio': 0.0, 'out': 2.50, 'out_audio': 10.0, 'out_image': 0.0},
+    # ElevenLabs bills characters, not tokens: `in` is USD per million CHARACTERS (Starter plan: $5 / 40k credits).
+    # Inside the subscription's quota nothing more is charged; this is what the voice would cost at that rate.
+    'elevenlabs': {'in': 125.0, 'in_audio': 0.0, 'out': 0.0, 'out_audio': 0.0, 'out_image': 0.0},
+}
+PRICE_KEYS = ('in', 'in_audio', 'out', 'out_audio', 'out_image')
+
+
+def prices():
+    saved = get_setting('prices') or {}
+    return {m: {k: float((saved.get(m) or {}).get(k, PRICES_DEFAULT[m][k])) for k in PRICE_KEYS} for m in PRICES_DEFAULT} | \
+           {m: {k: float(v.get(k, 0)) for k in PRICE_KEYS} for m, v in saved.items() if m not in PRICES_DEFAULT and isinstance(v, dict)}
+
+
+def set_prices(table):
+    clean = {str(m)[:80]: {k: max(0.0, float((v or {}).get(k, 0) or 0)) for k in PRICE_KEYS} for m, v in (table or {}).items() if m}
+    set_setting('prices', clean)
+    return prices()
+
+
+def _rate(table, model):
+    m = (model or '').lower()
+    for name, r in table.items():
+        if name in m:
+            return r
+    return table.get('gemini-2.5-flash') or next(iter(table.values()))
+
+
+def _gemini_usd(table, r):
+    if r['usd']:
+        return float(r['usd'])
+    p = _rate(table, r['model'])
+    text_in = max(0, r['tin'] - r['tin_audio'])
+    text_out = max(0, r['tout'] - r['tout_audio'] - r['tout_image'])
+    return (text_in * p['in'] + r['tin_audio'] * p['in_audio'] + text_out * p['out']
+            + r['tout_audio'] * p['out_audio'] + r['tout_image'] * p['out_image']) / 1e6
+
+
+def _cost_rows(where, args):
+    table = prices()
+    with _lock:
+        rows = [dict(x) for x in _con.execute(f"SELECT model, tin, tout, tin_audio, tout_audio, tout_image, usd, ok FROM activity WHERE kind='ai' AND {where}", args).fetchall()]
+    gem = [r for r in rows if not r['model'].startswith('claude')]
+    cla = [r for r in rows if r['model'].startswith('claude')]
+    by_model = {}
+    for r in gem:
+        b = by_model.setdefault(r['model'] or '?', {'calls': 0, 'tin': 0, 'tout': 0, 'usd': 0.0})
+        b['calls'] += 1
+        b['tin'] += r['tin']
+        b['tout'] += r['tout']
+        b['usd'] += _gemini_usd(table, r)
+    return {'gemini': {'calls': len(gem), 'tin': sum(r['tin'] for r in gem), 'tout': sum(r['tout'] for r in gem),
+                       'usd': round(sum(_gemini_usd(table, r) for r in gem), 4), 'byModel': {m: {**b, 'usd': round(b['usd'], 4)} for m, b in by_model.items()}},
+            'claudeActivity': round(sum(float(r['usd']) for r in cla), 4)}
+
+
+def _run_cost(where, args):
+    with _lock:
+        rows = _con.execute(f'SELECT kind, usage FROM runs WHERE {where}', args).fetchall()
+    total, by_kind = 0.0, {}
+    for r in rows:
+        try:
+            c = float((json.loads(r['usage'] or '{}')).get('cost') or 0)
+        except (ValueError, TypeError):
+            c = 0.0
+        total += c
+        by_kind[r['kind']] = round(by_kind.get(r['kind'], 0.0) + c, 4)
+    return round(total, 4), by_kind
+
+
+def cost_for(vkey):
+    """Everything spent on one video: every Gemini call attributed to it and every Claude run on its record."""
+    g = _cost_rows('vkey=?', (vkey,))
+    runs_usd, by_kind = _run_cost('vkey=?', (vkey,))
+    claude = round(runs_usd + g['claudeActivity'], 4)
+    return {'vkey': vkey, 'gemini': g['gemini'], 'claude': {'usd': claude, 'byKind': by_kind}, 'usd': round(g['gemini']['usd'] + claude, 4)}
+
+
+def cost_summary(top=8):
+    """Today, the last 7 and 30 days and all time, plus the costliest videos."""
+    now = time.time()
+    day0 = now - (now + 19800) % 86400   # midnight IST
+    out = {}
+    for name, since in (('today', day0), ('days7', now - 7 * 86400), ('days30', now - 30 * 86400), ('all', 0)):
+        g = _cost_rows('at>=?', (since,))
+        runs_usd, _ = _run_cost('created_at>=?', (since,))
+        claude = round(runs_usd + g['claudeActivity'], 4)
+        out[name] = {'gemini': g['gemini'], 'claude': claude, 'usd': round(g['gemini']['usd'] + claude, 4)}
+    with _lock:
+        keys = [r[0] for r in _con.execute("SELECT vkey FROM activity WHERE kind='ai' AND vkey<>'' UNION SELECT vkey FROM runs").fetchall()]
+    videos = []
+    for k in keys:
+        c = cost_for(k)
+        rec = latest_record(k)
+        videos.append({**c, 'title': (rec or {}).get('title') or k})
+    videos.sort(key=lambda x: -x['usd'])
+    return {**out, 'videos': videos[:top]}
 
 
 def list_activity(vid=None, pid=None, run=None, item=None, after=0, limit=300):

@@ -106,9 +106,17 @@ def _logged(fn):
             db.log_activity('ai', label, model=model, ok=False, error=str(e), ms=(_t.time() - t0) * 1000, **ctx)
             raise
         u = getattr(r, 'usage_metadata', None)
+
+        def by_modality(details, name):
+            return sum((getattr(d, 'token_count', 0) or 0) for d in (details or []) if str(getattr(d, 'modality', '')).upper().endswith(name))
+
+        import paths
         db.log_activity('ai', label, model=model, tin=getattr(u, 'prompt_token_count', 0) or 0,
                         tout=(getattr(u, 'candidates_token_count', 0) or 0) + (getattr(u, 'thoughts_token_count', 0) or 0),
-                        ms=(_t.time() - t0) * 1000, **ctx)
+                        tin_audio=by_modality(getattr(u, 'prompt_tokens_details', None), 'AUDIO'),
+                        tout_audio=by_modality(getattr(u, 'candidates_tokens_details', None), 'AUDIO'),
+                        tout_image=by_modality(getattr(u, 'candidates_tokens_details', None), 'IMAGE'),
+                        vkey=getattr(paths._ctx, 'vkey', '') or '', ms=(_t.time() - t0) * 1000, **ctx)
         return r
     return call
 
@@ -298,8 +306,14 @@ def gemini_transcribe(path: Path, speakers=None, progress=None, on_part=None):
             even = not _part_ok(raw, span)
             if even:
                 raw = _merge_fragments(raw)
+            dropped = []
             for n, l in enumerate(raw):
                 text = str(l['text']).strip()
+                # A line that talks ABOUT the audio ("The transcript does not contain…", "[Music]", "I cannot
+                # transcribe…") is Gemini's commentary, not speech: it must never reach the record (BUG-2003).
+                if not text or is_meta_line(text):
+                    dropped.append(text)
+                    continue
                 t = span * n / max(1, len(raw)) if even else min(max(l['t'] * k, 0), span)
                 line = {'t': round(offset + t, 2), 'd': _secs(l.get('d')) or 3.0, 'text': text}
                 if speakers is not None:
@@ -307,6 +321,8 @@ def gemini_transcribe(path: Path, speakers=None, progress=None, on_part=None):
                     if line['speaker'] and line['speaker'] not in names:
                         names.append(line['speaker'])
                 lines.append(line)
+            if dropped:
+                log.warning('transcript part %d: %d line(s) about the audio dropped, e.g. %r', i + 1, len(dropped), next((d for d in dropped if d), '')[:120])
             offset += span
     finally:
         shutil.rmtree(work, ignore_errors=True)
@@ -419,6 +435,28 @@ def ridicule_tone_line(ridicule):
 def ms_to_timecode(ms):
     s = int(ms // 1000)
     return f'{s // 3600:02d}:{s % 3600 // 60:02d}:{s % 60:02d}'
+
+
+# Gemini's commentary instead of a transcript line (BUG-2003): a sentence about the audio, a refusal, or a bare sound
+# tag. English only on purpose — Gemini comments in English whatever the audio's language.
+META_LINE = (
+    re.compile(r"^[\[(\*]\s*(?:music|silence|no (?:speech|audio|dialogue)|inaudible|applause|noise|background|laughter|instrumental|end of (?:audio|clip|transcript))[^\])]*[\])\*]?\s*$", re.I),
+    re.compile(r"^(?:(?:i(?:'m| am) )?sorry,? (?:but )?(?:i|this|the|there)\b.{0,50}(?:transcri|audio|speech|cannot|can't|unable|silent|inaudible)"
+               r"|i(?:'m| am) unable to (?:transcribe|hear|make out|provide|process)"
+               r"|i (?:cannot|can't) (?:transcribe|hear|make out|provide|process|help|assist)"
+               r"|unfortunately,.{0,50}(?:audio|transcri|speech|silent|inaudible)"
+               r"|as an ai)", re.I),
+    re.compile(r"\b(?:the |this )?(?:audio|transcript|recording|clip|video|segment|part|file)\b.{0,60}?\b(?:does ?n[o']t|did ?n[o']t|do ?n[o']t|contains? no|has no|have no|is (?:silent|empty|blank|inaudible|unintelligible)|cannot be transcribed|could not be transcribed|unable to transcribe|only (?:music|noise|background|silence)|no (?:speech|audible|discernible|spoken))", re.I),
+    re.compile(r"^(?:there is|there's|there are) no (?:speech|audio|dialogue|audible|discernible|spoken|words|voice)", re.I),
+    re.compile(r"^no (?:speech|dialogue|audible|discernible|spoken|voice)[^.]{0,40}(?:detected|present|found|heard|in this)", re.I),
+    re.compile(r"^nothing (?:is )?(?:said|spoken|audible)", re.I),
+)
+
+
+def is_meta_line(text):
+    """Is this line Gemini talking about the audio rather than transcribing it?"""
+    t = ' '.join(str(text or '').split())
+    return bool(t) and any(p.search(t) for p in META_LINE)
 
 
 def _strip(text):
