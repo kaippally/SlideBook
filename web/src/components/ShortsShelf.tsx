@@ -9,18 +9,20 @@ export interface ShelfItem { video: VideoItem; plan: ShortPlan; render?: ShortRe
 const WORKING = ['waiting', 'ready', 'voice', 'subtitles', 'framing', 'rendering', 'pictures'];
 /** In the render queue now (or failed there): shown with its stage instead of as a finished short. */
 export const inQueue = (p: ShortPlan) => !!p.queue && (WORKING.includes(p.queue.state) || p.queue.state === 'failed');
+/** Made but not rendered: nothing is voiced, drawn or rendered until the wizard's Render step (BUG-2046). */
+export const isDraft = (p: ShortPlan) => p.queue?.state === 'draft' && !p.renders?.length;
 const STAGE: Record<string, string> = { waiting: 'Waiting', ready: 'Waiting', pictures: 'Pictures', voice: 'Voice-over', subtitles: 'Transcribing', framing: 'Finding the speaker', rendering: 'Rendering', failed: 'Failed' };
 interface ReportRow { id: number; title: string; language: string }
 
-/** Every report short that is rendered or in the render queue: the queue first (newest added first), then renders, newest first. */
+/** Every report short that is rendered, a draft or in the render queue: the queue and drafts first (newest added first), then renders, newest first. */
 export function shelfItems(videos: VideoItem[]): ShelfItem[] {
   const out: ShelfItem[] = [];
   for (const video of videos) for (const plan of video.plans || []) {
     if (!plan.report) continue;
     const render = plan.renders?.[0];
-    if (render || inQueue(plan)) out.push({ video, plan, render });
+    if (render || inQueue(plan) || isDraft(plan)) out.push({ video, plan, render });
   }
-  const at = (i: ShelfItem) => inQueue(i.plan) ? 1e12 + (i.plan.queue!.at || 0) : i.render!.at;
+  const at = (i: ShelfItem) => inQueue(i.plan) || isDraft(i.plan) ? 1e12 + (i.plan.queue!.at || 0) : i.render!.at;
   return out.sort((a, b) => at(b) - at(a));
 }
 
@@ -115,6 +117,8 @@ export function ShortsShelf({ videos, current, onPlay }: {
   };
   const queueAct = (i: ShelfItem, what: 'abort' | 'retry') =>
     void attempt(api(`/api/videos/${i.video.id}/plans/${i.plan.id}/queue/${what}`, { method: 'POST' }), what === 'abort' ? 'Abort' : 'Retry');
+  const renderDraft = (i: ShelfItem) =>
+    void attempt(api(`/api/videos/${i.video.id}/plans/${i.plan.id}/rerender`, { method: 'POST', json: {} }), 'Render');
   const count = groups.reduce((n, [, items]) => n + items.length, 0);
 
   return (
@@ -144,6 +148,7 @@ export function ShortsShelf({ videos, current, onPlay }: {
                 const points = r.itemIds?.length ?? 1;
                 const q = inQueue(i.plan) ? i.plan.queue! : null;
                 const working = q && q.state !== 'failed';
+                const draft = isDraft(i.plan);
                 return (
                   <div key={i.plan.id} className={`group rounded overflow-hidden border ${current === i.plan.id ? 'border-amber-400 ring-1 ring-amber-400' : 'border-slate-800 hover:border-slate-600'}`}>
                     <button onClick={() => onPlay(i)} className="relative block w-full aspect-[9/16] bg-slate-900">
@@ -155,6 +160,7 @@ export function ShortsShelf({ videos, current, onPlay }: {
                           {STAGE[q.state] ?? q.state}{working && i.video.busy ? ` · ${i.video.busy}` : ''}
                         </span>
                       )}
+                      {draft && <span className="absolute inset-x-0 top-1/2 -translate-y-1/2 mx-1 px-1 py-0.5 rounded text-[10px] font-semibold text-center bg-slate-900/90 text-slate-200">Draft — not rendered</span>}
                       <span className={`absolute top-1 left-1 px-1 rounded text-[9px] font-bold text-white ${lang === 'ML' ? 'bg-fuchsia-700' : 'bg-sky-700'}`}>{r.sid ? `S${r.sid} · ` : ''}{lang}</span>
                       {points > 1 && <span className="absolute top-1 right-1 px-1 rounded bg-black/80 text-[9px] text-amber-200">{points} points</span>}
                       {i.render && <span className="absolute bottom-1 right-1 px-1 rounded bg-black/80 text-[10px] tabular-nums">{fmtT(i.render.length)}</span>}
@@ -165,6 +171,7 @@ export function ShortsShelf({ videos, current, onPlay }: {
                     <div className="px-1.5 pb-1.5 flex gap-x-2">
                       {working && <button onClick={() => queueAct(i, 'abort')} className="text-[10px] text-rose-300 hover:text-rose-200" title="Stop this short now; Retry makes it again">■ abort</button>}
                       {q?.state === 'failed' && <button onClick={() => queueAct(i, 'retry')} className="text-[10px] text-sky-300 hover:text-sky-200">retry</button>}
+                      {draft && <button onClick={() => renderDraft(i)} className="text-[10px] text-sky-300 hover:text-sky-200" title="Voice, subtitles, framing and the render, now. The Telegram wizard renders it too, after the title and thumbnails.">render</button>}
                       {i.render && !q && <>
                         <YouTubeButton videoId={i.video.id} planId={i.plan.id} />
                         <button onClick={() => void attempt(api('/api/reveal', { method: 'POST', json: { path: i.render!.saved || i.render!.url } }), 'Show in folder')}

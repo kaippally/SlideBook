@@ -179,7 +179,7 @@ export interface ShortRender { url: string; length: number; saved: string; at: n
 export interface ShortSfx { t: number; file: string; gain: number; why?: string }
 /** A picture on the short's frame: x, y = its centre and w = its width, as fractions of 1080x1920; t is a source time, d seconds on screen. */
 export interface ShortImage { id: number; url: string; prompt: string; why: string; t: number; d: number; x: number; y: number; w: number }
-export type QueueState = 'waiting' | 'pictures' | 'voice' | 'subtitles' | 'framing' | 'ready' | 'rendering' | 'done' | 'failed';
+export type QueueState = 'draft' | 'waiting' | 'pictures' | 'voice' | 'subtitles' | 'framing' | 'ready' | 'rendering' | 'done' | 'failed';
 
 /** A short made from a report point: which point, and the voice-over once it is made. */
 export interface ReportShortInfo {

@@ -4,6 +4,7 @@ import type { QueueState, VideoItem } from '../lib/types';
 import { attempt } from './Dialog';
 
 const STATE: Record<QueueState, [string, string]> = {
+  draft: ['Draft — not rendered', 'text-slate-500'],
   waiting: ['Waiting', 'text-slate-400'],
   pictures: ['Fetching pictures', 'text-sky-300 animate-pulse'],
   voice: ['Voice-over', 'text-sky-300 animate-pulse'],
@@ -27,7 +28,7 @@ export function RenderQueue({ videos, openId, onAdd, canAdd, rangeText, onOpen, 
 }) {
   const items = videos.flatMap(v => (v.plans || []).filter(p => p.queue && (!reportOnly || p.report) && (!rangeOnly || !p.report)).map(p => ({ v, p })))
     .sort((a, b) => (b.p.queue!.at || 0) - (a.p.queue!.at || 0));
-  const active = items.filter(x => !['done', 'failed'].includes(x.p.queue!.state)).length;
+  const active = items.filter(x => !['done', 'failed', 'draft'].includes(x.p.queue!.state)).length;
   return (
     <div className="h-full flex flex-col min-h-0 text-[11px]">
       <div className="p-2 flex flex-col gap-1.5 border-b border-slate-800">

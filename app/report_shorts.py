@@ -672,8 +672,10 @@ def find_sid(sid):
 
 
 def make(run_id, iid, force=False, lang=None):
-    """The point (or several points, joined with "+") as one short in one language, in the render queue. A short
-    already made returns as it is unless `force`; one taken out of the queue before it rendered goes back in."""
+    """The point (or several points, joined with "+") as one short in one language, saved as a DRAFT: no voice, no
+    thumbnail, no render until the upload wizard's Render step queues it (`rerender`). Nishad, 2026-12-01: rendering
+    before the choices are made is wasted tokens and render time (BUG-2046). A short already made returns as it is
+    unless `force`; one taken out of the queue before it rendered goes back to draft."""
     seq = sequence_of(iid)
     ids = ids_of(iid)
     if not ids:
@@ -688,7 +690,7 @@ def make(run_id, iid, force=False, lang=None):
     v0, p0 = find_plan(run_id, key, lang)
     if p0 and not force:
         if not p0.get('renders') and not p0.get('queue'):
-            shorts.save_plan(v0['id'], p0['id'], queue={'state': 'waiting', 'error': '', 'at': time.time()})
+            shorts.save_plan(v0['id'], p0['id'], queue={'state': 'draft', 'error': '', 'at': time.time()})
             return db.get_video(v0['id']), shorts.get_plan(db.get_video(v0['id']), p0['id']), True
         return v0, p0, False
     opts = defaults()
@@ -733,7 +735,7 @@ def make(run_id, iid, force=False, lang=None):
                        **({'sid': p0['report']['sid']} if p0 and (p0.get('report') or {}).get('sid') else {}),
                        # A remake keeps the title and description already written for this short.
                        **({'package': p0['report']['package']} if p0 and (p0.get('report') or {}).get('package') else {})},
-            'queue': {'state': 'waiting', 'error': '', 'at': time.time()}}
+            'queue': {'state': 'draft', 'error': '', 'at': time.time()}}
     # The work done on the remade short (its clip transcripts and speaker tracks) is reused, not done again.
     if p0:
         plan.update({k: p0[k] for k in ('clipSubsList', 'tracks', 'clipSubs', 'track') if p0.get(k)})

@@ -11,7 +11,7 @@ import { AssetBin } from './AssetBin';
 import { ShortTracks, type ClipSel } from './ShortTracks';
 import { Splitter, usePanelSize } from './Splitter';
 import { useSoundFx, useSoundLengths } from '../lib/soundfx';
-import { ShortsShelf, inQueue, shelfItems } from './ShortsShelf';
+import { ShortsShelf, inQueue, isDraft, shelfItems } from './ShortsShelf';
 import { ShortsActivity } from './ShortsActivity';
 import { PackageWizard } from './PackageWizard';
 import { AssetsPanel } from './AssetsPanel';
@@ -607,6 +607,7 @@ export function VideoBrowser() {
             {rightTab === 'assets' ? (shortItem ? <AssetsPanel key={shortItem.video.id} videoId={shortItem.video.id} /> : <p className="p-3 text-[11px] text-slate-500">Pick a short to see its video's assets.</p>)
               : rightTab === 'log' ? <ShortsActivity item={shortItem} titles={shortTitles} compact />
               : shortItem?.render ? <PackageWizard key={shortItem.plan.id} videoId={shortItem.video.id} planId={shortItem.plan.id} runId={shortItem.plan.report!.runId} itemId={shortItem.plan.report!.itemId} />
+              : shortItem && isDraft(shortItem.plan) ? <p className="p-3 text-[11px] text-slate-500">A draft: nothing is voiced, drawn or rendered yet. Run the Wizard in the Telegram app (title → thumbnails → description → render), or press render on the card.</p>
               : <p className="p-3 text-[11px] text-slate-500">The title and description appear here once the short is rendered.</p>}
           </div>
         </aside>
