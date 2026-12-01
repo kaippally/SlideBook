@@ -45,6 +45,19 @@ function NewsShorts({ query }: { query: string }) {
   const shown = rows.filter(n => !q || `${n.short!.title} ${n.title} ${n.outlet}`.toLowerCase().includes(q));
   if (!shown.length) return null;
   const caption = (s: NewsShort) => [s.title, s.description, s.hashtags.join(' ')].filter(Boolean).join('\n\n');
+  const drop = async (n: NewsRow) => {
+    const a = await attempt(api<{ files: number; bytes: number; busy: boolean }>(`/api/news/${n.id}/assets`), 'Survey the story');
+    if (!a) return;
+    if (a.busy) { notify('This story is still being made. Wait for it to finish, then delete it.', 'error'); return; }
+    const mb = (a.bytes / 1048576).toFixed(a.bytes < 10485760 ? 1 : 0);
+    if (!await askConfirm(`Delete “${n.short?.title || n.title}”?`,
+      `${a.files} files, ${mb} MB: the story, its pictures, voice-overs, renders, the Telegram copy and its work files. This cannot be undone.`,
+      { label: `Delete ${mb} MB`, danger: true })) return;
+    const r = await attempt(api<{ files: number; bytes: number }>(`/api/news/${n.id}`, { method: 'DELETE' }), 'Delete the story');
+    if (!r) return;
+    setRows(rs => rs.filter(x => x.id !== n.id));
+    notify(`Deleted: ${r.files} files, ${(r.bytes / 1048576).toFixed(1)} MB freed.`);
+  };
   return (
     <div>
       <div className="sticky top-0 z-10 px-2 py-1 bg-[#0e1118] border-b border-slate-800 text-[10px] font-semibold uppercase tracking-wider text-slate-400">📰 News debunk shorts</div>
@@ -68,6 +81,8 @@ function NewsShorts({ query }: { query: string }) {
                   className="text-[10px] text-sky-300 hover:text-sky-200" title="Title, description and hashtags, for Instagram">copy caption</button>
                 <button onClick={() => void attempt(api('/api/reveal', { method: 'POST', json: { path: s.url } }), 'Show in folder')}
                   className="text-[10px] text-slate-400 hover:text-slate-100">folder</button>
+                <button onClick={() => void drop(n)} className="ml-auto text-[10px] text-rose-400/80 hover:text-rose-300"
+                  title="Delete the story and every file it made (shows the size first)">delete</button>
               </div>
             </div>
           );

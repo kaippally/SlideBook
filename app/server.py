@@ -809,6 +809,19 @@ async def news_get(req, news, body):
     return ok(news.get(int(req.match_info['id'])))
 
 
+@routes.get('/api/news/{id}/assets')
+@_news
+async def news_assets(req, news, body):
+    return ok(await asyncio.to_thread(news.survey, int(req.match_info['id'])))
+
+
+@routes.delete('/api/news/{id}')
+@_news
+async def news_delete(req, news, body):
+    """The story and every file it made: pictures, voice-overs, renders, the Telegram copy and its work folders."""
+    return ok(await asyncio.to_thread(news.delete, int(req.match_info['id'])))
+
+
 @routes.post('/api/news/{id}/run')
 @_news
 async def news_run(req, news, body):
@@ -1325,6 +1338,26 @@ async def youtube_signin(_):
     import report_shorts
     os.startfile(f'{report_shorts.STUDIOMATE_API}/auth/google/start')
     return ok()
+
+
+@routes.post('/api/facebook/signin')
+async def facebook_signin(_):
+    """Opens StudioMate's Facebook sign-in in the default browser, standalone: StudioMate picks the Page itself and
+    keeps the token SlideBook posts Reels through (BUG-2042)."""
+    import os
+    import report_shorts
+    os.startfile(f'{report_shorts.STUDIOMATE_API}/api/upload/facebook/start?standalone=1')
+    return ok()
+
+
+@routes.get('/api/instagram/account')
+async def instagram_account(_):
+    """Whether StudioMate's Page token reaches an Instagram Professional account: {connected, username?, error?}."""
+    import report_shorts
+    try:
+        return ok(await asyncio.to_thread(report_shorts._sm, '/api/slidebook/instagram/status', None, 20))
+    except Exception as e:
+        return ok({'connected': False, 'error': str(e)})
 
 
 @routes.get('/api/publish-prefs')

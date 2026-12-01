@@ -291,8 +291,7 @@ def _ml_amount(whole, frac, k=False):
 # Add a word here when Nishad hears it wrong.
 PRONOUNCE = {
     'steppes': 'Steps', 'steppe': 'Step',   # Nishad picked "Step" by ear; സ്റ്റെപ്പ് still came out സ്റ്റെപ്പി
-    'isro': 'ഐ എസ് ആർ ഒ',   # the voice read the I as L
-    'ഐഎസ്ആർഒ': 'ഐ എസ് ആർ ഒ',
+    'isro': 'ഐ എസ് ആർ ഒ',   # the voice read the I as L    'ഐഎസ്ആർഒ': 'ഐ എസ് ആർ ഒ',
     'സ്റ്റെപ്പികൾ': 'Steps', 'സ്റ്റെപ്പി': 'Step', 'സ്റ്റെപ്പ്': 'Step',   # the translation's own spelling of Steppe
     '@kaippscafe': 'Kaipps Cafe', '@kaippscafe!!': 'Kaipps Cafe!', '@kaippscafe!': 'Kaipps Cafe!',   # the channel plug: the handle is shown, the name is said
 }

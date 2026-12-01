@@ -2,9 +2,16 @@ import { useEffect, useState } from 'react';
 import { api } from '../lib/api';
 import { getUiSetting, setUiSetting } from '../lib/uiSettings';
 import { askConfirm, notify } from './Dialog';
-import { YoutubeSignIn, needsSignIn } from './YoutubeSignIn';
+import { YoutubeSignIn, needsFacebookSignIn, needsSignIn } from './YoutubeSignIn';
 
 export interface Ig { uploadId?: string; state?: string; progress?: number; mediaId?: string; permalink?: string; error?: string }
+
+/** Does StudioMate's Facebook Page token reach the Instagram account right now? The sign-in button polls this. */
+export const instagramConnected = async () => {
+  try { return !!(await api<{ connected: boolean }>('/api/instagram/account')).connected; } catch { return false; }
+};
+/** The one Instagram error line a panel shows: the last post's failure, or the current upload's. */
+export const igError = (ig: Ig, error: string) => error || (ig.state === 'failed' ? ig.error || '' : '');
 
 /** The short to Instagram Reels. PUBLIC the moment Instagram has processed it — the one exception to the never-public
  *  rule (2026-11-30), so `post` asks first and sends `confirmed: true` only on a yes. Followed while it runs. */
@@ -130,8 +137,9 @@ function InstagramRow({ videoId, planId, saving }: { videoId: number; planId: nu
       <button disabled={busy || done || saving} onClick={() => void post()}
         className="self-start px-2.5 py-1.5 rounded border border-pink-500 text-pink-100 text-[12px] font-semibold disabled:opacity-40">{label}</button>
       {done && ig.permalink && <span className="text-[11px] text-pink-200">Up on Instagram: <a href={ig.permalink} target="_blank" rel="noreferrer" className="underline">{ig.permalink}</a></span>}
-      {error && <span className="text-[11px] text-rose-300">{error}</span>}
-      {ig.state === 'failed' && <span className="text-[11px] text-rose-300">{ig.error}</span>}
+      {igError(ig, error) && (needsFacebookSignIn(igError(ig, error))
+        ? <YoutubeSignIn provider="facebook" error={igError(ig, error)} retry={instagramConnected} onSignedIn={() => void post()} />
+        : <span className="text-[11px] text-rose-300">{igError(ig, error)}</span>)}
     </div>
   );
 }

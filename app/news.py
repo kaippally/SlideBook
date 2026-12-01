@@ -412,3 +412,59 @@ def send(nid, chat_id, short=False):
         raise NewsError('This story has not been fact-checked yet.')
     relay.post_sync({'type': 'slidebook-news', 'chatId': chat_id, 'newsId': nid, 'title': c['title'], 'report': True,
                      'caption': f'📄 {c["title"]}\nVerdict: {c["verdict"]} · {len(c["claims"])} claims checked'})
+
+
+# ── delete: every file a story made, after showing what it weighs ─────────────
+
+_MEDIA_URL = re.compile(r'/media/[^"\s?#]+')
+
+
+def _assets(nid):
+    """(files, folders) a story owns: its JSON, every /media file it names, its Telegram copy, every render of it in
+    media/shorts and its work folders. A media file another story or the library still names is left out."""
+    it = get(nid)
+    text = json.dumps(it, ensure_ascii=False)
+    files = {_file(nid)}
+    for u in set(_MEDIA_URL.findall(text)):
+        files.add(MEDIA / u[len('/media/'):])
+    tg = (it.get('render') or {}).get('tg')
+    if tg:
+        files.add(Path(tg))
+    for pat in (f'explainer{int(nid)}-*', f'news{int(nid)}-*'):
+        files.update((MEDIA / 'shorts').glob(pat))
+    others = ''.join(p.read_text(encoding='utf-8', errors='ignore') for p in NEWS.glob('*.json') if p != _file(nid))
+    import db
+    others += json.dumps([v.get('plans') for v in db.list_videos()], ensure_ascii=False)
+    files = {f for f in files if f.is_file() and (f == _file(nid) or f.resolve().is_relative_to(MEDIA.resolve()) and
+                                                  f'/media/{f.relative_to(MEDIA).as_posix()}' not in others)}
+    folders = {d for d in (DATA / 'work').glob(f'*-{int(nid)}') if d.is_dir() and d.name.split('-')[0] in ('explainer', 'xprev', 'news')}
+    return files, folders
+
+
+def _size(files, folders):
+    return sum(f.stat().st_size for f in files) + sum(p.stat().st_size for d in folders for p in d.rglob('*') if p.is_file())
+
+
+def survey(nid):
+    files, folders = _assets(nid)
+    return {'id': int(nid), 'files': len(files) + sum(1 for d in folders for p in d.rglob('*') if p.is_file()),
+            'bytes': _size(files, folders), 'busy': int(nid) in _busy}
+
+
+def delete(nid):
+    if int(nid) in _busy:
+        raise NewsError('This story is still being made. Wait for it to finish, then delete it.')
+    import shutil
+    files, folders = _assets(nid)
+    size, failed = _size(files, folders), []
+    for f in sorted(files, key=lambda f: f == _file(nid)):   # the JSON last, so a failure leaves the story listed
+        try:
+            f.unlink()
+        except OSError as e:
+            failed.append(f'{f.name}: {e.strerror}')
+    for d in folders:
+        shutil.rmtree(d, ignore_errors=True)
+    if failed:
+        raise NewsError('Some files could not be deleted (open in a player?): ' + '; '.join(failed[:5]))
+    log.info('news %s deleted: %d files, %d bytes', nid, len(files), size)
+    return {'id': int(nid), 'files': len(files), 'bytes': size}

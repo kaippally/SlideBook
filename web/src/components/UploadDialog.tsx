@@ -2,8 +2,8 @@ import { useEffect, useState } from 'react';
 import { api } from '../lib/api';
 import { Dialog, attempt, notify } from './Dialog';
 import { DescriptionPicker } from './DescriptionPicker';
-import { useInstagram, usePublish } from './PublishPanel';
-import { YoutubeSignIn, needsSignIn } from './YoutubeSignIn';
+import { igError, instagramConnected, useInstagram, usePublish } from './PublishPanel';
+import { YoutubeSignIn, needsFacebookSignIn, needsSignIn } from './YoutubeSignIn';
 
 // The upload WIZARD for a report short (BUG-2022 — Nishad, 2026-11-30: "always pose what the title has to be"):
 //   1 Title — three suggestions, editable, or typed; nothing goes further without one.
@@ -246,8 +246,9 @@ export function UploadDialog({ videoId, planId, onClose }: { videoId: number; pl
                   : <span className="text-[11px] text-rose-300">{yt.error}</span>)}
                 {yt.pub.state === 'failed' && <span className="text-[11px] text-rose-300">{yt.pub.error}</span>}
                 <span className={`text-[11px] ${ig.done ? 'text-pink-200' : 'text-slate-300'}`}>📸 {igLabel}{ig.ig.permalink && <> · <a href={ig.ig.permalink} target="_blank" rel="noreferrer" className="underline">{ig.ig.permalink}</a></>}</span>
-                {ig.error && <span className="text-[11px] text-rose-300">{ig.error}</span>}
-                {ig.ig.state === 'failed' && <span className="text-[11px] text-rose-300">{ig.ig.error}</span>}
+                {igError(ig.ig, ig.error) && (needsFacebookSignIn(igError(ig.ig, ig.error))
+                  ? <YoutubeSignIn provider="facebook" error={igError(ig.ig, ig.error)} retry={instagramConnected} onSignedIn={() => void ig.postNow()} />
+                  : <span className="text-[11px] text-rose-300">{igError(ig.ig, ig.error)}</span>)}
               </div>
             </section>
           )}
