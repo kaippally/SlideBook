@@ -30,7 +30,7 @@ while ($true) {
     $jobs = Invoke-RestMethod http://127.0.0.1:8780/api/jobs -TimeoutSec 3
   } catch { break }
   $renders = @($vids | ForEach-Object { $_.plans } | Where-Object { $_.queue -and $busyStates -contains $_.queue.state }).Count
-  $running = @($jobs | Where-Object { $_.status -in 'running','pending' }).Count
+  $running = @($jobs | Where-Object { $_.status -in 'running','pending' -or $_.options.chaining }).Count   # a desktop debunk's report + draft run after its job is done (BUG-2058)
   $copying = @(Get-ChildItem "$PSScriptRoot\data\media\shorts" -Filter '*.part.mp4' -ErrorAction SilentlyContinue |
     Where-Object { $_.LastWriteTime -gt (Get-Date).AddMinutes(-1) }).Count
   $news = @(Get-ChildItem "$PSScriptRoot\data\news" -Filter '*.json' -ErrorAction SilentlyContinue |

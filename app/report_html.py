@@ -9,10 +9,34 @@ import time
 
 from paths import LOGO
 
-TAG_COLOR = [
-    (r'FALSE|DODGE|CONTRADICT|WRONG|ERROR|OMISSION', '#dc2626'), (r'MISLEAD', '#ea580c'), (r'PARTLY|PARTIAL|UNEVEN|WEAK', '#ca8a04'),
-    (r'FALLAC|BIAS', '#7c3aed'), (r'TRUE|ANSWERED|STRONG|FAIR|RIGHT|CONCED', '#16a34a'), (r'UNPROVEN|UNFALSIF', '#64748b'),
+# The verdict categories and their colours, in the order a tag is matched. The colour of each is a setting
+# (`tagColors`, set from the upload wizard's Audio step, BUG-2060); these are the built-in ones. A tag that matches
+# none is OTHER.
+TAG_GROUPS = [
+    ('DANGEROUS', 'Dangerous', r'DANGER|HARM', '#be123c'),
+    ('FALSE', 'False / dodged / contradiction', r'FALSE|DODGE|CONTRADICT|WRONG|ERROR|OMISSION', '#dc2626'),
+    ('MISLEADING', 'Misleading', r'MISLEAD', '#ea580c'),
+    ('PARTLY', 'Partly true', r'PARTLY|PARTIAL|UNEVEN|WEAK', '#ca8a04'),
+    ('FALLACY', 'Fallacy', r'FALLAC|BIAS', '#7c3aed'),
+    ('TRUE', 'True / answered', r'TRUE|ANSWERED|STRONG|FAIR|RIGHT|CONCED', '#16a34a'),
+    ('UNPROVEN', 'Unproven', r'UNPROVEN|UNFALSIF', '#64748b'),
 ]
+OTHER_COLOR = '#0369a1'
+
+
+def tag_colors():
+    """[{key, label, color, default}] — every category with its colour now, OTHER last."""
+    import db
+    own = db.get_setting('tagColors') or {}
+    rows = [(k, label, c) for k, label, _, c in TAG_GROUPS] + [('OTHER', 'Anything else', OTHER_COLOR)]
+    return [{'key': k, 'label': label, 'color': own.get(k) or c, 'default': c} for k, label, c in rows]
+
+
+def set_tag_colors(colors):
+    import db
+    keys = {r['key'] for r in tag_colors()}
+    db.set_setting('tagColors', {k: v for k, v in (colors or {}).items() if k in keys and re.fullmatch(r'#[0-9A-Fa-f]{6}', str(v))})
+    return tag_colors()
 FACES = {'Regular': 400, 'SemiBold': 600, 'Bold': 700, 'ExtraBold': 800}
 
 
@@ -33,7 +57,10 @@ def _clock(sec):
 
 
 def _color(tag):
-    return next((c for pat, c in TAG_COLOR if re.search(pat, tag or '', re.I)), '#0369a1')
+    import db
+    own = db.get_setting('tagColors') or {}
+    key = next((k for k, _, pat, _ in TAG_GROUPS if re.search(pat, tag or '', re.I)), 'OTHER')
+    return own.get(key) or next((c for k, _, _, c in TAG_GROUPS if k == key), OTHER_COLOR)
 
 
 CSS = '''

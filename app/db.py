@@ -528,6 +528,23 @@ def delete_video(video_id):
         _con.commit()
 
 
+def delete_project_rows(video_id, vkeys, run_ids, record_ids, urls):
+    """A whole video project's rows (BUG-2056): the library video, its records and Claude runs, the jobs for its links,
+    and the per-run / per-record settings (scripts, thumbnails, idea cuts). Slide books stay: they are their own thing."""
+    with _lock:
+        _con.execute('DELETE FROM videos WHERE id=?', (video_id,))
+        for k in vkeys:
+            _con.execute('DELETE FROM runs WHERE vkey=?', (k,))
+            _con.execute('DELETE FROM records WHERE vkey=?', (k,))
+        for u in urls:
+            _con.execute('DELETE FROM queue WHERE url=?', (u,))
+        for rid in run_ids:
+            _con.execute('DELETE FROM settings WHERE key=?', (f'rs:{rid}',))
+        for rec in record_ids:
+            _con.execute('DELETE FROM settings WHERE key LIKE ?', (f'idea:{rec}:%',))
+        _con.commit()
+
+
 def requeue_videos():
     with _lock:
         _con.execute("UPDATE videos SET status='pending' WHERE status='downloading'")

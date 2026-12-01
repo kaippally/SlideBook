@@ -243,3 +243,17 @@ def left_at(path, t, vw, cw):
         return (vw - cw) / 2
     p = min(path, key=lambda q: abs(q[0] - t))
     return max(0.0, min(vw - cw, p[1] * vw - cw / 2))
+
+
+def image_faces(path):
+    """How many faces a still picture shows (YuNet, same thresholds as the clips). A reference photo with none — a frame
+    of a bowl, or one whose faces were pixelated for privacy — cannot give the image model a person to draw (BUG-2050)."""
+    import cv2
+    im = cv2.imread(str(path))
+    if im is None or not MODEL.exists():
+        return 0
+    h, w = im.shape[:2]
+    sh = max(1, round(h * SW / w))
+    im = cv2.resize(im, (SW, sh))
+    _, found = cv2.FaceDetectorYN.create(str(MODEL), '', (SW, sh), 0.6, 0.3, 50).detect(im)
+    return sum(1 for f in (found if found is not None else []) if f[3] >= sh * 0.08)

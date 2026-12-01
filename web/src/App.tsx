@@ -43,6 +43,12 @@ export function App() {
   const books = useBooks();
   const viewId = srv.view?.bookId ?? null;
   const [book, setBook] = useBook(viewId);
+  // The book's project number: its video's transcript record, the same P-number the shorts and the Assets panel carry.
+  const [project, setProject] = useState<number | null>(null);
+  useEffect(() => {
+    setProject(null);
+    if (book?.id) void api<{ project: number | null }>(`/api/books/${book.id}/project`).then(r => setProject(r.project)).catch(() => {});
+  }, [book?.id]);
   const page = book ? Math.max(1, Math.min(srv.view?.page ?? 1, book.manifest.length || 1)) : 1;
   const live = !!book && srv.live?.bookId === book.id;
   const [slideState, setSlideState] = useState<SlideState>('hold');
@@ -465,13 +471,14 @@ export function App() {
               </div>
             : <div className="absolute inset-0 z-40 grid place-items-center bg-[#08090c] text-[12px] text-slate-500">Pick a report on the left, or write a new one.</div>)}
           <div className="flex items-center gap-2 px-3 py-1.5 border-b border-slate-800 text-[12px]">
+            {project != null && <span className="shrink-0 px-1.5 rounded bg-slate-800 text-[11px] font-mono text-amber-200" title="Project number: the video's record, shared by its book, its reports and its shorts">P{project}</span>}
             <span className="font-semibold text-slate-100 truncate">{book?.title ?? 'No book open'}</span>
             {book?.source?.url && <span className="text-slate-500 truncate" title={book.source.url}>· {book.source.claims ?? 0} claims · {book.source.fallacies ?? 0} fallacies</span>}
             <div className="ml-auto flex items-center gap-1.5">
               {srv.live && !live && <span className="text-[11px] text-emerald-300">On air: {books.find(b => b.id === srv.live!.bookId)?.title ?? '…'} p{srv.live.page}</span>}
               {srv.live && <button onClick={() => void control('unair')} className="px-2 py-0.5 rounded border border-slate-700 text-[11px] text-slate-300 hover:border-slate-500">Take off air</button>}
               <AudioOutPicker />
-              <button onClick={() => openWindow('/videos', 'SlideBook Videos', 1400, 900)} className="px-2 py-0.5 rounded border border-slate-700 text-[11px] text-slate-300 hover:border-slate-500" title="Videos sent by Telegram: pick a range, then fact-check, summarise, make a short or save a clip">Videos</button>
+              <button onClick={() => openWindow('/videos', 'SlideBook Videos', 1400, 900)} className="px-2 py-0.5 rounded border border-slate-700 text-[11px] text-slate-300 hover:border-slate-500" title="Videos sent by Telegram, their one-click debunk, and every short">Videos</button>
               <button onClick={openVideo} className="px-2 py-0.5 rounded border border-slate-700 text-[11px] text-slate-300 hover:border-slate-500" title="The cards and the transcript in a separate window — click to go to a card or play a moment on the canvas">Navigator</button>
               <button onClick={() => openWindow('/output', 'SlideBook Output', 960, 560)} className="px-2 py-0.5 rounded border border-slate-700 text-[11px] text-slate-300 hover:border-slate-500" title="Preview what OBS shows">Output</button>
               <button onClick={() => openWindow('/help', 'SlideBook Help', 900, 900)} className="px-2 py-0.5 rounded border border-slate-700 text-[11px] text-slate-300 hover:border-slate-500" title="Help — the same guide the Telegram app shows">? Help</button>

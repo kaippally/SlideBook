@@ -28,6 +28,27 @@ export function shelfItems(videos: VideoItem[]): ShelfItem[] {
 
 const titleOf = (p: ShortPlan) => p.report?.package?.title || p.title;
 
+function YouTubeLogo() {
+  return (
+    <svg viewBox="0 0 28 20" className="h-4 w-auto" aria-label="YouTube">
+      <rect width="28" height="20" rx="5" fill="#FF0000" />
+      <path d="M11 5.5v9l8-4.5z" fill="#FFFFFF" />
+    </svg>
+  );
+}
+
+function InstagramLogo() {
+  return (
+    <svg viewBox="0 0 24 24" className="h-4 w-4" aria-label="Instagram">
+      <defs><linearGradient id="ig-g" x1="0" y1="1" x2="1" y2="0"><stop offset="0" stopColor="#FEDA75" /><stop offset="0.4" stopColor="#FA7E1E" /><stop offset="0.7" stopColor="#D62976" /><stop offset="1" stopColor="#4F5BD5" /></linearGradient></defs>
+      <rect width="24" height="24" rx="6" fill="url(#ig-g)" />
+      <rect x="5" y="5" width="14" height="14" rx="4" fill="none" stroke="#FFFFFF" strokeWidth="2" />
+      <circle cx="12" cy="12" r="3.3" fill="none" stroke="#FFFFFF" strokeWidth="2" />
+      <circle cx="16.6" cy="7.4" r="1.1" fill="#FFFFFF" />
+    </svg>
+  );
+}
+
 // The debunk shorts made from news stories in Telegram (app/news.py). They are not plans on a library video, so
 // they get their own section; Instagram is posted by hand, so the card carries the file and the caption.
 interface NewsShort { title: string; length: number; at: number; url: string; description: string; hashtags: string[] }
@@ -115,6 +136,27 @@ export function ShortsShelf({ videos, current, onPlay }: {
     if (!await askConfirm(`Delete the render of “${titleOf(i.plan)}”?`, 'The video file is deleted from SlideBook. The copy in the report\'s project folder is kept.', { label: 'Delete', danger: true })) return;
     await attempt(api(`/api/videos/${i.video.id}/plans/${i.plan.id}/render`, { method: 'DELETE', json: { url: i.render.url } }), 'Delete the render');
   };
+  const dropProject = async (i: ShelfItem) => {
+    const s = await attempt(api<{ title: string; files: number; bytes: number; shorts: number; reports: number }>(`/api/videos/${i.video.id}/project`), 'Survey the project');
+    if (!s) return;
+    const mb = (s.bytes / 1048576).toFixed(s.bytes < 10485760 ? 1 : 0);
+    if (!await askConfirm(`Delete the whole project “${s.title}”?`,
+      `${s.files} files, ${mb} MB: the source video, its transcript, ${s.reports} report${s.reports === 1 ? '' : 's'}, ${s.shorts} short${s.shorts === 1 ? '' : 's'}, every thumbnail, voice-over, picture, render and Telegram copy. The posts on YouTube and Instagram stay up. This cannot be undone.`,
+      { label: `Delete ${mb} MB`, danger: true })) return;
+    const r = await attempt(api<{ files: number; bytes: number }>(`/api/videos/${i.video.id}/project`, { method: 'DELETE' }), 'Delete the project');
+    if (r) notify(`Project deleted: ${r.files} files, ${(r.bytes / 1048576).toFixed(1)} MB freed.`);
+  };
+  const [syncing, setSyncing] = useState(false);
+  const syncThumbs = async () => {
+    setSyncing(true);
+    const rows = await attempt(api<{ sid: number; project: number; result: string; error?: string }[]>('/api/youtube/thumbs-sync', { method: 'POST', json: {} }), 'YouTube thumbnails');
+    setSyncing(false);
+    if (!rows) return;
+    const sent = rows.filter(r => r.result === 'sent'), failed = rows.filter(r => r.result === 'failed');
+    const tag = (r: { sid: number; project: number }) => `P${r.project} · S${r.sid}`;
+    notify(`YouTube thumbnails: ${sent.length} updated${sent.length ? ` (${sent.map(tag).join(', ')})` : ''}, ${rows.length - sent.length - failed.length} already right`
+      + (failed.length ? `, ${failed.length} failed: ${failed.map(r => `${tag(r)} — ${r.error}`).join('; ')}` : '') + '.', failed.length ? 'error' : 'info');
+  };
   const queueAct = (i: ShelfItem, what: 'abort' | 'retry') =>
     void attempt(api(`/api/videos/${i.video.id}/plans/${i.plan.id}/queue/${what}`, { method: 'POST' }), what === 'abort' ? 'Abort' : 'Retry');
   const renderDraft = (i: ShelfItem) =>
@@ -134,6 +176,12 @@ export function ShortsShelf({ videos, current, onPlay }: {
       <button onClick={() => onPlay(null)} className={`mx-2 mt-2 px-2 py-1 rounded border text-[11px] text-left ${current === null ? 'border-amber-400 text-amber-200' : 'border-slate-700 text-slate-300 hover:border-slate-500'}`}>
         Activity — progress, AI calls and tokens for every short
       </button>
+      {/* One step for the shorts already on YouTube: each gets the thumbnail it should show (the vertical one for a
+          Short), thumbnails only (BUG-2088). */}
+      <button disabled={syncing} onClick={() => void syncThumbs()} className="mx-2 mt-1 px-2 py-1 rounded border border-red-700 text-[11px] text-left text-red-100 hover:bg-red-900/30 disabled:opacity-50"
+        title="Every short on YouTube gets its thumbnail as SlideBook picks it now — the vertical one for a Short. Titles and descriptions are not touched.">
+        {syncing ? '⏳ Updating YouTube thumbnails…' : '▶ Update YouTube thumbnails (all shorts)'}
+      </button>
       <div className="flex-1 overflow-auto">
         <NewsShorts query={query} />
         {groups.map(([runId, items]) => (
@@ -152,7 +200,7 @@ export function ShortsShelf({ videos, current, onPlay }: {
                 return (
                   <div key={i.plan.id} className={`group rounded overflow-hidden border ${current === i.plan.id ? 'border-amber-400 ring-1 ring-amber-400' : 'border-slate-800 hover:border-slate-600'}`}>
                     <button onClick={() => onPlay(i)} className="relative block w-full aspect-[9/16] bg-slate-900">
-                      {r.thumb ? <img src={r.thumb} alt="" className={`w-full h-full object-cover ${q ? 'opacity-60' : ''}`} />
+                      {r.thumb ? <img src={`${r.thumb}?v=${Math.round(r.thumbAt ?? 0)}`} alt="" className={`w-full h-full object-cover ${q ? 'opacity-60' : ''}`} />
                         : i.render ? <video src={`${i.render.url}#t=4`} preload="metadata" muted className="w-full h-full object-cover pointer-events-none" />
                         : <span className="absolute inset-0 grid place-items-center text-[10px] text-slate-500">Thumbnail not made yet</span>}
                       {q && (
@@ -161,7 +209,7 @@ export function ShortsShelf({ videos, current, onPlay }: {
                         </span>
                       )}
                       {draft && <span className="absolute inset-x-0 top-1/2 -translate-y-1/2 mx-1 px-1 py-0.5 rounded text-[10px] font-semibold text-center bg-slate-900/90 text-slate-200">Draft — not rendered</span>}
-                      <span className={`absolute top-1 left-1 px-1 rounded text-[9px] font-bold text-white ${lang === 'ML' ? 'bg-fuchsia-700' : 'bg-sky-700'}`}>{r.sid ? `S${r.sid} · ` : ''}{lang}</span>
+                      <span className={`absolute top-1 left-1 px-1 rounded text-[9px] font-bold text-white ${lang === 'ML' ? 'bg-fuchsia-700' : 'bg-sky-700'}`}>{r.recordId ? `P${r.recordId} · ` : ''}{r.sid ? `S${r.sid} · ` : ''}{lang}</span>
                       {points > 1 && <span className="absolute top-1 right-1 px-1 rounded bg-black/80 text-[9px] text-amber-200">{points} points</span>}
                       {i.render && <span className="absolute bottom-1 right-1 px-1 rounded bg-black/80 text-[10px] tabular-nums">{fmtT(i.render.length)}</span>}
                       {r.package?.description && <span className="absolute bottom-1 left-1 px-1 rounded bg-emerald-800/90 text-[9px] text-emerald-100" title="Title and description written">ready</span>}
@@ -171,14 +219,22 @@ export function ShortsShelf({ videos, current, onPlay }: {
                     <div className="px-1.5 pb-1.5 flex gap-x-2">
                       {working && <button onClick={() => queueAct(i, 'abort')} className="text-[10px] text-rose-300 hover:text-rose-200" title="Stop this short now; Retry makes it again">■ abort</button>}
                       {q?.state === 'failed' && <button onClick={() => queueAct(i, 'retry')} className="text-[10px] text-sky-300 hover:text-sky-200">retry</button>}
-                      {draft && <button onClick={() => renderDraft(i)} className="text-[10px] text-sky-300 hover:text-sky-200" title="Voice, subtitles, framing and the render, now. The Telegram wizard renders it too, after the title and thumbnails.">render</button>}
+                      {draft && <button onClick={() => renderDraft(i)} className="px-2 py-0.5 rounded text-[10px] font-bold uppercase tracking-wide border border-blue-500 bg-blue-600 text-white hover:bg-blue-500" title="Voice, subtitles, framing and the render of this debunk, now. The upload wizard does it too, after the title and thumbnails.">Debunk</button>}
                       {i.render && !q && <>
                         <YouTubeButton videoId={i.video.id} planId={i.plan.id} />
                         <button onClick={() => void attempt(api('/api/reveal', { method: 'POST', json: { path: i.render!.saved || i.render!.url } }), 'Show in folder')}
                           className="text-[10px] text-slate-400 hover:text-slate-100" title={i.render.saved || ''}>folder</button>
-                        <button onClick={() => drop(i)} className="ml-auto text-[10px] text-rose-400/80 hover:text-rose-300">delete</button>
+                        <button onClick={() => drop(i)} className="ml-auto text-[10px] text-rose-400/80 hover:text-rose-300" title="Only this short's video file">delete render</button>
                       </>}
                     </div>
+                    {(r.publish?.videoId || r.instagram?.permalink) && (
+                      <div className="px-1.5 pb-1.5 flex items-center gap-2">
+                        {r.publish?.videoId && <a href={`https://youtu.be/${r.publish.videoId}`} title="Open on YouTube"><YouTubeLogo /></a>}
+                        {r.instagram?.permalink && <a href={r.instagram.permalink} title="Open on Instagram"><InstagramLogo /></a>}
+                        <button onClick={() => void dropProject(i)} className="ml-auto px-1.5 py-0.5 rounded border border-rose-700 text-[10px] text-rose-300 hover:bg-rose-950"
+                          title="The whole video project out of SlideBook, every file of it. The posts stay up.">Delete</button>
+                      </div>
+                    )}
                   </div>
                 );
               })}

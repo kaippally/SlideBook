@@ -1,24 +1,15 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { api, control, subscribe, useJobs } from '../lib/api';
-import { captionAt, editOf, layoutOf, outTime } from '../lib/shorts';
-import type { ShortPlan, Transcript, VideoItem } from '../lib/types';
+import { api, subscribe, useJobs } from '../lib/api';
+import type { Transcript, VideoItem } from '../lib/types';
 import { getUiSetting, setUiSetting } from '../lib/uiSettings';
-import { Dialog, NoticeHost, askConfirm, attempt, notify } from './Dialog';
-import { ShortBuilder } from './ShortBuilder';
-import { ShortStage } from './ShortStage';
-import { RenderQueue } from './RenderQueue';
-import { AssetBin } from './AssetBin';
-import { ShortTracks, type ClipSel } from './ShortTracks';
+import { NoticeHost, askConfirm, attempt, notify } from './Dialog';
 import { Splitter, usePanelSize } from './Splitter';
-import { useSoundFx, useSoundLengths } from '../lib/soundfx';
 import { ShortsShelf, inQueue, isDraft, shelfItems } from './ShortsShelf';
 import { ShortsActivity } from './ShortsActivity';
 import { PackageWizard } from './PackageWizard';
 import { AssetsPanel } from './AssetsPanel';
 import { openWindow } from '../lib/windows';
 import { useVideos } from '../lib/videos';
-
-const SUB_LANGS = ['Original', 'English', 'Malayalam', 'Hindi', 'Arabic', 'Tamil'];
 
 const fmt = (t: number) => {
   const s = Math.max(0, t);
@@ -39,12 +30,10 @@ function useTranscript(id: number | null, state: string | undefined): Transcript
   return tr;
 }
 
-/** The timeline: drag anywhere on it to scrub, drag the amber handles or band to set the range. Below it, every
- *  short found in the video as a lane of ranges (kept parts solid). */
-function Timeline({ duration, start, end, time, onRange, onSeek, onPlayRange, plans, tr, planId, onPlan }: {
+/** The timeline: drag anywhere on it to scrub, drag the amber handles or band to set the range. */
+function Timeline({ duration, start, end, time, onRange, onSeek, onPlayRange }: {
   duration: number; start: number; end: number; time: number;
   onRange: (s: number, e: number) => void; onSeek: (t: number) => void; onPlayRange: () => void;
-  plans: ShortPlan[]; tr: Transcript | null; planId: number | null; onPlan: (id: number) => void;
 }) {
   const ref = useRef<HTMLDivElement>(null);
   const scroller = useRef<HTMLDivElement>(null);
@@ -114,17 +103,6 @@ function Timeline({ duration, start, end, time, onRange, onSeek, onPlayRange, pl
   };
   const scrub = (e: React.MouseEvent) => { e.preventDefault(); onSeek(at(e.clientX)); follow(onSeek); };
   const pct = (t: number) => `${duration ? (t / duration) * 100 : 0}%`;
-  const lanes = useMemo(() => {
-    if (!tr) return [];
-    const rows: { p: ShortPlan; s: number; e: number; segs: { s: number; e: number }[] }[][] = [];
-    for (const p of plans) {
-      const s = tr.lines[p.span[0]]?.t ?? 0, e = tr.ends[p.span[1]] ?? s;
-      const item = { p, s, e, segs: editOf(p.keep, tr).segs };
-      const row = rows.find(r => r.every(x => x.e <= s || x.s >= e));
-      if (row) row.push(item); else rows.push([item]);
-    }
-    return rows.slice(0, 4);
-  }, [plans, tr]);
   const thumbDrag = (e: React.MouseEvent) => {
     e.preventDefault();
     const el = scroller.current;
@@ -165,20 +143,6 @@ function Timeline({ duration, start, end, time, onRange, onSeek, onPlayRange, pl
           <div className="absolute -top-5 -translate-x-1/2 px-1 rounded bg-black/80 text-[10px] tabular-nums pointer-events-none" style={{ left: pct(hover) }}>{fmt(hover)}</div>
         )}
       </div>
-      {lanes.map((row, i) => (
-        <div key={i} className="relative h-3.5">
-          {row.map(({ p, s, e, segs }) => (
-            <div key={p.id} onClick={() => onPlan(p.id)} title={`${p.title} — ${Math.round(p.length)} s, score ${p.virality?.score ?? '–'}`}
-              className={`absolute inset-y-0 rounded-sm cursor-pointer overflow-hidden ${p.id === planId ? 'bg-amber-400/30 ring-1 ring-amber-400' : 'bg-fuchsia-500/20 hover:bg-fuchsia-500/35'}`}
-              style={{ left: pct(s), width: `max(4px, calc(${pct(e)} - ${pct(s)}))` }}>
-              {segs.map((g, k) => (
-                <div key={k} className={`absolute inset-y-0 ${p.id === planId ? 'bg-amber-400' : 'bg-fuchsia-400/80'}`}
-                  style={{ left: `${((g.s - s) / Math.max(0.01, e - s)) * 100}%`, width: `${((g.e - g.s) / Math.max(0.01, e - s)) * 100}%` }} />
-              ))}
-            </div>
-          ))}
-        </div>
-      ))}
     </div>
     </div>
     {zoom > 1 && (
@@ -202,17 +166,11 @@ export function VideoBrowser() {
   const [range, setRange] = useState<[number, number]>([0, 0]);
   const [time, setTime] = useState(0);
   const [playRange, setPlayRange] = useState(false);
-  const [playEdit, setPlayEdit] = useState(false);
   const [paused, setPaused] = useState(true);
-  const [folderAsk, setFolderAsk] = useState<{ initial: string; resolve: (f: string) => void } | null>(null);
-  const [subLang, setSubLang] = useState(() => getUiSetting('videos:subLang') || 'Malayalam');
-  const [shownSub, setShownSub] = useState<string | null>(null);
-  const [builder, setBuilder] = useState(() => getUiSetting('videos:builder') === '1');
-  const [view, setView] = useState<'short' | 'source'>('short');
-  const [planId, setPlanId] = useState<number | null>(null);
-  const [draft, setDraft] = useState<ShortPlan | null>(null);
   const [leftTab, setLeftTab] = useState<'videos' | 'shorts'>(() => getUiSetting('videos:leftTab') === 'shorts' ? 'shorts' : 'videos');
-  const [shortPid, setShortPid] = useState<number | null>(null);
+  // The short you had open, kept across a reload (BUG-2084).
+  const [shortPid, setShortPid] = useState<number | null>(() => Number(getUiSetting('videos:short')) || null);
+  useEffect(() => { setUiSetting('videos:short', shortPid ? String(shortPid) : ''); }, [shortPid]);
   const shortsMode = leftTab === 'shorts';
   const shelf = useMemo(() => shelfItems(videos), [videos]);
   const shortItem = useMemo(() => shelf.find(x => x.plan.id === shortPid) ?? null, [shelf, shortPid]);
@@ -220,30 +178,26 @@ export function VideoBrowser() {
   const shortUrl = shortItem?.render ? `${shortItem.render.url}?v=${shortItem.render.at}` : null;
   const shortBusy = !!shortItem && inQueue(shortItem.plan);
   const [rightTab, setRightTab] = useState<'details' | 'log' | 'assets'>('log');
-  useEffect(() => { setRightTab(!shortItem || shortBusy || !shortItem.render ? 'log' : 'details'); }, [shortItem?.plan.id, shortBusy]);
+  // Only a new pick chooses the tab: a render starting must not leave Details, or the open Upload wizard unmounts.
+  useEffect(() => {
+    // A wizard that was open on this short when the page reloaded opens again, so Details is the tab.
+    const wizard = !!shortItem && getUiSetting('videos:wizard') === String(shortItem.plan.id);
+    setRightTab(wizard && shortItem?.render ? 'details' : !shortItem || shortBusy || !shortItem.render ? 'log' : 'details');
+  }, [shortItem?.plan.id]); // eslint-disable-line react-hooks/exhaustive-deps
   const shortTitles = useMemo(() => Object.fromEntries(videos.flatMap(v => (v.plans || []).filter(p => p.report)
     .map(p => [`${v.id}:${p.id}`, `${p.report?.sid ? `S${p.report.sid} · ` : ''}${p.report?.package?.title || p.title}`]))), [videos]);
   const pendingPlay = useRef<string | null>(null);
   const [playTick, setPlayTick] = useState(0);
-  const openPlan = useRef<number | null>(null);
-  const [clipSel, setClip] = useState<ClipSel>(null);
-  const [lib, reloadLib] = useSoundFx();
-  const lengths = useSoundLengths(lib);
   const [libW, setLibW, resetLibW] = usePanelSize('library', 300, 180, 520);
-  const [rightW, setRightW, resetRightW] = usePanelSize('builder', 430, 320, 760);
-  const [queueW, setQueueW, resetQueueW] = usePanelSize('queue', 280, 200, 600);
-  const [binW, setBinW, resetBinW] = usePanelSize('bin', 260, 160, 560);
   const [bottomH, setBottomH, resetBottomH] = usePanelSize('bottom', 300, 120, 720);
   const vref = useRef<HTMLVideoElement>(null);
-  const pending = useRef<Partial<ShortPlan>>({});
-  const saveTimer = useRef<number>();
 
   const sel = videos.find(v => v.id === selId) ?? null;
   const tr = useTranscript(sel?.id ?? null, sel?.transcriptState);
   const duration = sel?.duration || vref.current?.duration || 0;
   useEffect(() => { if (selId) setUiSetting('videos:selected', String(selId)); }, [selId]);
-  useEffect(() => { setRange([0, sel?.duration || 0]); setTime(0); setPlayRange(false); setPlayEdit(false); }, [selId, sel?.duration]);
-  useEffect(() => { setShownSub(null); setPlanId(openPlan.current); openPlan.current = null; setPaused(true); }, [selId]);
+  useEffect(() => { setRange([0, sel?.duration || 0]); setTime(0); setPlayRange(false); }, [selId, sel?.duration]);
+  useEffect(() => { setPaused(true); }, [selId]);
   useEffect(() => { setUiSetting('videos:leftTab', leftTab); if (leftTab === 'videos') setShortPid(null); }, [leftTab]);
   // A short previewed from the Reports tab: waiting here when this window was just opened for it, or sent live when it was open.
   useEffect(() => {
@@ -257,107 +211,26 @@ export function VideoBrowser() {
     const hit = url && shelf.find(x => x.render?.url === url);
     if (hit) { pendingPlay.current = null; setShortPid(hit.plan.id); }
   }, [shelf, leftTab, playTick]);
-  useEffect(() => { setUiSetting('videos:subLang', subLang); }, [subLang]);
-  useEffect(() => { setUiSetting('videos:builder', builder ? '1' : '0'); }, [builder]);
-  const newestSub = sel?.subtitles[0]?.vtt;
-  const seenSub = useRef<string | undefined>(newestSub);
-  useEffect(() => { if (newestSub && newestSub !== seenSub.current) setShownSub(newestSub); seenSub.current = newestSub; }, [newestSub]);
-
-  // The selected short is edited locally and saved shortly after; the server's copy replaces it only when no
-  // edit is waiting to be saved, so a drag is never pulled back by its own echo.
-  const serverPlan = sel?.plans?.find(p => p.id === planId) ?? null;
-  useEffect(() => { setClip(null); }, [planId]);
-  useEffect(() => {
-    if (!serverPlan) { setDraft(null); return; }
-    if (!Object.keys(pending.current).length) setDraft({ ...serverPlan, layout: layoutOf(serverPlan) });
-  }, [serverPlan]);
-  const flush = useCallback(() => {
-    const fields = pending.current;
-    if (!sel || !planId || !Object.keys(fields).length) return;
-    pending.current = {};
-    void attempt(api(`/api/videos/${sel.id}/plans/${planId}`, { method: 'PUT', json: fields }), 'Save the short');
-  }, [sel, planId]);
-  const patch = (fields: Partial<ShortPlan>) => {
-    setDraft(d => d ? { ...d, ...fields } : d);
-    pending.current = { ...pending.current, ...fields };
-    window.clearTimeout(saveTimer.current);
-    saveTimer.current = window.setTimeout(flush, 450);
-  };
-  useEffect(() => () => { window.clearTimeout(saveTimer.current); flush(); }, [planId, flush]);
-
-  const { segs, total } = useMemo(() => draft && tr ? editOf(draft.keep, tr) : { segs: [], total: 0 }, [draft?.keep, tr]);
 
   const shown = useMemo(() => {
     const q = query.trim().toLowerCase();
     return q ? videos.filter(v => `${v.title} ${v.uploader} ${v.url} ${sentBy(v)}`.toLowerCase().includes(q)) : videos;
   }, [videos, query]);
-  const checks = jobs.filter(j => j.options?.video === selId);
+  // The newest one-click debunk of this video: the fact-check job, then the report and the draft it goes on to.
+  const debunkJob = jobs.find(j => sel && j.url === sel.url && j.options?.debunk) ?? null;
+  const debunking = !!debunkJob && (['awaiting', 'pending', 'running', 'held'].includes(debunkJob.status) || !!debunkJob.options?.chaining);
 
   const seek = useCallback((t: number) => { if (vref.current) vref.current.currentTime = t; setTime(t); }, []);
   const [start, end] = range;
   const setIn = () => setRange([Math.min(time, end - 1), end]);
   const setOut = () => setRange([start, Math.max(time, start + 1)]);
   const playSel = () => { const v = vref.current; if (!v) return; v.currentTime = start; setPlayRange(true); void v.play(); };
-  const selectPlan = (id: number | null) => {
-    flush();
-    setPlanId(id);
-    setBuilder(true);
-    const p = sel?.plans.find(x => x.id === id);
-    if (p && tr) { const s = tr.lines[p.span[0]]?.t ?? 0; setRange([s, tr.ends[p.span[1]] ?? s + 1]); seek(s); }
-  };
-  // Double-click on a short: select it and play its edit from the first cut, straight away.
-  const playPlan = (id: number) => {
-    const p = sel?.plans.find(x => x.id === id);
-    const v = vref.current;
-    if (!p || !tr || !v) return;
-    if (id !== planId) selectPlan(id);
-    const first = editOf(p.keep, tr).segs[0];
-    if (!first) return;
-    v.currentTime = first.s;
-    setTime(first.s);
-    setPlayEdit(true);
-    void v.play();
-  };
-  const togglePlayEdit = () => {
-    const v = vref.current;
-    if (!v || !segs.length) return;
-    if (playEdit) { v.pause(); setPlayEdit(false); return; }
-    const inside = segs.find(s => time >= s.s && time < s.e - 0.1);
-    v.currentTime = inside ? time : segs[0].s;
-    setPlayEdit(true);
-    void v.play();
-  };
-
-  // Playing the edit skips what is cut: checked every frame, not every timeupdate, so a cut never leaks through.
-  useEffect(() => {
-    if (!playEdit || !segs.length) return;
-    let raf = 0;
-    const tick = () => {
-      const v = vref.current;
-      if (!v) return;
-      const t = v.currentTime;
-      const i = segs.findIndex(s => t < s.e - 0.02);
-      if (i === -1) { v.pause(); setPlayEdit(false); return; }
-      if (t < segs[i].s - 0.05) v.currentTime = segs[i].s;
-      raf = requestAnimationFrame(tick);
-    };
-    raf = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(raf);
-  }, [playEdit, segs]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const t = e.target as HTMLElement;
-      if (['INPUT', 'TEXTAREA', 'SELECT', 'BUTTON', 'VIDEO'].includes(t.tagName) || folderAsk !== null) return;
+      if (['INPUT', 'TEXTAREA', 'SELECT', 'BUTTON', 'VIDEO'].includes(t.tagName)) return;
       const v = vref.current;
-      if (clipSel && (e.key === 'Delete' || e.key === 'Backspace') && draft) {
-        e.preventDefault();
-        if (clipSel.kind === 'sfx') patch({ sfx: draft.sfx.filter((_, k) => k !== clipSel.i) });
-        if (clipSel.kind === 'img') patch({ images: (draft.images ?? []).filter((_, k) => k !== clipSel.i) });
-        setClip(null);
-        return;
-      }
-      if (clipSel && e.key === 'Escape') { setClip(null); return; }
       if (e.key === 'i' || e.key === 'I') setIn();
       else if (e.key === 'o' || e.key === 'O') setOut();
       else if (e.key === ' ' && v) { e.preventDefault(); if (v.paused) void v.play(); else v.pause(); }
@@ -371,14 +244,12 @@ export function VideoBrowser() {
   });
 
   const deleteVideo = async (v: VideoItem) => {
-    const f = await api<{ files: number; bytes: number; renders: number; clips: number; subtitles: number; plans: number; sharedWithBook: boolean }>(`/api/videos/${v.id}/files`).catch(() => null);
+    const f = await api<{ files: number; bytes: number; renders: number; plans: number; sharedWithBook: boolean }>(`/api/videos/${v.id}/files`).catch(() => null);
     const parts = f ? [
       `${f.files} file${f.files === 1 ? '' : 's'} (${(f.bytes / 1048576).toFixed(0)} MB) will be deleted from disk:`,
       '• the downloaded video' + (f.sharedWithBook ? ' — kept, a slide book still uses it' : ''),
       f.renders ? `• ${f.renders} rendered short${f.renders === 1 ? '' : 's'}` : null,
-      f.clips ? `• ${f.clips} clip${f.clips === 1 ? '' : 's'}` : null,
-      f.subtitles ? `• ${f.subtitles} subtitle file set${f.subtitles === 1 ? '' : 's'}` : null,
-      f.plans ? `• ${f.plans} short${f.plans === 1 ? '' : 's'} in the Short builder, and the transcript` : '• the transcript',
+      f.plans ? `• ${f.plans} short${f.plans === 1 ? '' : 's'}, and the transcript` : '• the transcript',
       '',
       'Copies you saved to your own folders are kept. This cannot be undone.',
     ].filter(x => x !== null).join(String.fromCharCode(10)) : 'Its files will be deleted from disk. This cannot be undone.';
@@ -395,49 +266,16 @@ export function VideoBrowser() {
     const v = await attempt(api<VideoItem & { existing?: { warning: string } }>('/api/videos', { method: 'POST', json: { url } }), 'Add video');
     if (v) { setLink(''); setSelId(v.id); if (v.existing) notify(v.existing.warning); }
   };
-  const pickFolder = async (): Promise<string> => {
-    const last = (await api<{ folder: string }>('/api/videos/clip-folder').catch(() => ({ folder: '' }))).folder;
-    // A native folder dialog from the server (it runs on this PC); the typed-path dialog if that cannot open.
-    try {
-      const r = await api<{ folder: string }>('/api/folder-dialog', { method: 'POST', json: { start: last } });
-      return r.folder;
-    } catch {
-      return new Promise(resolve => setFolderAsk({ initial: last, resolve }));
-    }
-  };
-  const run = async (action: 'factcheck' | 'summary' | 'clip' | 'subtitles', folder?: string) => {
+  // One-click debunk of the whole video (BUG-2058): the same chain as Telegram's — fact-check, the Malayalam report,
+  // the worst points picked — ending in a DRAFT short on the Shorts tab, which only the upload wizard renders.
+  const debunk = async () => {
     if (!sel) return;
-    const r = await attempt(api(`/api/videos/${sel.id}/${action}`, { method: 'POST', json: { start, end, folder, lang: subLang } }),
-      { factcheck: 'Fact check', summary: 'Summarise', clip: 'Clip', subtitles: 'Subtitles' }[action]);
-    if (r && action === 'factcheck') notify('Fact check queued: the book appears in the main window when it is done');
+    const r = await attempt(api(`/api/videos/${sel.id}/debunk`, { method: 'POST', json: {} }), 'One-click debunk');
+    if (r) notify('Debunk started: fact-check, then the Malayalam report, then a draft short on the Shorts tab.');
   };
-  const clip = async () => { const f = await pickFolder(); if (f) void run('clip', f); };
-  const addSfxAtPlayhead = (file: string) => {
-    if (!draft) return;
-    if (outTime(time, segs) === null) { notify('Move the playhead inside this short first', 'error'); return; }
-    const s = { t: Math.round(time * 100) / 100, file, gain: -4 };
-    const next = [...draft.sfx, s].sort((a, b) => a.t - b.t);
-    patch({ sfx: next });
-    setClip({ kind: 'sfx', i: next.indexOf(s) });
-  };
-  const addToQueue = async () => {
-    if (!sel) return;
-    const p = await attempt(api<ShortPlan>(`/api/videos/${sel.id}/queue`, { method: 'POST', json: { start, end } }), 'Add to the queue');
-    if (p) { setPlanId(p.id); setBuilder(true); notify('Added to the queue: Gemini is fetching its pictures'); }
-  };
-  const reveal = (path: string) => void attempt(api('/api/reveal', { method: 'POST', json: { path } }), 'Show in folder');
 
   const ready = sel?.status === 'ready';
-  const canAct = ready && !sel?.busy && end - start >= 1;
   const btn = 'px-3 py-1.5 rounded text-xs font-semibold border disabled:opacity-40 disabled:cursor-not-allowed';
-  const stageOn = builder && !!draft && view === 'short';
-  const openShort = (videoId: number, id: number) => {
-    setLeftTab('videos');
-    setBuilder(true);
-    if (videoId === selId) { setPlanId(id); return; }
-    openPlan.current = id;
-    setSelId(videoId);
-  };
 
   const videoProps: React.VideoHTMLAttributes<HTMLVideoElement> = {
     onTimeUpdate: e => {
@@ -446,38 +284,15 @@ export function VideoBrowser() {
       if (playRange && t >= end) { e.currentTarget.pause(); setPlayRange(false); }
     },
     onPlay: () => setPaused(false),
-    onPause: () => { setPaused(true); setPlayRange(false); setPlayEdit(false); },
+    onPause: () => { setPaused(true); setPlayRange(false); },
     onLoadedMetadata: e => { if (!sel?.duration) setRange([0, e.currentTarget.duration]); if (time) e.currentTarget.currentTime = time; },
   };
-  // A smoother clock than timeupdate while the stage shows captions.
-  useEffect(() => {
-    if (!stageOn) return;
-    let raf = 0;
-    const tick = () => { const v = vref.current; if (v && !v.paused) setTime(v.currentTime); raf = requestAnimationFrame(tick); };
-    raf = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(raf);
-  }, [stageOn]);
-
-  // The pictures on screen at the playhead, by their index in the plan.
-  const liveImages = useMemo(() => {
-    const out: number[] = [];
-    const o = outTime(time, segs);
-    if (o === null || !draft) return out;
-    (draft.images ?? []).forEach((im, i) => { const a = outTime(im.t, segs); if (a !== null && o >= a && o < a + im.d) out.push(i); });
-    return out;
-  }, [time, segs, draft]);
-  const caption = useMemo(() => {
-    if (!draft || !tr) return null;
-    const lay = draft.layout;
-    const subs = lay.sub.lang !== 'Original' ? draft.subs?.[lay.sub.lang] : undefined;
-    return captionAt(time, segs, tr, i => subs?.[String(i)] ?? tr.lines[i].text, lay.sub.words);
-  }, [time, segs, tr, draft]);
 
   return (
     <div className="h-screen grid bg-[#0b0e13] text-slate-200"
       style={shortsMode
         ? { gridTemplateColumns: `${libW}px auto minmax(0,1fr) 440px`, gridTemplateRows: 'minmax(0,1fr)' }
-        : { gridTemplateColumns: `${libW}px auto minmax(0,1fr)${builder && sel ? ` auto ${rightW}px` : ''}`, gridTemplateRows: `minmax(0,1fr) auto ${bottomH}px` }}>
+        : { gridTemplateColumns: `${libW}px auto minmax(0,1fr)`, gridTemplateRows: `minmax(0,1fr) auto ${bottomH}px` }}>
       {/* Library */}
       <aside className="flex flex-col min-h-0 border-r border-slate-800">
         <div className="flex border-b border-slate-800 text-[12px]">
@@ -511,7 +326,7 @@ export function VideoBrowser() {
                 {v.thumb && <img src={`/media/${v.thumb}`} alt="" className="w-full h-full object-cover" />}
                 {v.duration > 0 && <span className="absolute bottom-1 right-1 px-1 rounded bg-black/80 text-[10px] tabular-nums">{fmt(v.duration).replace(/\.\d$/, '')}</span>}
                 {v.origin !== 'app' && <span className="absolute top-1 left-1 px-1 rounded bg-sky-900/90 text-[9px] text-sky-200" title="Sent by Telegram">TG</span>}
-                {v.plans?.length > 0 && <span className="absolute bottom-1 left-1 px-1 rounded bg-fuchsia-800/90 text-[9px] text-fuchsia-100" title="Shorts found">{v.plans.length} shorts</span>}
+                {v.plans?.length > 0 && <span className="absolute bottom-1 left-1 px-1 rounded bg-fuchsia-800/90 text-[9px] text-fuchsia-100" title="Shorts made from it">{v.plans.length} shorts</span>}
                 {v.status !== 'ready' && (
                   <div className="absolute inset-0 grid place-items-center bg-black/60 p-1 text-center text-[10px]">
                     {v.status === 'failed'
@@ -539,19 +354,10 @@ export function VideoBrowser() {
             {shortsMode ? (shortItem ? <><span className="font-semibold">{shortItem.plan.report?.package?.title || shortItem.plan.title}</span><span className="text-slate-500"> · {shortItem.video.title}</span></> : <span className="text-slate-500">Pick a short</span>)
               : sel ? <><span className="font-semibold">{sel.title || sel.url}</span>{sel.uploader && <span className="text-slate-500"> · {sel.uploader}</span>}{sentBy(sel) && <span className="text-sky-300/80"> · sent by {sentBy(sel)}</span>}</> : <span className="text-slate-500">Pick a video</span>}
           </span>
-          {!shortsMode && builder && draft && (
-            <div className="ml-auto flex shrink-0 rounded border border-slate-700 overflow-hidden text-[11px]">
-              {(['short', 'source'] as const).map(m => (
-                <button key={m} onClick={() => setView(m)} className={`px-2 py-0.5 ${view === m ? 'bg-slate-700 text-white' : 'text-slate-400 hover:text-slate-200'}`}>
-                  {m === 'short' ? 'Short 9:16' : 'Source'}
-                </button>
-              ))}
-            </div>
-          )}
         </div>
         <div className="flex-1 min-h-0 relative grid place-items-center">
           {shortsMode ? (shortUrl ? <>
-            <video key={shortUrl} src={shortUrl} controls autoPlay className="absolute inset-0 w-full h-full object-contain" />
+            <video key={shortUrl} src={shortUrl} controls preload="metadata" className="absolute inset-0 w-full h-full object-contain" />
             {shortBusy && <span className="absolute top-2 left-2 px-2 py-0.5 rounded bg-sky-950/90 text-[11px] text-sky-200 animate-pulse">Previous render: a new one is being made, see the Log tab</span>}
           </> : shortItem ? (
             <div className="flex flex-col items-center gap-2 text-sm text-slate-400">
@@ -560,39 +366,11 @@ export function VideoBrowser() {
             </div>
           ) : <span className="text-slate-500 text-sm">Pick a short on the left. The log for every short is on the right.</span>
           ) : ready && sel ? (
-            <div className="absolute inset-0 flex min-w-0">
-              <div style={{ width: queueW }} className="shrink-0 min-w-0 bg-[#0b0e13] border-r border-slate-800">
-                <RenderQueue videos={videos} openId={planId} onAdd={() => void addToQueue()} canAdd={ready && end - start >= 1}
-                  rangeText={`${fmt(start)}–${fmt(end)}`} onOpen={openShort} rangeOnly />
-              </div>
-              <Splitter dir="col" size={queueW} onSize={setQueueW} onReset={resetQueueW} />
-              <div className="flex-1 min-w-0 relative">
-                {stageOn && draft ? (
-                  <ShortStage key={`${sel.id}-stage`} src={sel.video} vref={vref} videoProps={videoProps} layout={draft.layout}
-                    onLayout={layout => patch({ layout })} caption={caption} title={draft.layout.title.text}
-                    images={liveImages} selected={clipSel?.kind === 'img' ? clipSel.i : null}
-                    onSelectImage={i => setClip({ kind: 'img', i })} onImages={images => patch({ images })} allImages={draft.images ?? []} />
-                ) : (
-                  <video ref={vref} key={sel.id} src={sel.video} controls className="absolute inset-0 w-full h-full object-contain" {...videoProps}>
-                    {shownSub && <track key={shownSub} kind="subtitles" src={shownSub} default
-                      ref={el => { if (el) el.track.mode = 'showing'; }} />}
-                  </video>
-                )}
-              </div>
-              {stageOn && draft && <>
-                <Splitter dir="col" size={binW} onSize={setBinW} onReset={resetBinW} sign={-1} />
-                <div style={{ width: binW }} className="shrink-0 min-w-0 border-l border-slate-800">
-                  <AssetBin lib={lib} reloadLib={reloadLib} onAddSfx={addSfxAtPlayhead} plan={draft} videoId={sel.id}
-                    busy={sel.busy} selectedImage={clipSel?.kind === 'img' ? clipSel.i : null}
-                    onSelectImage={i => { setClip({ kind: 'img', i }); const im = draft.images?.[i]; if (im) seek(im.t + 0.05); }} />
-                </div>
-              </>}
-            </div>
+            <video ref={vref} key={sel.id} src={sel.video} controls className="absolute inset-0 w-full h-full object-contain" {...videoProps} />
           ) : sel ? <div className="text-slate-500 text-sm">{sel.status === 'failed' ? sel.error : sel.step || 'Downloading…'}</div> : null}
         </div>
       </main>
 
-      {!shortsMode && builder && sel && <Splitter dir="col" size={rightW} onSize={setRightW} onReset={resetRightW} sign={-1} />}
       {shortsMode && (
         <aside className="min-h-0 flex flex-col border-l border-slate-800 bg-[#0b0d12]">
           <div className="flex border-b border-slate-800 text-[12px]">
@@ -607,15 +385,10 @@ export function VideoBrowser() {
             {rightTab === 'assets' ? (shortItem ? <AssetsPanel key={shortItem.video.id} videoId={shortItem.video.id} /> : <p className="p-3 text-[11px] text-slate-500">Pick a short to see its video's assets.</p>)
               : rightTab === 'log' ? <ShortsActivity item={shortItem} titles={shortTitles} compact />
               : shortItem?.render ? <PackageWizard key={shortItem.plan.id} videoId={shortItem.video.id} planId={shortItem.plan.id} runId={shortItem.plan.report!.runId} itemId={shortItem.plan.report!.itemId} />
-              : shortItem && isDraft(shortItem.plan) ? <p className="p-3 text-[11px] text-slate-500">A draft: nothing is voiced, drawn or rendered yet. Run the Wizard in the Telegram app (title → thumbnails → description → render), or press render on the card.</p>
+              : shortItem && isDraft(shortItem.plan) ? <p className="p-3 text-[11px] text-slate-500">A draft: nothing is voiced, drawn or rendered yet. Run the Wizard in the Telegram app (title → thumbnails → description → render), or press Debunk on the card.</p>
               : <p className="p-3 text-[11px] text-slate-500">The title and description appear here once the short is rendered.</p>}
           </div>
         </aside>
-      )}
-      {!shortsMode && builder && sel && (
-        <ShortBuilder video={sel} tr={tr} plan={draft} segs={segs} total={total} time={time}
-          onSelect={selectPlan} onPlayPlan={playPlan} onPatch={patch} onSeek={seek} onPlayEdit={togglePlayEdit} playing={playEdit} onPickFolder={pickFolder}
-          lib={lib} reloadLib={reloadLib} clip={clipSel} onClip={setClip} />
       )}
 
       {!shortsMode && <div className="col-span-full"><Splitter dir="row" size={bottomH} onSize={setBottomH} onReset={resetBottomH} sign={-1} /></div>}
@@ -623,12 +396,7 @@ export function VideoBrowser() {
       {/* Control */}
       {!shortsMode && (
       <section className="col-span-full min-h-0 overflow-auto border-t border-slate-800 bg-[#11151c] px-3 py-2 flex flex-col gap-2">
-        {stageOn && draft && (
-          <ShortTracks plan={draft} segs={segs} total={total} tr={tr} time={time} lib={lib} lengths={lengths}
-            selected={clipSel} onSelect={setClip} onPatch={patch} onSeek={seek} />
-        )}
-        <Timeline duration={duration} start={start} end={end} time={time} onRange={(s, e) => setRange([s, e])} onSeek={seek} onPlayRange={playSel}
-          plans={sel?.plans ?? []} tr={tr} planId={planId} onPlan={selectPlan} />
+        <Timeline duration={duration} start={start} end={end} time={time} onRange={(s, e) => setRange([s, e])} onSeek={seek} onPlayRange={playSel} />
         <div className="flex items-center gap-2 text-[11px]">
           <button onClick={() => { const v = vref.current; if (v) { if (v.paused) void v.play(); else v.pause(); } }} disabled={!ready}
             className="px-2 py-1 rounded border border-slate-700 disabled:opacity-40 w-14">{paused ? '▶' : '❚❚'}</button>
@@ -645,77 +413,17 @@ export function VideoBrowser() {
           <button onClick={() => openWindow('/help', 'SlideBook Help', 900, 900)} className="px-2 py-1 rounded border border-slate-700" title="Help — the same guide the Telegram app shows">? Help</button>
         </div>
         <div className="flex items-center gap-2">
-          <button disabled={!canAct} onClick={() => void run('factcheck')} className={`${btn} border-blue-500 bg-blue-600 hover:bg-blue-500 text-white`}>Fact check</button>
-          <button disabled={!canAct} onClick={() => void run('summary')} className={`${btn} border-slate-600 hover:border-slate-400`}>Summarize</button>
-          <button disabled={!ready || end - start < 1} onClick={() => void addToQueue()} className={`${btn} border-slate-600 hover:border-slate-400`} title="A short from the selected range: it joins the render queue, gets its pictures and renders in turn">Make short</button>
-          <button disabled={!canAct} onClick={() => void clip()} className={`${btn} border-slate-600 hover:border-slate-400`}>Clip</button>
-          <div className="flex items-stretch">
-            <button disabled={!canAct} onClick={() => void run('subtitles')} className={`${btn} rounded-r-none border-slate-600 hover:border-slate-400`}>Subtitles</button>
-            <select value={subLang} onChange={e => setSubLang(e.target.value)} title="Subtitle language"
-              className="rounded-r border border-l-0 border-slate-600 bg-[#0d1117] px-1 text-xs">
-              {SUB_LANGS.map(l => <option key={l} value={l}>{l}</option>)}
-            </select>
-          </div>
-          <span className="w-px h-5 bg-slate-700" />
-          <button disabled={!ready} onClick={() => setBuilder(b => !b)}
-            className={`${btn} ${builder ? 'border-fuchsia-400 bg-fuchsia-500/15 text-fuchsia-100' : 'border-fuchsia-600 text-fuchsia-200 hover:bg-fuchsia-500/10'}`}>Short builder</button>
+          <button disabled={!ready || debunking} onClick={() => void debunk()} className={`${btn} border-blue-500 bg-blue-600 hover:bg-blue-500 text-white`}
+            title="The whole video: fact-check, the Malayalam report, the worst points picked — a draft short on the Shorts tab for the upload wizard">🎯 One-click debunk</button>
+          {debunkJob && <span className={`text-[11px] truncate ${debunkJob.status === 'failed' ? 'text-rose-300' : debunking ? 'text-sky-300 animate-pulse' : 'text-slate-400'}`} title={debunkJob.error}>
+            {debunkJob.status === 'failed' ? debunkJob.error || 'Failed' : debunkJob.step || debunkJob.status}</span>}
           {sel?.busy && <span className="text-[11px] text-sky-300 animate-pulse">{sel.busy}…</span>}
-          <span className="ml-auto text-[10px] text-slate-500">The buttons on the left work on the selected range.</span>
         </div>
         {ready && sel && tr && tr.lines.length > 0 && end - start < duration - 0.5 && (
           <RangeSubs tr={tr} start={start} end={end} time={time} title={sel.title} onSeek={seek} />
         )}
-        {sel && (checks.length > 0 || sel.summaries.length > 0 || sel.shorts.length > 0 || sel.subtitles.length > 0) && (
-          <div className="grid grid-cols-4 gap-3 max-h-36 text-[11px]">
-            <div className="overflow-auto">
-              <h4 className="text-[10px] font-bold uppercase tracking-wider text-slate-500 mb-1">Fact checks</h4>
-              {checks.map(j => (
-                <div key={j.id} className="flex items-center gap-2 py-0.5">
-                  <span className="tabular-nums text-slate-400">{j.options?.range ? `${fmt(j.options.range[0])}–${fmt(j.options.range[1])}` : 'whole'}</span>
-                  <span className={`truncate ${j.status === 'failed' ? 'text-rose-300' : 'text-slate-300'}`} title={j.error}>{j.status === 'failed' ? j.error || 'failed' : j.step || j.status}</span>
-                  {j.book_id && <button onClick={() => void control('select', j.book_id)} className="ml-auto shrink-0 px-1.5 rounded border border-slate-700 hover:border-slate-500">Open book</button>}
-                </div>
-              ))}
-            </div>
-            <div className="overflow-auto">
-              <h4 className="text-[10px] font-bold uppercase tracking-wider text-slate-500 mb-1">Summaries</h4>
-              {sel.summaries.map(s => (
-                <div key={s.at} className="mb-2">
-                  <button onClick={() => setRange([s.start, s.end])} className="tabular-nums text-amber-300/80 hover:text-amber-200">{fmt(s.start)}–{fmt(s.end)}</button>
-                  <button onClick={() => { void navigator.clipboard.writeText(s.text); notify('Copied'); }} className="ml-2 text-slate-500 hover:text-slate-200">copy</button>
-                  <p className="whitespace-pre-wrap text-slate-300">{s.text}</p>
-                </div>
-              ))}
-            </div>
-            <div className="overflow-auto">
-              <h4 className="text-[10px] font-bold uppercase tracking-wider text-slate-500 mb-1">Quick crops</h4>
-              {sel.shorts.map(s => (
-                <div key={s.at} className="flex items-center gap-2 py-0.5">
-                  <span className="tabular-nums text-slate-400">{fmt(s.start)}–{fmt(s.end)}</span>
-                  <a href={s.url} target="_blank" rel="noreferrer" className="text-sky-300 hover:underline">play</a>
-                  <button onClick={() => reveal(s.url)} className="text-slate-500 hover:text-slate-200">show in folder</button>
-                </div>
-              ))}
-            </div>
-            <div className="overflow-auto">
-              <h4 className="text-[10px] font-bold uppercase tracking-wider text-slate-500 mb-1">Subtitles</h4>
-              {sel.subtitles.map(s => (
-                <div key={s.at} className="flex items-center gap-2 py-0.5">
-                  <span className="text-slate-300">{s.lang}</span>
-                  <span className="tabular-nums text-slate-400">{fmt(s.start)}–{fmt(s.end)}</span>
-                  <button onClick={() => setShownSub(shownSub === s.vtt ? null : s.vtt)}
-                    className={shownSub === s.vtt ? 'text-amber-300' : 'text-sky-300 hover:underline'}>{shownSub === s.vtt ? 'hide' : 'show'}</button>
-                  <a href={s.srt} download className="text-slate-500 hover:text-slate-200">.srt</a>
-                  <button onClick={() => reveal(s.srt)} className="text-slate-500 hover:text-slate-200">folder</button>
-                </div>
-              ))}
-            </div>
-          </div>
-        )}
       </section>)}
 
-      {folderAsk && <FolderDialog initial={folderAsk.initial} onClose={() => { folderAsk.resolve(''); setFolderAsk(null); }}
-        onPick={f => { folderAsk.resolve(f); setFolderAsk(null); }} />}
       <NoticeHost />
     </div>
   );
@@ -750,10 +458,10 @@ function RangeSubs({ tr, start, end, time, title, onSeek }: {
   return (
     <div className="text-[11px]">
       <div className="flex items-center gap-2 mb-1">
-        <h4 className="text-[10px] font-bold uppercase tracking-wider text-slate-500">Subtitles in range</h4>
+        <h4 className="text-[10px] font-bold uppercase tracking-wider text-slate-500">Transcript in range</h4>
         <span className="text-slate-500 tabular-nums">{rows.length} line{rows.length === 1 ? '' : 's'}</span>
         <button disabled={!rows.length} onClick={copy} className="ml-auto px-1.5 rounded border border-slate-700 hover:border-slate-500 disabled:opacity-40">Copy</button>
-        <button disabled={!rows.length} onClick={saveSrt} title="Timed from the range start, so it fits a clip cut from the same range"
+        <button disabled={!rows.length} onClick={saveSrt} title="Timed from the range start"
           className="px-1.5 rounded border border-slate-700 hover:border-slate-500 disabled:opacity-40">.srt</button>
       </div>
       <div ref={list} className="max-h-32 overflow-auto">
@@ -767,16 +475,5 @@ function RangeSubs({ tr, start, end, time, title, onSeek }: {
         {!rows.length && <p className="text-slate-500">No speech in this range.</p>}
       </div>
     </div>
-  );
-}
-
-/** Outside the desktop window (a plain browser in dev) there is no native folder picker: type the path. */
-function FolderDialog({ initial, onClose, onPick }: { initial: string; onClose: () => void; onPick: (f: string) => void }) {
-  const [v, setV] = useState(initial);
-  return (
-    <Dialog title="Save in…" onClose={onClose} onAccept={() => v.trim() && onPick(v.trim())} acceptLabel="Save">
-      <input autoFocus value={v} onChange={e => setV(e.target.value)} placeholder="C:\Users\…\Videos"
-        className="w-full bg-[#0d1117] border border-slate-700 rounded px-2 py-1.5 text-[12px] font-mono" />
-    </Dialog>
   );
 }

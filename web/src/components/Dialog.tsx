@@ -7,8 +7,12 @@ import { installExternalLinks } from '../lib/open';
 const stack: number[] = [];
 let seq = 0;
 
-export function Dialog({ title, children, onClose, onAccept, acceptLabel = 'OK', danger, width = 'w-[460px]' }: {
+export function Dialog({ title, children, onClose, onAccept, acceptLabel = 'OK', danger, width = 'w-[460px]', actionsTop, extra }: {
   title: string; children: ReactNode; onClose: () => void; onAccept?: () => void; acceptLabel?: string; danger?: boolean; width?: string;
+  /** The buttons in the title bar, top right, instead of a footer (the upload wizard, BUG-2072). */
+  actionsTop?: boolean;
+  /** One more control beside them (the wizard's Abort while a render runs). */
+  extra?: ReactNode;
 }) {
   const [id] = useState(() => ++seq);
   useEffect(() => {
@@ -22,17 +26,23 @@ export function Dialog({ title, children, onClose, onAccept, acceptLabel = 'OK',
     window.addEventListener('keydown', onKey, true);
     return () => { window.removeEventListener('keydown', onKey, true); stack.splice(stack.indexOf(id), 1); };
   }, [id, onClose, onAccept]);
+  const actions = <>
+    <button onClick={onClose} className="px-3 py-1 rounded text-xs border border-slate-700 text-slate-300 hover:border-slate-500">Cancel <span className="opacity-50">esc</span></button>
+    {onAccept && (
+      <button onClick={onAccept} className={`px-3 py-1 rounded text-xs font-semibold ${danger ? 'bg-rose-600 hover:bg-rose-500' : 'bg-blue-600 hover:bg-blue-500'} text-white`}>{acceptLabel} <span className="opacity-60">↵</span></button>
+    )}
+  </>;
   return createPortal(
     <div className="fixed inset-0 z-[1000] grid place-items-center bg-black/60" onMouseDown={e => { if (e.target === e.currentTarget) onClose(); }}>
       <div className={`${width} max-w-[95vw] max-h-[90vh] flex flex-col rounded-lg border border-slate-700 bg-[#11151c] shadow-2xl`}>
-        <div className="px-4 py-2.5 border-b border-slate-800 text-sm font-semibold text-slate-100">{title}</div>
+        {actionsTop ? (
+          <div className="flex items-center gap-2 px-4 py-2 border-b border-slate-800">
+            <span className="text-sm font-semibold text-slate-100">{title}</span>
+            <div className="ml-auto flex items-center gap-2">{extra}{actions}</div>
+          </div>
+        ) : <div className="px-4 py-2.5 border-b border-slate-800 text-sm font-semibold text-slate-100">{title}</div>}
         <div className="p-4 overflow-auto text-[13px] text-slate-300">{children}</div>
-        <div className="flex justify-end gap-2 px-4 py-2.5 border-t border-slate-800">
-          <button onClick={onClose} className="px-3 py-1 rounded text-xs border border-slate-700 text-slate-300 hover:border-slate-500">Cancel <span className="opacity-50">esc</span></button>
-          {onAccept && (
-            <button onClick={onAccept} className={`px-3 py-1 rounded text-xs font-semibold ${danger ? 'bg-rose-600 hover:bg-rose-500' : 'bg-blue-600 hover:bg-blue-500'} text-white`}>{acceptLabel} <span className="opacity-60">↵</span></button>
-          )}
-        </div>
+        {!actionsTop && <div className="flex justify-end gap-2 px-4 py-2.5 border-t border-slate-800">{extra}{actions}</div>}
       </div>
     </div>,
     document.body,

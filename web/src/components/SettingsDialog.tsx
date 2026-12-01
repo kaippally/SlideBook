@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { VoiceSettings } from './VoiceSettings';
 import { createPortal } from 'react-dom';
 import { api } from '../lib/api';
 import { attempt, notify } from './Dialog';
@@ -22,11 +23,7 @@ const LANGS = ['', 'English', 'Malayalam', 'Hindi', 'Tamil', 'Arabic', 'Urdu'];
 export function SettingsDialog({ onClose, onSaved, bot, onBot }: { onClose: () => void; onSaved: (s: Settings) => void; bot: BotStatus | null; onBot: () => void }) {
   const [s, setS] = useState<Settings | null>(null);
   const [gemini, setGemini] = useState('');
-  const [eleven, setEleven] = useState('');
-  const [tts, setTts] = useState<{ provider: 'gemini' | 'elevenlabs'; model: string } | null>(null);
   // Nishad's own voice rules (BUG-2035): the closing line per language, and pronunciation rows (written → said).
-  const [plug, setPlug] = useState<{ English: string; Malayalam: string } | null>(null);
-  const [pron, setPron] = useState<Array<{ lang: 'Malayalam' | 'English' | 'Both'; written: string; said: string }>>([]);
   // The usage dictionary (BUG-2036): words Nishad does not use → the words he uses; in every Malayalam prompt and enforced after.
   const [usage, setUsage] = useState<Array<{ avoid: string; use: string; note: string }>>([]);
   // Privacy (BUG-2038): words (brands, names) pixelated wherever they appear on screen; or every on-screen text.
@@ -40,11 +37,9 @@ export function SettingsDialog({ onClose, onSaved, bot, onBot }: { onClose: () =
 
   useEffect(() => {
     api<Settings>('/api/settings').then(v => {
-      setS(v); setCrit(v.critique); setStanceId(v.critique.activeId); setTts({ provider: v.ttsProvider, model: v.elevenModel });
-      setPlug({ English: v.plug?.English ?? '', Malayalam: v.plug?.Malayalam ?? '' });
+      setS(v); setCrit(v.critique); setStanceId(v.critique.activeId);
       setUsage(v.usage ?? []);
       setBlurWords((v.blurWords ?? []).join('\n')); setBlurAll(!!v.blurAllText);
-      setPron(Object.entries(v.pronounce ?? {}).flatMap(([lang, rows]) => Object.entries(rows).map(([written, said]) => ({ lang: lang as 'Malayalam' | 'English' | 'Both', written, said }))));
     });
     api<{ text: string; default: string }>('/api/house-rules').then(setRules).catch(() => {});
     api<{ text: string; default: string }>('/api/report-guidance').then(setPrefs).catch(() => {});
@@ -60,17 +55,13 @@ export function SettingsDialog({ onClose, onSaved, bot, onBot }: { onClose: () =
     if (!crit) return;
     const body: any = { critique: { ...crit, activeId: stanceId } };
     if (gemini.trim()) body.geminiKey = gemini.trim();
-    if (eleven.trim()) body.elevenKey = eleven.trim();
-    if (tts) { body.ttsProvider = eleven.trim() && !s?.hasElevenKey ? 'elevenlabs' : tts.provider; body.elevenModel = tts.model; }
-    if (plug) body.plug = plug;
     body.usage = usage.filter(r => r.avoid.trim() && r.use.trim());
     body.blurWords = blurWords.split(/\n/).map(w => w.trim()).filter(Boolean); body.blurAllText = blurAll;
-    body.pronounce = pron.reduce((acc, r) => { if (r.written.trim() && r.said.trim()) (acc[r.lang] ||= {})[r.written.trim()] = r.said.trim(); return acc; }, {} as Record<string, Record<string, string>>);
     const r = await attempt(api<Settings>('/api/settings', { method: 'PUT', json: body }), 'Save settings');
     if (rules) await attempt(api('/api/house-rules', { method: 'PUT', json: { text: rules.text === rules.default ? '' : rules.text } }), 'Save house rules');
     if (prefs) await attempt(api('/api/report-guidance', { method: 'PUT', json: { text: prefs.text === prefs.default ? '' : prefs.text } }), 'Save report preferences');
     if (prices) await attempt(api('/api/prices', { method: 'PUT', json: { prices: prices.prices } }), 'Save AI prices');
-    if (r) { setS(r); setGemini(''); setEleven(''); setTts({ provider: r.ttsProvider, model: r.elevenModel }); onSaved(r); notify('Settings saved'); }
+    if (r) { setS(r); setGemini(''); onSaved(r); notify('Settings saved'); }
   };
   const setPrice = (model: string, key: PriceKey, v: string) =>
     prices && setPrices({ ...prices, prices: { ...prices.prices, [model]: { ...prices.prices[model], [key]: Math.max(0, Number(v) || 0) } } });
@@ -96,46 +87,8 @@ export function SettingsDialog({ onClose, onSaved, bot, onBot }: { onClose: () =
               <h3 className="mt-2 text-[11px] font-bold uppercase tracking-wider text-slate-400">Gemini</h3>
               <input type="password" value={gemini} onChange={e => setGemini(e.target.value)} placeholder={s.hasGeminiKey ? 'Key saved — paste to replace' : 'Paste your Gemini API key'} className={field} />
               <h3 className="mt-2 text-[11px] font-bold uppercase tracking-wider text-slate-400">Voice — who reads the shorts</h3>
-              <div className="flex gap-3 text-slate-300">
-                {(['gemini', 'elevenlabs'] as const).map(p => (
-                  <label key={p} className="flex items-center gap-1">
-                    <input type="radio" name="tts" checked={(tts?.provider ?? s.ttsProvider) === p} disabled={p === 'elevenlabs' && !s.hasElevenKey && !eleven.trim()}
-                      onChange={() => tts && setTts({ ...tts, provider: p })} />
-                    {p === 'gemini' ? 'Gemini TTS' : 'ElevenLabs'}
-                  </label>
-                ))}
-              </div>
-              <input type="password" value={eleven} onChange={e => setEleven(e.target.value)} placeholder={s.hasElevenKey ? 'ElevenLabs key saved — paste to replace' : 'Paste your ElevenLabs API key (profile → API keys)'} className={field} />
-              <label className="flex items-center gap-2 text-slate-400">Model
-                <select value={tts?.model ?? s.elevenModel} onChange={e => tts && setTts({ ...tts, model: e.target.value })} className="bg-[#0d1117] border border-slate-700 rounded px-1 py-0.5 text-slate-100">
-                  {s.elevenModels.map(m => <option key={m} value={m}>{m}{s.elevenMalayalam.includes(m) ? ' (Malayalam)' : ''}</option>)}
-                </select>
-              </label>
-              {plug && (<>
-                <span className="mt-1 text-[11px] text-slate-300">Closing line — every narration ends with it</span>
-                {(['Malayalam', 'English'] as const).map(l => (
-                  <div key={l} className="flex flex-col gap-0.5">
-                    <div className="flex items-center gap-2 text-[10px] text-slate-500"><span>{l === 'Malayalam' ? 'മലയാളം' : 'English'}</span>
-                      {s.plugDefault && plug[l] !== s.plugDefault[l] && <button onClick={() => setPlug({ ...plug, [l]: s.plugDefault[l] })} className="ml-auto hover:text-slate-200">Reset</button>}</div>
-                    <textarea value={plug[l]} onChange={e => setPlug({ ...plug, [l]: e.target.value })} rows={2} className={field} />
-                  </div>
-                ))}
-                <span className="mt-1 text-[11px] text-slate-300">Pronunciation — written → said, whole words, applied before anything else</span>
-                <p className="text-[10px] text-slate-500">The card shows the written form; the voice is sent the spoken one. "Both" applies to either language. The channel is always കൈപ്പ്സ് കഫെ in Malayalam.</p>
-                {pron.map((r, i) => (
-                  <div key={i} className="flex gap-1 items-center">
-                    <select value={r.lang} onChange={e => setPron(p => p.map((x, k) => (k === i ? { ...x, lang: e.target.value as typeof r.lang } : x)))} className="bg-[#0d1117] border border-slate-700 rounded px-1 py-1 text-[11px] text-slate-100">
-                      <option value="Malayalam">മലയാളം</option><option value="English">English</option><option value="Both">Both</option>
-                    </select>
-                    <input value={r.written} placeholder="written" onChange={e => setPron(p => p.map((x, k) => (k === i ? { ...x, written: e.target.value } : x)))} className={field} />
-                    <span className="text-slate-500">→</span>
-                    <input value={r.said} placeholder="said" onChange={e => setPron(p => p.map((x, k) => (k === i ? { ...x, said: e.target.value } : x)))} className={field} />
-                    <button onClick={() => setPron(p => p.filter((_, k) => k !== i))} className="px-2 rounded border border-rose-900 text-rose-300 text-[11px]">✕</button>
-                  </div>
-                ))}
-                <button onClick={() => setPron(p => [...p, { lang: 'Malayalam', written: '', said: '' }])} className="self-start px-2 py-1 rounded border border-slate-700 text-[11px]">＋ Pronunciation</button>
-              </>)}
-              <p className="text-[10px] text-slate-500">Only v4 and v3 speak Malayalam. The key needs <b>Voices: read</b> and <b>Text to speech</b> permissions (or no restrictions). The voice list in Reports → AI voice is the account&apos;s own voices; a voice-over already made keeps its file, a new one is read by the provider chosen here. ElevenLabs bills characters: the <b>elevenlabs</b> line in AI prices is USD per million characters.</p>
+              {/* The same component the upload wizard opens (BUG-2090); it saves with its own button. */}
+              <VoiceSettings />
               <h3 className="mt-2 text-[11px] font-bold uppercase tracking-wider text-slate-400">Telegram</h3>
               <p className="text-slate-400">Links arrive through StudioMate&apos;s bot: <b>Analyse and send to SlideBook</b> on its link menu, for anyone with the <b>SlideBook</b> grant. Step the book on air with <b>/sb next</b> and <b>/sb prev</b>.</p>
               <p className="text-slate-400">{botSummary(bot)}</p>

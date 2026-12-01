@@ -1,8 +1,11 @@
 import { useEffect, useState } from 'react';
+import { getUiSetting, setUiSetting } from '../lib/uiSettings';
 import { api } from '../lib/api';
 import { attempt, notify } from './Dialog';
 import { useInstagram, usePublish } from './PublishPanel';
 import { UploadDialog, type Pkg } from './UploadDialog';
+import { Missing, ThumbSet } from './ThumbSet';
+import { pickImage } from '../lib/pickImage';
 
 // The last step for a rendered report short. EVERYTHING the upload will carry stays visible here — the thumbnail
 // and its prompt, the three titles with the chosen one, the description with the studies, the hashtags — and ONE
@@ -16,11 +19,24 @@ export function PackageWizard({ videoId, planId, runId, itemId }: { videoId: num
   const base = `/api/videos/${videoId}/plans/${planId}/package`;
   const [pk, setPk] = useState<Pkg | null>(null);
   const [th, setTh] = useState<Thumb | null>(null);
-  const [open, setOpen] = useState(false);
+  const [sends, setSends] = useState<{ youtube: string; instagram: string }>({ youtube: '', instagram: '' });
+  const [sendsAt, setSendsAt] = useState<{ youtube: number; instagram: number }>({ youtube: 0, instagram: 0 });
+  // The Upload wizard stays open across a reload (BUG-2084).
+  const [open, setOpenRaw] = useState(() => getUiSetting('videos:wizard') === String(planId));
+  const setOpen = (on: boolean) => { setOpenRaw(on); setUiSetting('videos:wizard', on ? String(planId) : ''); };
   const [refreshing, setRefreshing] = useState(false);
   const load = () => {
     void api<Pkg>(base).then(setPk).catch(() => {});
     void api<Thumb>(`/api/runs/${runId}/items/${itemId}/thumb`).then(setTh).catch(() => {});
+    void api<{ sends?: { youtube: string; instagram: string }; sendsAt?: { youtube: number; instagram: number } }>(`/api/videos/${videoId}/plans/${planId}/wizard`).then(w => { setSends(w.sends ?? { youtube: '', instagram: '' }); setSendsAt(w.sendsAt ?? { youtube: 0, instagram: 0 }); }).catch(() => {});
+  };
+  const own = async (aspect: '9:16' | '16:9') => {
+    const image = await pickImage();
+    if (!image) return;
+    if (await attempt(api(`/api/videos/${videoId}/plans/${planId}/thumb-upload`, { method: 'POST', json: { aspect, image } }), 'Thumbnail')) {
+      notify(`Your own ${aspect === '16:9' ? 'landscape' : 'vertical'} is the short's picture now.`);
+      load();
+    }
   };
   useEffect(() => { setPk(null); setTh(null); load(); }, [base]); // eslint-disable-line react-hooks/exhaustive-deps
   const yt = usePublish(videoId, planId, open ? undefined : false);
@@ -55,9 +71,17 @@ export function PackageWizard({ videoId, planId, runId, itemId }: { videoId: num
       </div>
 
       <section className="flex flex-col gap-1.5">
-        <span className={sec}>Thumbnail</span>
+        <span className={sec}>Thumbnails</span>
         <div className="flex gap-2 items-start">
-          {th?.url ? <img src={th.url} alt="" className="w-[96px] rounded border border-slate-700" /> : <div className="w-[96px] h-[170px] rounded border border-slate-800 grid place-items-center text-[10px] text-slate-600">not made yet</div>}
+          {/* The set as it goes up (BUG-2061): the landscape (YouTube) over the vertical (the Reel's cover). */}
+          <div className="w-[38%] min-w-[110px] max-w-[200px] shrink-0">
+            {/* Double-click a shape for your own picture from this machine (BUG-2068). */}
+            <ThumbSet
+              wide={<div onDoubleClick={() => void own('16:9')} title="YouTube — double-click to use your own picture" className="cursor-pointer">
+                {sends.youtube ? <img src={`${sends.youtube}?v=${sendsAt.youtube}`} alt="" className="w-full aspect-video object-cover rounded border border-slate-700" /> : <Missing aspect="16:9" text="double-click to add" />}</div>}
+              tall={<div onDoubleClick={() => void own('9:16')} title="Instagram cover — double-click to use your own picture" className="cursor-pointer">
+                {sends.instagram ? <img src={`${sends.instagram}?v=${sendsAt.instagram}`} alt="" className="w-full aspect-[9/16] object-cover rounded border border-slate-700" /> : <Missing aspect="9:16" text="double-click to add" />}</div>} />
+          </div>
           <div className="flex-1 min-w-0">
             <span className="text-[10px] text-slate-500">Prompt</span>
             <p className="whitespace-pre-wrap text-[11px] text-slate-300 max-h-[170px] overflow-y-auto">{th?.prompt || 'No prompt yet — the Upload dialog writes one.'}</p>

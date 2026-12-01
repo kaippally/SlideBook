@@ -699,6 +699,62 @@ def scorecard_rows(pages):
     return list(rows.values())
 
 
+def report_book(run, rec):
+    """The slide book a report's tally comes from: the book of the analysis it was written from, else the
+    newest analysed book of the same video. The tally is read from it live, so a correction made to the
+    book in SlideBook shows in the report — on screen, in a PDF printed afterwards and on the public site."""
+    # A report made FROM a slide book (the Slides tab's One-click debunk, BUG-2063) counts that book.
+    if run.get('kind') == 'report' and run.get('book_id') and db.get_book(run['book_id']):
+        return db.get_book(run['book_id'])
+    # The video's newest analysed book wins, so a re-analysis (better speaker attribution, say) replaces the
+    # tally of every report already written; the report's own base analysis is the fallback.
+    bid = next((x['book_id'] for x in db.list_runs(rec.get('vkey') or run['vkey'], 'analyse') if x.get('book_id') and db.get_book(x['book_id'])), None)
+    if not bid and run.get('base_run'):
+        bid = (db.get_run(run['base_run']) or {}).get('book_id')
+    return db.get_book(bid) if bid else None
+
+
+def report_tally(run, rec):
+    """The report's scorecard rows per speaker, from its book — or, when the book was deleted, from the stored
+    analysis the report was written from (BUG-2074: the book of video 56 was gone, so its progress report could not
+    be switched on although the analysis was all there). None when there is neither."""
+    names = rec.get('names') or {}
+    book = report_book(run, rec)
+    if book:
+        rows = scorecard_rows([p for p in book['manifest'] if not p.get('hidden')])
+    else:
+        base = db.get_run(run['base_run']) if run.get('base_run') else None
+        base = base or next(iter(db.list_runs(rec.get('vkey') or run['vkey'], 'analyse')), None)
+        rows = _analysis_rows(base) if base else []
+    return [{**r, 'speaker': names.get(r['speaker'], r['speaker'])} for r in rows] or None
+
+
+def _analysis_rows(run):
+    """scorecard_rows from an analysis run's own result: each claim by its verdict, each fallacy, each answer by
+    its verdict, each contradiction — per speaker, the same keys a book gives."""
+    try:
+        res = json.loads(run.get('result') or '{}')
+    except ValueError:
+        return []
+    rows = {}
+
+    def add(who, key):
+        if not who:
+            return
+        r = rows.setdefault(who, {'speaker': who, **{k: 0 for k in SCORE_KEYS}})
+        if key in r:
+            r[key] += 1
+    for c in res.get('claims') or []:
+        add(c.get('speaker'), str(c.get('verdict') or '').upper())
+    for f in res.get('fallacies') or []:
+        add(f.get('speaker'), 'FALLACY')
+    for x in res.get('exchanges') or []:
+        add(x.get('speaker') or x.get('answerer'), str(x.get('verdict') or '').upper())
+    for x in res.get('contradictions') or []:
+        add(x.get('speaker'), 'CONTRADICTION')
+    return list(rows.values())
+
+
 # ── cards ─────────────────────────────────────────────────────────────────────
 
 def _snap_start(t, lines):

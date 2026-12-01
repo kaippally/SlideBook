@@ -17,6 +17,7 @@ log = logging.getLogger('slidebook')
 
 clients = set()
 listeners = []  # callables(msg) — relay.py hears job updates through this
+after_job = None  # async (job, source) once a book is made — the desktop one-click debunk goes on from there (BUG-2058)
 
 
 async def broadcast(msg):
@@ -647,8 +648,6 @@ def _process_job(job, progress):
 
     if opts.get('recordId'):
         return _reanalyse_job(opts, crit, progress)
-    if opts.get('video'):
-        return _process_range_job(opts, crit, stance, progress)
     stages = Stages(progress, 'transcribe' if opts.get('transcribeOnly') else 'link')
     stages('read')
     meta = analysis.probe(url)
@@ -743,38 +742,6 @@ def _analyse_record(rec, source, opts, crit, stance, debate, stages):
     return source, cards
 
 
-def _fmt(t):
-    t = int(t)
-    return f'{t // 3600}:{t // 60 % 60:02d}:{t % 60:02d}' if t >= 3600 else f'{t // 60}:{t % 60:02d}'
-
-
-def _process_range_job(opts, crit, stance, progress):
-    """A fact-check of one range of a video from the Videos window: the file is already downloaded and
-    only the lines inside the range are analysed."""
-    import videos
-    v = db.get_video(opts['video'])
-    if not v or v['status'] != 'ready':
-        raise analysis.AnalysisError('The video is not downloaded yet.')
-    start, end = opts['range']
-    vid = analysis.youtube_id(v['url'])
-    tr = videos.range_lines(v, start, end, progress)
-    if not tr['lines']:
-        raise analysis.AnalysisError('No speech in that range.')
-    language = analysis.lang_for(opts.get('language') or crit.get('language'), tr.get('langCode') or 'en')
-    progress(f'Fact-checking {_fmt(start)}–{_fmt(end)} ({language})')
-    res = analysis.analyse_transcript(
-        [{'ts': int(l['t'] * 1000), 'text': l['text']} for l in tr['lines']],
-        language=language, temperature=float(crit.get('temperature', 0.3)), ridicule=float(crit.get('ridicule', 0)),
-        max_results=int(crit.get('maxResults') or 0), custom_instruction=crit.get('customInstruction', ''),
-        standing_instructions=stance.get('standing', ''))
-    source = {'url': v['url'], 'title': f"{v['title'] or v['url']} ({_fmt(start)}–{_fmt(end)})", 'uploader': v['uploader'],
-              'duration': v['duration'], 'videoId': vid, 'start': start, 'platform': 'youtube' if vid else 'other',
-              'video': v['video'], 'range': [start, end], 'lines': tr['lines'], 'langCode': tr.get('langCode'),
-              'transcriptVia': tr.get('via'), 'generated': tr.get('generated'), 'analysedAt': time.time(), 'model': res['model'],
-              'language': language, 'stance': stance['name'], 'claims': len(res['claims']), 'fallacies': len(res['fallacies'])}
-    return source, analysis.build_cards(res, tr['lines'])
-
-
 async def _ask_held():
     """A request held for the Claude limit, now past its reset: ask the sender (Telegram) whether to run it.
     A desktop request has no chat; its row in the jobs list says so and carries Retry."""
@@ -791,12 +758,46 @@ async def _ask_held():
         await broadcast({'type': 'job', 'job': db.get_job(j['id'])})
 
 
+def _checked_book(url):
+    """The newest book of a fact-check this video already had, with its record — or None."""
+    for run in db.list_runs(video_key(url), 'analyse'):
+        b = db.get_book(run['book_id']) if run.get('book_id') else None
+        if b and (b.get('source') or {}).get('recordId'):
+            return b
+    return None
+
+
+async def _reuse_check(job):
+    """A debunk of a video that was already fact-checked uses that check: no second Claude analysis, no second book
+    (Nishad, 2026-12-01: about $0.73 a time, and the video had been checked before, BUG-2062). The report, the draft
+    and the progress report all go on from the old book exactly as from a new one."""
+    opts = job['options'] or {}
+    b = _checked_book(job['url']) if opts.get('debunk') and not opts.get('recordId') else None
+    if not b:
+        return False
+    src = b['source']
+    when = time.strftime('%d %b', time.localtime(src.get('analysedAt') or b.get('createdAt') or time.time()))
+    if opts.get('notify'):
+        import relay
+        rec = db.get_record(src['recordId'], full=False) or {}
+        await relay.post({'type': 'slidebook-record', **opts['notify'], 'recordId': src['recordId'], 'title': rec.get('title') or b['title'],
+                          'speakers': rec.get('speakers') or [], 'url': job['url'], 'debunk': opts.get('debunk') or False})
+    db.update_job(job['id'], status='done', step=f'Reused the fact-check of {when} — {src.get("claims", 0)} claims, {src.get("fallacies", 0)} fallacies',
+                  book_id=b['id'], error='')
+    await broadcast({'type': 'job', 'job': db.get_job(job['id'])})
+    if after_job:
+        asyncio.ensure_future(after_job(db.get_job(job['id']), src))
+    return True
+
+
 async def worker():
     while True:
         await _ask_held()
         job = db.claim_job()
         if not job:
             await asyncio.sleep(1.5)
+            continue
+        if await _reuse_check(job):
             continue
         loop = asyncio.get_running_loop()
 
@@ -826,6 +827,8 @@ async def worker():
                 import relay
                 await relay.post({'type': 'slidebook-book-corrected', 'bookId': book_id})
             db.update_job(job['id'], status='done', step=f'{source["claims"]} claims, {source["fallacies"]} fallacies', book_id=book_id, error='')
+            if after_job:
+                asyncio.ensure_future(after_job(db.get_job(job['id']), source))
         except Exception as e:
             log.warning('job %s failed: %s', job['id'], traceback.format_exc())
             if LIMIT.search(str(e)):

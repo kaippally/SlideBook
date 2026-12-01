@@ -11,7 +11,7 @@ import { FramingDialog } from './FramingDialog';
 export interface ShortDefaults {
   outro: string; music: string; musicGain: number; duck: boolean; musicUnderOutro: boolean;
   voice: string; voiceMl: string; pace: string; tone: string; padBefore: number; padAfter: number;
-  subSize: number; subY: number; highlight: string; track: boolean; fullRes: boolean; watermark: boolean; stripMusic?: boolean;
+  subSize: number; subY: number; highlight: string; badgeSize?: number; scoreDing?: string; scoreDingDb?: number; cardHead?: number; cardBody?: number; track: boolean; fullRes: boolean; watermark: boolean; stripMusic?: boolean;
 }
 interface Asset { id: string; name: string; path: string; exists: boolean }
 /** A voice of the current provider (Settings → Voice): Gemini's id is its name; ElevenLabs' is the account's voice id. */

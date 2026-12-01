@@ -23,10 +23,6 @@ def already(body, what, at=None):
     return web.json_response({'already': text}, status=409)
 
 
-def _same(a, b):
-    return abs(float(a) - float(b)) < 0.5
-
-
 def bad(msg, status=400):
     return web.json_response({'error': msg}, status=status)
 
@@ -302,7 +298,10 @@ async def media(req):
     # (the blank clip box). They are local and range-read, so caching bought nothing.
     if req.match_info['path'].startswith('video/'):
         return web.FileResponse(p, headers={'Cache-Control': 'no-store'})
-    return web.FileResponse(p, headers={'Cache-Control': 'public, max-age=31536000, immutable'})
+    # Everything else is checked with the server on every use (BUG-2078): thumbnails, card pictures, voices and frames
+    # are rewritten IN PLACE under the same name (words laid on again, a retitle, a rebuild), and "immutable for a
+    # year" kept the old picture on screen. An unchanged file costs one 304; a changed one shows at once.
+    return web.FileResponse(p, headers={'Cache-Control': 'no-cache'})
 
 
 # ── fonts (the bundled library; the renderer asks /api/titles/fonts/<id>.ttf) ─
@@ -712,25 +711,27 @@ async def reports_list(_):
     return ok(sorted(out, key=lambda x: -x['createdAt']))
 
 
-def _report_book(run, rec):
-    """The slide book a report's tally comes from: the book of the analysis it was written from, else the
-    newest analysed book of the same video. The tally is read from it live, so a correction made to the
-    book in SlideBook shows in the report — on screen, in a PDF printed afterwards and on the public site."""
-    # The video's newest analysed book wins, so a re-analysis (better speaker attribution, say) replaces the
-    # tally of every report already written; the report's own base analysis is the fallback.
-    bid = next((x['book_id'] for x in db.list_runs(rec.get('vkey') or run['vkey'], 'analyse') if x.get('book_id') and db.get_book(x['book_id'])), None)
-    if not bid and run.get('base_run'):
-        bid = (db.get_run(run['base_run']) or {}).get('book_id')
-    return db.get_book(bid) if bid else None
+@routes.post('/api/books/{id}/debunk')
+async def book_debunk(req):
+    """The Slides tab's One-click debunk: a DRAFT debunk short laid out as this book is (BUG-2063)."""
+    import report_shorts
+    try:
+        out = await asyncio.to_thread(report_shorts.from_book, req.match_info['id'])
+    except analysis.AnalysisError as e:
+        return bad(str(e))
+    await videos.publish(out['videoId'])
+    return ok(out)
 
 
-def _report_tally(run, rec):
-    book = _report_book(run, rec)
-    if not book:
-        return None
-    names = rec.get('names') or {}
-    rows = analysis.scorecard_rows([p for p in book['manifest'] if not p.get('hidden')])
-    return [{**r, 'speaker': names.get(r['speaker'], r['speaker'])} for r in rows] or None
+@routes.get('/api/books/{id}/project')
+async def book_project(req):
+    """The book's project number — its video's transcript record, the number the Assets panel and the shorts carry."""
+    b = db.get_book(req.match_info['id'])
+    if not b:
+        raise web.HTTPNotFound()
+    src = b.get('source') or {}
+    rec = db.get_record(src['recordId'], full=False) if src.get('recordId') else (db.latest_record(core.video_key(src['url'])) if src.get('url') else None)
+    return ok({'project': rec['id'] if rec else None})
 
 
 @routes.get('/api/books/{id}/reports')
@@ -740,7 +741,7 @@ async def book_reports(req):
     out = []
     for rec in db.list_records():
         for run in db.list_runs(rec['vkey'], 'report'):
-            b = _report_book(run, rec)
+            b = analysis.report_book(run, rec)
             if b and b['id'] == bid:
                 out.append(run['id'])
     return ok(out)
@@ -756,7 +757,7 @@ async def run_report_html(req):
     page = report_html.render(json.loads(run['result']), url=rec.get('url', ''), video_id=analysis.youtube_id(rec.get('url') or ''),
                               source=core.source_tag(rec.get('url', ''), rec.get('id')),
                               made_at=run['created_at'], screen=req.query.get('screen') == '1',
-                              tally=_report_tally(run, rec), language=(run.get('usage') or {}).get('language', ''), run_id=run['id'] if req.query.get('app') == '1' else None)
+                              tally=analysis.report_tally(run, rec), language=(run.get('usage') or {}).get('language', ''), run_id=run['id'] if req.query.get('app') == '1' else None)
     return web.Response(text=page, content_type='text/html', charset='utf-8', headers={'Cache-Control': 'no-store'})
 
 
@@ -917,6 +918,19 @@ async def short_defaults_get(_, rs):
 @_rs_bad
 async def short_defaults_put(req, rs):
     return ok({'defaults': rs.set_defaults(await req.json())})
+
+
+@routes.get('/api/tag-colors')
+async def tag_colors_get(_):
+    """Every verdict category and its colour — the report cards in the shorts and the report pages (BUG-2059)."""
+    import report_html
+    return ok(report_html.tag_colors())
+
+
+@routes.put('/api/tag-colors')
+async def tag_colors_put(req):
+    import report_html
+    return ok(report_html.set_tag_colors((await req.json()).get('colors') or {}))
 
 
 @routes.get('/api/short-assets/library')
@@ -1154,6 +1168,119 @@ async def series_picture(req, rs):
     return ok(out)
 
 
+@routes.get('/api/videos/{id}/plans/{pid}/thumb-refs')
+@_rs_bad
+async def plan_thumb_refs(req, rs):
+    return ok(await asyncio.to_thread(rs.plan_thumb_refs, int(req.match_info['id']), int(req.match_info['pid']), req.query.get('aspect') or '9:16'))
+
+
+@routes.post('/api/videos/{id}/plans/{pid}/thumb-generate')
+@_rs_bad
+async def plan_thumb_generate(req, rs):
+    """The studio's one button: vertical + landscape from the canvas picture, the words and the prompt (BUG-2051)."""
+    b = await req.json()
+    return ok(await asyncio.to_thread(rs.generate_set, int(req.match_info['id']), int(req.match_info['pid']),
+                                      b.get('name'), b.get('photo'), b.get('text'), b.get('prompt')))
+
+
+@routes.post('/api/videos/{id}/plans/{pid}/thumb-picture')
+@_rs_bad
+async def plan_thumb_picture(req, rs):
+    body = await req.json()
+    return ok(await asyncio.to_thread(rs.plan_new_picture, int(req.match_info['id']), int(req.match_info['pid']),
+                                      body.get('aspect') or '9:16', body.get('picks'), body.get('text')))
+
+
+@routes.post('/api/videos/{id}/thumbs/{name}/edit')
+@_rs_bad
+async def thumb_edit(req, rs):
+    body = await req.json()
+    return ok(await asyncio.to_thread(rs.edit_thumb, int(req.match_info['id']), req.match_info['name'], body.get('prompt'), body.get('aspect')))
+
+
+@routes.post('/api/videos/{id}/thumbs/{name}/finish')
+@_rs_bad
+async def thumb_finish(req, rs):
+    body = await req.json()
+    return ok(await asyncio.to_thread(rs.finish_thumb, int(req.match_info['id']), req.match_info['name'],
+                                      body.get('text'), body.get('style'), bool(body.get('gemini'))))
+
+
+@routes.get('/api/videos/{id}/plans/{pid}/audio')
+@_rs_bad
+async def plan_audio(req, rs):
+    return ok(await asyncio.to_thread(rs.audio_state, int(req.match_info['id']), int(req.match_info['pid'])))
+
+
+@routes.put('/api/videos/{id}/plans/{pid}/audio/map')
+@_rs_bad
+async def plan_audio_map(req, rs):
+    """A point's map tour on or off (BUG-2090)."""
+    body = await req.json()
+    return ok(await asyncio.to_thread(rs.set_point_map, int(req.match_info['id']), int(req.match_info['pid']), str(body.get('itemId') or ''), bool(body.get('on'))))
+
+
+@routes.put('/api/videos/{id}/plans/{pid}/audio/tone')
+@_rs_bad
+async def plan_audio_tone(req, rs):
+    body = await req.json()
+    return ok(await asyncio.to_thread(rs.set_point_tone, int(req.match_info['id']), int(req.match_info['pid']), str(body.get('itemId') or ''), str(body.get('tone') or '')))
+
+
+@routes.post('/api/videos/{id}/plans/{pid}/audio/pictures/search')
+@_rs_bad
+async def plan_pictures_search(req, rs):
+    body = await req.json()
+    return ok(await asyncio.to_thread(rs.picture_search, int(req.match_info['id']), int(req.match_info['pid']), str(body.get('itemId') or ''), body.get('prompt')))
+
+
+@routes.post('/api/videos/{id}/plans/{pid}/audio/pictures')
+@_rs_bad
+async def plan_pictures_pick(req, rs):
+    body = await req.json()
+    return ok(await asyncio.to_thread(rs.picture_pick, int(req.match_info['id']), int(req.match_info['pid']), str(body.get('itemId') or ''),
+                                      body.get('url'), body.get('title'), body.get('mention')))
+
+
+@routes.delete('/api/videos/{id}/plans/{pid}/audio/pictures')
+@_rs_bad
+async def plan_pictures_remove(req, rs):
+    body = await req.json()
+    return ok(await asyncio.to_thread(rs.picture_remove, int(req.match_info['id']), int(req.match_info['pid']), str(body.get('itemId') or ''), body.get('url')))
+
+
+@routes.put('/api/videos/{id}/plans/{pid}/audio/script')
+@_rs_bad
+async def plan_audio_script(req, rs):
+    body = await req.json()
+    return ok(await asyncio.to_thread(rs.set_point_script, int(req.match_info['id']), int(req.match_info['pid']), str(body.get('itemId') or ''),
+                                      body.get('heading'), body.get('body')))
+
+
+@routes.post('/api/videos/{id}/plans/{pid}/audio/sample')
+@_rs_bad
+async def plan_audio_sample(req, rs):
+    body = await req.json()
+    return ok(await asyncio.to_thread(rs.sample_voice, int(req.match_info['id']), int(req.match_info['pid']), str(body.get('itemId') or '')))
+
+
+@routes.post('/api/videos/{id}/plans/{pid}/audio/refresh')
+@_rs_bad
+async def plan_audio_refresh(req, rs):
+    body = await req.json()
+    return ok(await asyncio.to_thread(rs.refresh_scripts, int(req.match_info['id']), int(req.match_info['pid']),
+                                      body.get('ids'), bool(body.get('includeEdited'))))
+
+
+@routes.post('/api/videos/{id}/plans/{pid}/thumb-use')
+@_rs_bad
+async def plan_thumb_use(req, rs):
+    body = await req.json()
+    out = await asyncio.to_thread(rs.thumb_use, int(req.match_info['id']), int(req.match_info['pid']), body.get('aspect') or '9:16', body.get('url'))
+    await videos.publish(int(req.match_info['id']))
+    return ok(out)
+
+
 @routes.post('/api/videos/{id}/plans/{pid}/thumb-upload')
 @_rs_bad
 async def plan_thumb_upload(req, rs):
@@ -1195,6 +1322,39 @@ async def video_assets(req, rs):
     return ok(await asyncio.to_thread(rs.video_assets, int(req.match_info['id'])))
 
 
+# A thumbnail's two layers (BUG-2043): the picture (Rebuild, one Gemini call) and the words (Text & style, Merge — code).
+@routes.post('/api/videos/{id}/thumbs/{name}/rebuild')
+@_rs_bad
+async def thumb_rebuild(req, rs):
+    body = await req.json() if req.can_read_body else {}
+    return ok(await asyncio.to_thread(rs.rebuild_thumb, int(req.match_info['id']), req.match_info['name'], body.get('picks')))
+
+
+@routes.get('/api/videos/{id}/thumbs/{name}/refs')
+@_rs_bad
+async def thumb_refs(req, rs):
+    return ok(await asyncio.to_thread(rs.thumb_refs, int(req.match_info['id']), req.match_info['name']))
+
+
+@routes.put('/api/videos/{id}/thumbs/{name}/text')
+@_rs_bad
+async def thumb_text(req, rs):
+    body = await req.json()
+    return ok(await asyncio.to_thread(rs.set_thumb_text, int(req.match_info['id']), req.match_info['name'], body.get('text'), body.get('style'), body.get('change')))
+
+
+@routes.post('/api/videos/{id}/thumbs/{name}/merge')
+@_rs_bad
+async def thumb_merge(req, rs):
+    return ok(await asyncio.to_thread(rs.merge_thumb, int(req.match_info['id']), req.match_info['name']))
+
+
+@routes.delete('/api/videos/{id}/thumbs/{name}')
+@_rs_bad
+async def thumb_delete(req, rs):
+    return ok(await asyncio.to_thread(rs.delete_thumb, int(req.match_info['id']), req.match_info['name']))
+
+
 @routes.post('/api/videos/{id}/plans/{pid}/narration-audio')
 @_rs_bad
 async def plan_narration_audio(req, rs):
@@ -1217,6 +1377,14 @@ async def plan_narration_audio(req, rs):
 @_rs_bad
 async def plan_wizard(req, rs):
     return ok(await asyncio.to_thread(rs.wizard_state, int(req.match_info['id']), int(req.match_info['pid'])))
+
+
+@routes.put('/api/videos/{id}/plans/{pid}/scorecard')
+@_rs_bad
+async def plan_scorecard(req, rs):
+    """The progress report in or out of the short (the wizard's checkbox, BUG-2057)."""
+    body = await req.json()
+    return ok(await asyncio.to_thread(rs.set_score, int(req.match_info['id']), int(req.match_info['pid']), bool(body.get('on'))))
 
 
 @routes.post('/api/videos/{id}/plans/{pid}/wizard-thumbs')
@@ -1383,6 +1551,32 @@ async def short_publish_private(req, rs):
     out = await asyncio.to_thread(rs.publish_private, int(req.match_info['id']), int(req.match_info['pid']))
     await videos.publish(int(req.match_info['id']))
     return ok(out)
+
+
+@routes.post('/api/youtube/thumbs-sync')
+@_rs_bad
+async def youtube_thumbs_sync(req, rs):
+    """Every short on YouTube gets its thumbnail as SlideBook picks it now (the vertical one for a Short) — one step,
+    thumbnails only (BUG-2088)."""
+    return ok(await asyncio.to_thread(rs.sync_all_youtube_thumbs))
+
+
+@routes.post('/api/videos/{id}/plans/{pid}/publish-redo')
+@_rs_bad
+async def short_publish_redo(req, rs):
+    """Delete the short on YouTube and upload the current render in its place, Private (BUG-2081). Needs confirmed."""
+    body = await req.json() if req.can_read_body else {}
+    out = await asyncio.to_thread(rs.publish_redo, int(req.match_info['id']), int(req.match_info['pid']), body.get('confirmed') is True)
+    await videos.publish(int(req.match_info['id']))
+    return ok(out)
+
+
+@routes.post('/api/videos/{id}/plans/{pid}/review')
+@_rs_bad
+async def short_review(req, rs):
+    """The wizard's “I watched it — looks right” for the newest render {video, renderedAt} (BUG-2048)."""
+    b = (await req.json()) if req.can_read_body else {}
+    return ok(await asyncio.to_thread(rs.review, int(req.match_info['id']), int(req.match_info['pid']), b.get('video'), b.get('renderedAt')))
 
 
 @routes.post('/api/videos/{id}/plans/{pid}/instagram')
@@ -1648,6 +1842,23 @@ async def videos_delete(req):
     return ok({'files': n})
 
 
+@routes.get('/api/videos/{id}/project')
+@_rs_bad
+async def project_survey(req, rs):
+    """What deleting the whole project would remove: files, bytes, shorts, reports (BUG-2056)."""
+    return ok(await asyncio.to_thread(rs.project_survey, int(req.match_info['id'])))
+
+
+@routes.delete('/api/videos/{id}/project')
+@_rs_bad
+async def project_delete(req, rs):
+    """The whole video project out of SlideBook — rows and files; YouTube and Instagram are not touched (BUG-2056)."""
+    vid = int(req.match_info['id'])
+    out = await asyncio.to_thread(rs.delete_project, vid)
+    await core.broadcast({'type': 'videoGone', 'videoId': vid})
+    return ok(out)
+
+
 @routes.get('/api/videos/{id}/files')
 async def videos_files(req):
     """What a delete would remove, so the app can say so before it happens."""
@@ -1667,57 +1878,61 @@ async def videos_retry(req):
     return ok()
 
 
-@routes.post('/api/videos/{id}/{action:factcheck|summary|short|clip|subtitles}')
-async def videos_action(req):
+@routes.post('/api/videos/{id}/debunk')
+async def videos_debunk(req):
+    """One-click debunk from the Videos window (BUG-2058): the whole video fact-checked as one speaker; when that is
+    done `_after_job` writes the Malayalam report and saves the debunk short as a DRAFT for the upload wizard — the
+    same chain StudioMate's bot runs for Telegram, without a chat."""
     v = video_or_404(req)
-    if v['status'] != 'ready':
-        return bad('The video is not downloaded yet.')
-    if videos.busy.get(v['id']):
-        return bad(f"Busy: {videos.busy[v['id']]}")
-    body = await req.json()
+    if any(j['url'] == v['url'] and (j['options'] or {}).get('debunk') and (j['status'] in ('awaiting', 'pending', 'running', 'held') or (j['options'] or {}).get('chaining'))
+           for j in db.list_jobs(30)):
+        return bad('A debunk of this video is already running.')
+    jid = db.enqueue(v['url'], 'app', options={'kind': 'single', 'examine': ['claims', 'fallacies'], 'language': 'Malayalam',
+                                               'debunk': {'malayalam': True, 'local': True}})
+    job = db.get_job(jid)
+    await core.broadcast({'type': 'job', 'job': job})
+    return ok(job)
+
+
+async def _after_job(job, source):
+    """A finished fact-check that was a desktop one-click debunk goes on to its report and its draft short. A Telegram
+    debunk (it carries `notify`) is the bot's to continue."""
+    opts = job.get('options') or {}
+    if not (opts.get('debunk') or {}).get('local') or opts.get('notify') or not source.get('recordId'):
+        return
+
+    async def step(text, **extra):
+        db.update_job(job['id'], step=text, options={**opts, **extra})
+        await core.broadcast({'type': 'job', 'job': db.get_job(job['id'])})
+
     try:
-        start, end = videos.clamp_range(v, body.get('start'), body.get('end'))
-    except analysis.AnalysisError as e:
-        return bad(str(e))
-    action = req.match_info['action']
-    if action == 'factcheck':
-        prev = next((j for j in db.done_jobs(v['url']) if j['options'].get('video') == v['id']
-                     and _same(j['options']['range'][0], start) and _same(j['options']['range'][1], end)), None)
-        if prev and (r := already(body, 'This range was already fact-checked', prev['updated_at'])):
-            return r
-    elif action == 'summary':
-        prev = next((s for s in v.get('summaries') or [] if _same(s['start'], start) and _same(s['end'], end)), None)
-        if prev and (r := already(body, 'This range was already summarised', prev.get('at'))):
-            return r
-    elif action == 'subtitles':
-        lang = body.get('lang') or 'Original'
-        prev = next((s for s in v.get('subtitles') or [] if s.get('lang') == lang and _same(s['start'], start) and _same(s['end'], end)), None)
-        if prev and (r := already(body, f'{lang} subtitles were already made for this range', prev.get('at'))):
-            return r
-    if action == 'factcheck':
-        job = videos.fact_check(v, start, end)
-        await core.broadcast({'type': 'job', 'job': job})
-        return ok(job)
-    arg = None
-    if action == 'clip':
-        arg = (body.get('folder') or '').strip()
-        if not arg or not Path(arg).is_dir():
-            return bad('Pick a folder to save the clip in.')
-        db.set_setting('clipFolder', arg)
-    if action == 'subtitles':
-        arg = body.get('lang') or 'Original'
-        if arg not in videos.SUB_LANGS:
-            return bad(f'Subtitles come in: {", ".join(videos.SUB_LANGS)}')
-    asyncio.ensure_future(videos.run_range_task(v, action, start, end, arg))
-    return ok({'started': action})
+        rec = db.get_record(source['recordId'])
+        # A report already written since this job began (a resume after a restart) is used, never paid for twice.
+        done = next((x for x in db.list_runs(rec['vkey'], 'report') if x['created_at'] >= job['created_at']
+                     and (x.get('usage') or {}).get('language') == 'Malayalam'), None)
+        if done:
+            run_id = done['id']
+        else:
+            await step('Writing the Malayalam report…', chaining=True)
+            made = await _write_reports(rec, '', db.get_run(source['runId']) if source.get('runId') else None, ['Malayalam'])
+            run_id = made[0]['runId']
+        import report_shorts
+        drafted = next((p for v in db.list_videos() for p in v.get('plans') or [] if (p.get('report') or {}).get('runId') == run_id), None)
+        if drafted:
+            await step('✓ Draft ready. Open the Shorts tab and run the wizard.', chaining=False)
+            return
+        await step('Picking the worst points…', chaining=True)
+        dd = await asyncio.to_thread(report_shorts.debunk, run_id)
+        for s in dd.get('shorts') or [dd]:
+            await videos.publish(s['videoId'])
+        await step(f'✓ Draft ready — {dd.get("total") or dd.get("count")} points. Open the Shorts tab and run the wizard.', chaining=False)
+    except Exception as e:
+        log.warning('desktop debunk after job %s failed: %s', job['id'], e)
+        db.update_job(job['id'], status='failed', error=f'Debunk: {e}'[:500], options={**opts, 'chaining': False})
+        await core.broadcast({'type': 'job', 'job': db.get_job(job['id'])})
 
 
-@routes.get('/api/videos/clip-folder')
-async def videos_clip_folder(_):
-    return ok({'folder': db.get_setting('clipFolder') or ''})
-
-
-# ── the Short builder ─────────────────────────────────────────────────────────
+# ── the transcript ────────────────────────────────────────────────────────────
 
 @routes.get('/api/videos/{id}/transcript')
 async def videos_transcript(req):
@@ -1750,84 +1965,6 @@ def _ready_or_bad(v):
     if videos.busy.get(v['id']):
         return bad(f"Busy: {videos.busy[v['id']]}")
     return None
-
-
-@routes.post('/api/videos/{id}/shorts/find')
-async def shorts_find(req):
-    v = video_or_404(req)
-    if err := _ready_or_bad(v):
-        return err
-    body = await req.json() if req.can_read_body else {}
-    found = [p for p in v.get('plans') or [] if p.get('idea')]
-    if found and (r := already(body, f'Shorts were already found in this video ({len(found)}){{when}}. Finding again keeps the ones you edited or rendered.',
-                               max(p.get('at') or 0 for p in found) or None)):
-        return r
-    asyncio.ensure_future(shorts.run(v, 'find', shorts.find))
-    return ok({'started': 'find'})
-
-
-@routes.post('/api/videos/mark-shorts')
-async def videos_mark_shorts(req):
-    """From StudioMate's bot: add the link and send its proposed shorts back to `notify` as a checklist."""
-    body = await req.json()
-    url = (body.get('url') or '').strip()
-    notify = body.get('notify') or {}
-    if not url.startswith(('http://', 'https://')) or not notify.get('chatId'):
-        return bad('need url and notify.chatId')
-    known = videos.transcribed(url)
-    v = await videos.ingest(url, body.get('origin') or 'studiomate-bot', sender=body.get('sender'))
-    db.update_video(v['id'], tg={'chatId': notify['chatId'], 'messageId': notify.get('messageId'), 'via': 'studiomate', 'shorts': 'pending'})
-    await videos.publish(v['id'])
-    found = len(db.get_video(v['id']).get('plans') or [])
-    warn = ' '.join(x for x in ((videos.already_note(known) or {}).get('warning', '') if known else '',
-                                f'Its shorts were already found ({found}) — looking again.' if found else '') if x)
-    return ok({'videoId': v['id'], **({'existing': {'videoId': v['id'], 'warning': warn}} if warn else {})})
-
-
-@routes.post('/api/videos/{id}/shorts/confirm')
-async def shorts_confirm(req):
-    v = video_or_404(req)
-    kept = await shorts.confirm_and_render(v, (await req.json()).get('ids') or [])
-    await videos.publish(v['id'])
-    return ok({'kept': [{'id': p['id'], 'title': p['title']} for p in kept]})
-
-
-@routes.post('/api/videos/{id}/shorts/new')
-async def shorts_new(req):
-    v = video_or_404(req)
-    body = await req.json()
-    try:
-        start, end = videos.clamp_range(v, body.get('start'), body.get('end'))
-        plan = await asyncio.to_thread(shorts.new_from_range, v, start, end)
-    except analysis.AnalysisError as e:
-        return bad(str(e))
-    await videos.publish(v['id'])
-    return ok(plan)
-
-
-@routes.post('/api/videos/{id}/queue')
-async def queue_add(req):
-    """The range as a new short, put in the render queue; its pictures are fetched straight away."""
-    v = video_or_404(req)
-    if v['status'] != 'ready':
-        return bad('The video is not downloaded yet.')
-    body = await req.json()
-    try:
-        start, end = videos.clamp_range(v, body.get('start'), body.get('end'))
-    except analysis.AnalysisError as e:
-        return bad(str(e))
-    twin = next((p for p in v.get('plans') or [] if p.get('queue') and p.get('images')
-                 and abs((p.get('range') or [0, 0])[0] - start) < 0.5 and abs((p.get('range') or [0, 0])[1] - end) < 0.5), None)
-    if twin and (r := already(body, f'This range is already in the queue as “{twin["title"]}”, with its pictures')):
-        return r
-    try:
-        plan = await asyncio.to_thread(shorts.new_from_range, v, start, end)
-    except analysis.AnalysisError as e:
-        return bad(str(e))
-    shorts.save_plan(v['id'], plan['id'], range=[start, end], queue={'state': 'waiting', 'error': '', 'at': time.time()})
-    asyncio.ensure_future(shorts.queue_worker())
-    await videos.publish(v['id'])
-    return ok(shorts.get_plan(v, plan['id']))
 
 
 @routes.post('/api/videos/{id}/plans/{pid}/queue/retry')
@@ -1927,34 +2064,6 @@ async def queue_remove(req):
     return ok()
 
 
-@routes.post('/api/videos/{id}/plans/{pid}/pictures')
-async def plan_pictures(req):
-    v = video_or_404(req)
-    if err := _ready_or_bad(v):
-        return err
-    pid = int(req.match_info['pid'])
-    plan = next((p for p in v['plans'] if p['id'] == pid), None)
-    if not plan:
-        return bad('That short is gone.')
-    body = await req.json() if req.can_read_body else {}
-    if plan.get('images') and (r := already(body, f'This short already has {len(plan["images"])} pictures, fetched{{when}}. Fetching again replaces them.',
-                                            plan.get('picturesAt'))):
-        return r
-    asyncio.ensure_future(shorts.run(v, 'pictures', shorts.pictures, pid))
-    return ok({'started': 'pictures'})
-
-
-@routes.put('/api/videos/{id}/plans/{pid}')
-async def plan_put(req):
-    v = video_or_404(req)
-    try:
-        plan = await asyncio.to_thread(shorts.update_plan, v, int(req.match_info['pid']), await req.json())
-    except analysis.AnalysisError as e:
-        return bad(str(e))
-    await videos.publish(v['id'])
-    return ok(plan)
-
-
 @routes.delete('/api/videos/{id}/plans/{pid}')
 async def plan_delete(req):
     v = video_or_404(req)
@@ -1968,43 +2077,6 @@ async def plan_delete(req):
     db.update_video(v['id'], plans=[p for p in v['plans'] if p['id'] != pid])
     await videos.publish(v['id'])
     return ok()
-
-
-@routes.post('/api/videos/{id}/plans/{pid}/{action:virality|thumbprompt|render|translate}')
-async def plan_action(req):
-    v = video_or_404(req)
-    if err := _ready_or_bad(v):
-        return err
-    pid = int(req.match_info['pid'])
-    if not any(p['id'] == pid for p in v['plans']):
-        return bad('That short is gone.')
-    body = await req.json() if req.can_read_body else {}
-    action = req.match_info['action']
-    plan = next(p for p in v['plans'] if p['id'] == pid)
-    if action == 'virality' and (plan.get('virality') or {}).get('why'):
-        if r := already(body, 'This short already has a virality check'):
-            return r
-    if action == 'thumbprompt' and plan.get('thumbPrompt'):
-        if r := already(body, 'This short already has a thumbnail prompt'):
-            return r
-    if action == 'translate':
-        lang = body.get('lang') or 'English'
-        done = plan.get('subs', {}).get(lang) or {}
-        if done and all(str(i) in done for a, b in plan.get('keep') or [] for i in range(a, b + 1)):
-            if r := already(body, f'This short is already translated into {lang}'):
-                return r
-    if action == 'render':
-        folder = (body.get('folder') or '').strip()
-        if folder and not Path(folder).is_dir():
-            return bad(f'No such folder: {folder}')
-        if folder:
-            db.set_setting('clipFolder', folder)
-        asyncio.ensure_future(shorts.run(v, 'render', shorts.render, pid, folder, bool(body.get('full', True))))
-    elif action == 'translate':
-        asyncio.ensure_future(shorts.run(v, 'translate', shorts.translate, pid, body.get('lang') or 'English'))
-    else:
-        asyncio.ensure_future(shorts.run(v, action, {'virality': shorts.virality, 'thumbprompt': shorts.thumb_prompt}[action], pid))
-    return ok({'started': action})
 
 
 @routes.delete('/api/videos/{id}/plans/{pid}/render')
@@ -2167,7 +2239,12 @@ def make_app():
         videos.backfill()
         app['videos'] = asyncio.create_task(videos.worker())
         app['transcribe'] = asyncio.create_task(shorts.transcribe_worker())
-        app['mark'] = asyncio.create_task(shorts.mark_worker())
+        core.after_job = _after_job
+        # A desktop debunk cut off by a restart between its book and its draft goes on from where it stopped.
+        for j in db.list_jobs(50):
+            o = j.get('options') or {}
+            if j['status'] == 'done' and o.get('chaining') and (o.get('debunk') or {}).get('local') and j.get('book_id') and db.get_book(j['book_id']):
+                asyncio.ensure_future(_after_job(j, db.get_book(j['book_id'])['source']))
         shorts.resume_queue()
         import report_shorts
         asyncio.ensure_future(asyncio.to_thread(report_shorts.export_all))   # report shorts into their project folders
@@ -2181,7 +2258,6 @@ def make_app():
         app['bot'].cancel()
         app['videos'].cancel()
         app['transcribe'].cancel()
-        app['mark'].cancel()
 
     app.on_startup.append(on_start)
     app.on_cleanup.append(on_stop)

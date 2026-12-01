@@ -18,15 +18,13 @@ const STATE: Record<QueueState, [string, string]> = {
 
 /** Shorts waiting to be rendered, from every video, worked first come, first served: each gets its pictures,
  *  then renders at full resolution, with nothing to press. */
-export function RenderQueue({ videos, openId, onAdd, canAdd, rangeText, onOpen, reportOnly, rangeOnly }: {
-  videos: VideoItem[]; openId: number | null; onAdd?: () => void; canAdd?: boolean; rangeText?: string;
+export function RenderQueue({ videos, openId, onOpen, reportOnly }: {
+  videos: VideoItem[]; openId: number | null;
   onOpen: (videoId: number, planId: number) => void;
-  /** The Reports tab's queue: only shorts made from report points, and no range to add. */
+  /** The Reports tab's queue: only shorts made from report points. */
   reportOnly?: boolean;
-  /** The Videos tab's queue: only shorts built from a range; report shorts are followed in the Shorts tab. */
-  rangeOnly?: boolean;
 }) {
-  const items = videos.flatMap(v => (v.plans || []).filter(p => p.queue && (!reportOnly || p.report) && (!rangeOnly || !p.report)).map(p => ({ v, p })))
+  const items = videos.flatMap(v => (v.plans || []).filter(p => p.queue && (!reportOnly || p.report)).map(p => ({ v, p })))
     .sort((a, b) => (b.p.queue!.at || 0) - (a.p.queue!.at || 0));
   const active = items.filter(x => !['done', 'failed', 'draft'].includes(x.p.queue!.state)).length;
   return (
@@ -36,12 +34,7 @@ export function RenderQueue({ videos, openId, onAdd, canAdd, rangeText, onOpen, 
           <span className="text-[10px] uppercase tracking-wider text-slate-500">Render queue</span>
           <span className="ml-auto text-slate-500 tabular-nums">{items.length}</span>
         </div>
-        {onAdd && <button disabled={!canAdd} onClick={onAdd}
-          className="w-full px-2 py-1.5 rounded border border-fuchsia-500 text-fuchsia-100 font-semibold hover:bg-fuchsia-500/15 disabled:opacity-40">
-          + Add current range <span className="font-normal text-fuchsia-200/70 tabular-nums">{rangeText}</span>
-        </button>}
         {active > 0 && <span className="text-[10px] text-slate-500">{active} in line · oldest first</span>}
-        {rangeOnly && <span className="text-[10px] text-slate-500">Report shorts: follow them in the Shorts tab.</span>}
       </div>
       <div className="flex-1 overflow-auto p-1.5 flex flex-col gap-1.5">
         {items.map(({ v, p }) => {

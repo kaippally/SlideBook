@@ -10,6 +10,7 @@ import { tumbleRotation } from '../lib/tumble';
 import { playSound } from '../lib/api';
 import { bookSound, layerModel, resolveBookPage } from '../lib/bookModel';
 import { clipForStep, clipSrc, posterUrl, resolveVideo, type VideoObjectStyle } from '../lib/videoObject';
+import { BookDebunkButton } from './BookDebunkButton';
 import type { Book } from '../lib/types';
 import {
   bounceAnimation, bounceKeyframes, cubicBezier, presentationOpacity, presentationPerspectivePx, presentationTransform,
@@ -313,6 +314,7 @@ export function SlideCanvas({ book, page, state, onState, onPoseChange, onSurfac
                     title="When the clip is paused, the video disappears until it plays again — on the canvas and on air">Hide on pause</button>
                 </div>
               )}
+              {book && <BookDebunkButton bookId={book.id} />}
             </div>
             <div className="flex gap-1 ml-auto" onMouseDown={e => e.stopPropagation()}>
               <button onClick={() => onPlain(!plain)} className={btn(plain)} title="Slides flat and front-on, on the canvas and on air (the video keeps its pose)">Plain</button>

@@ -474,6 +474,37 @@ Size **S**.
 
 **Built.** `BooksPanel`: Ctrl/⌘+click toggles a book into an amber selection, a strip shows the count with **Delete N** and **Clear (esc)**, × on a selected book deletes the whole selection after one `Dialog` listing the titles; a plain click opens and clears. House rule (`reasoning.DEFAULT_HOUSE_RULES`) and the narration condense prompt: the subject is a video — "record" and "transcript" never appear, nothing is reported as not found or unclear; "the video does not say" or leave it out. Run 69 item 0.2 corrected by hand (the quote was കടലേം കപ്പലണ്ടിയും). Size **S**.
 
+### ✅ SB-53 — One button makes the vertical and the landscape thumbnail together (Done 2026-12-01, BUG-2051)
+
+**Ask.** "Remove all these useless, meaningless and confusing buttons. Make a single button to generate both Vertical and Horizontal thumbnail based on the image and text in the textbox and prompt." Also: a click on a made thumbnail showed its bare picture; "Vertical" gave a landscape; a drawn picture showed a stranger; long videos go to YouTube with the landscape thumbnail.
+**Built.** The studio is: thumbnails made (left), photos of the people (right, only those with a face — `facetrack.image_faces`, cached as `faces:<url>`; a Facebook/Instagram source, whose faces are pixelated on purpose, says so), the picked picture, a words box, an optional prompt, **Generate vertical + landscape** and **Use this set**. `generate_set()` (`POST …/thumb-generate`) runs two Gemini image calls side by side, one per shape (each from its own picture in the set, else re-framed; no call when there is no prompt and the shape matches), lays the words on by code (libass, Malayalam shaped — the image model never draws letters) and links the two as `pair`. Gone: Finish (exact / with Gemini), Change with Gemini, Draw, the Vertical/Landscape switch and the style box. YouTube always takes the landscape thumbnail (`upload_thumbs`).
+
+### ✅ SB-52 — The wizard shows the exact pictures that go up; YouTube deletions are noticed (Done 2026-12-01, BUG-2049)
+
+**Ask.** "You should show me the Thumbnail and the final video in the Wizard preview. There is no guessing what will appear." Also: shorts with the wrong channel pronunciation were deleted on YouTube.
+**Built.** `upload_thumbs(r)` is the one place that decides the pictures (YouTube: the landscape thumbnail, else the vertical; Instagram cover: the vertical), used by the YouTube listing, the Instagram post and `wizard_state` (`sends`). Step 5 shows the Instagram cover and the YouTube thumbnail beside the final video, with a red box where a channel would get a frame of Instagram's or YouTube's choosing. A review records the pictures as well as the render, so a thumbnail changed afterwards needs a new review. StudioMate `GET /api/slidebook/youtube/exists?ids=` answers which uploads still exist; `publish_status` forgets one deleted on YouTube (checked at most every ten minutes per video; when it cannot tell, it assumes the video is there). First run: 3 of 11 recorded uploads were gone and were cleared.
+
+### ✅ SB-51 — The server refuses an Instagram post nobody reviewed (Done 2026-12-01, BUG-2048)
+
+**Incident.** While fixing the Instagram upload, an agent resent video 62's Reel from the shell; it published (instagram.com/reel/DgZGr3lzL-T) with an old vertical thumbnail, never reviewed. The review gate was only in the dialog.
+**Built.** `report_shorts.review()` (`POST /api/videos/{id}/plans/{pid}/review {video, renderedAt}`) records that the newest render was passed in the wizard; `publish_instagram` refuses unless `reviewed_ok()` — the newest render's url and time match the review. A new render needs a new review; the wizard's **✓ I watched it** calls the route and `wizard_state` returns `reviewed`. Video 62's Instagram record was cleared so the Reel can be posted again from the wizard once the public one is deleted.
+
+### ✅ SB-50 — The final render is watched before the upload button appears (Done 2026-12-01, BUG-2047)
+
+**Ask.** "The final render should appear here. Only after I review it, should the upload button appear."
+**Built.** `wizard_state()` returns `video` (the newest render's URL) and `renderedAt`. Step 5 of the upload dialog plays it in a 9:16 player and offers **✓ I watched it — looks right**; until that is pressed for this render (`url@renderedAt`), the dialog has no upload button, and a new render needs a new review. Also (StudioMate, BUG-2044): the Reel's binary is now sent as one body with its length — the streamed upload never arrived, so Instagram sat "processing" a container whose uploading phase had not started.
+
+### ✅ SB-49 — The source tag leaves the title for the description's last line (Done 2026-12-01, BUG-2045)
+
+**Ask.** "These details should be included at the bottom of the description, remove it from the titles in future renders" — the uploaded title read *‹title› [FB 19mu9CDiag · #28 · S26]*.
+**Built.** `report_shorts._listing()` keeps the title clean (a saved title that still carries `[tag]` loses it) and puts the tag on the description's last line, after the hashtags; it returns it as `sourceTag`, and the Instagram caption (`_caption`) ends with the same line. A short already on YouTube shows as stale, so its **Update** rewrites the title and description there. The card's on-screen tag (`card_ass`) and the Telegram captions are unchanged.
+
+### ✅ SB-48 — An Instagram request limit is waited out, not a failure (Done 2026-12-01, BUG-2044)
+
+**Ask.** "Instagram processing: (#4) Application request limit reached … if it's an Instagram limit, you have to automatically try uploading it later."
+**Cause.** StudioMate polled the Reel container every 5 s (120 calls in the 10-minute window, per Reel) on a new Meta app with a small hourly allowance, and any Graph error failed the upload — two Reels had already died as "still processing after 10 minutes" from the same exhaustion.
+**Built (StudioMate `upload/instagram.ts`).** Every Graph step goes through `graph()`: a rate-limit answer (codes 4, 17, 32, 613, 80001, 80002) is waited out — the minutes Meta's `x-business-use-case-usage` header names, at least 15, at most 60 — and the same step is sent again, for up to 20 h (the container lives 24 h), so nothing is uploaded twice. The status check runs every 20 s, and time spent waiting does not count against the 10-minute processing deadline. The wait is the job's `note` ("Trying again by itself at HH:MM"), which SlideBook copies (`instagram_status`) and the upload dialog shows in amber. A StudioMate restart during the wait still fails the job (jobs are in memory), as before. Verified 2026-12-01: the rate-limited Reel of video 62 was resent and went into the wait with the note.
+
 ### ✅ SB-47 — Sign in to Facebook from the upload dialog (Done 2026-12-01, BUG-2042)
 
 **Ask.** "I want you to move the sign in button here, when sign in fails." The Instagram failure only printed StudioMate's advice, and StudioMate's own Facebook sign-in is buried in ClipManager → Export → Connect Facebook.

@@ -4,7 +4,7 @@ import { getUiSetting, setUiSetting } from '../lib/uiSettings';
 import { askConfirm, notify } from './Dialog';
 import { YoutubeSignIn, needsFacebookSignIn, needsSignIn } from './YoutubeSignIn';
 
-export interface Ig { uploadId?: string; state?: string; progress?: number; mediaId?: string; permalink?: string; error?: string }
+export interface Ig { uploadId?: string; state?: string; progress?: number; mediaId?: string; permalink?: string; error?: string; note?: string }
 
 /** Does StudioMate's Facebook Page token reach the Instagram account right now? The sign-in button polls this. */
 export const instagramConnected = async () => {
@@ -86,10 +86,19 @@ export function usePublish(videoId: number, planId: number, saving?: boolean) {
     } catch (e) { setError(String((e as Error).message || e)); setFailed('start'); }
     setWriting(false);
   };
+  // Delete the posted video on YouTube and upload the current render in its place, Private (BUG-2081). The caller asks first.
+  const redo = async () => {
+    setWriting(true);
+    try {
+      const r = await api<Pub>(`${base}-redo`, { method: 'POST', json: { confirmed: true } });
+      setError(''); setFailed(''); setPub(r); notify('Deleted on YouTube — uploading the new version as Private');
+    } catch (e) { setError(String((e as Error).message || e)); setFailed('start'); }
+    setWriting(false);
+  };
   const busy = writing || ['uploading', 'verifying'].includes(pub.state || '');
   const label = writing && !pub.uploadId ? 'Writing the title…' : pub.state === 'verifying' ? 'Checking on YouTube…'
     : busy ? `Uploading… ${Math.round((pub.progress ?? 0) * 100)}%` : pub.state === 'done' && pub.videoId ? 'On YouTube ✓' : 'Upload to YouTube (private)';
-  return { pub, error, start, busy, label, done: pub.state === 'done' && !!pub.videoId, update, updating, failed };
+  return { pub, error, start, redo, busy, label, done: pub.state === 'done' && !!pub.videoId, update, updating, failed };
 }
 
 export function PublishPanel({ videoId, planId, saving }: { videoId: number; planId: number; saving?: boolean }) {
