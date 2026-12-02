@@ -10,7 +10,7 @@ Code: `app/report_shorts.py` (`work`, `STAGES`, the `_stage_*` functions, `rende
 The pipeline is **linear and idempotent**. One short runs one fixed list of stages, in order, one short at a time. Every
 stage compares its inputs with a cache key and redoes only what changed. So **a re-render is always safe and cheap**:
 nothing changed → nothing is redone, and no new video is encoded. A changed report point, closing line, pronunciation,
-voice, score or thumbnail → only the parts that use it are redone.
+voice or score → only the parts that use it are redone.
 
 Nothing in the pipeline asks a question, and nothing in it redraws a thumbnail.
 
@@ -97,19 +97,19 @@ exists when tracking is on.
 
 ### 5.4 rendering — `render`
 
-1. **Inputs**: the groups (points and inserted videos), the voices, the clip transcripts and tracks, `report.thumb` (the
-   vertical thumbnail, shown for `THUMB_HOLD` = 3 s at the start), the outro and score (`asset('outros'|'music', opts…)`),
+1. **Inputs**: the groups (points and inserted videos), the voices, the clip transcripts and tracks, the outro and score (`asset('outros'|'music', opts…)`),
    the logo, `opts`.
 2. **Final fingerprint** `fp` = hash of: the source file, the clip ranges, the crop, blur, one-clip mode, the tracks, the
-   voice files, the inserts, **every subtitle/card .ass file's full text**, the outro, the score, the thumbnail, the logo
-   and `opts` (`'v': 6`).
+   voice files, the inserts, **every subtitle/card .ass file's full text**, the outro, the score, the logo
+   and `opts` (`'v': 7`). The thumbnail is never in the video — not as an opening still, not as an embedded cover —
+   so it can be changed after the render without rendering again (2026-12-02).
    **A render with the same `fp` already on disk → it is moved to the front of `plan.renders` and the stage ends with
    no encode and no error** ("Nothing changed since the render of … — kept").
 3. **Clips** — cut, blurred (privacy), the original's music removed (`stripMusic`, Demucs). Each is a cached file in
    `media/modules` named by a fingerprint of its source and range.
 4. **Modules** — each point's clip part and card part is a `.mov` in `media/modules` named by
    `_fingerprint({key, graph, 'v': MODULE_V})`. An unchanged card is not rendered again.
-5. **The join** — thumbnail → every part → outro. The score goes under everything but the outro (unless
+5. **The join** — every part → outro. The score goes under everything but the outro (unless
    `musicUnderOutro`), ducked under the voice, at `musicGain` dB. The watermark goes over it all.
 6. **Saved** — new entry at the front of `plan.renders` (`url`, `length`, `hash: fp`, `modules`). Modules no render uses
    any more are deleted. `export()` copies the video and its package into the report's project folder (gitignored there).
@@ -127,7 +127,7 @@ exists when tracking is on.
 | A picture picked or removed (Audio step) | that point's card | card module key (`pics`) |
 | Background score, level, ducking, outro, watermark | the join only | `fp` (`music`, `outro`, `opts`) |
 | Subtitle size, position, highlight | the parts with subtitles | the .ass text in `fp` and in the module graphs |
-| Vertical thumbnail chosen (wizard step 2) | the join only | `fp` (`thumb`) |
+| Vertical thumbnail chosen (wizard step 2) | nothing — the thumbnail is not in the video | — |
 | Face pins | that clip's track and part | track cache (`pins`) |
 | Nothing | nothing — the existing render is kept | `fp` match |
 

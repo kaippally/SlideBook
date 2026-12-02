@@ -12,6 +12,7 @@ import { pickImage } from '../lib/pickImage';
 import { Missing, ThumbSet } from './ThumbSet';
 import { igError, instagramConnected, useInstagram, usePublish } from './PublishPanel';
 import { YoutubeSignIn, needsFacebookSignIn, needsSignIn } from './YoutubeSignIn';
+import { TakeRecorder } from './TakeRecorder';
 
 // The upload WIZARD for a report short (BUG-2022 — Nishad, 2026-11-30: "always pose what the title has to be"):
 //   1 Title — three suggestions, editable, or typed; nothing goes further without one.
@@ -25,7 +26,7 @@ import { YoutubeSignIn, needsFacebookSignIn, needsSignIn } from './YoutubeSignIn
 
 export interface Pkg { titles: string[]; title: string; description: string; hashtags: string[]; standard: string[]; lang: string; folder: string; file: string; video: string }
 interface Thumb { url: string; title: string; layered?: boolean; text?: string }
-interface Wiz { package: Pkg; thumbs: Record<'9:16' | '16:9', Thumb>; video?: string; renderedAt?: number; reviewed?: boolean; sends?: { youtube: string; instagram: string }; rendered: boolean; needsRender: boolean; plugChanged?: boolean; score?: { on: boolean; available: boolean; rows: [string, string, number][]; stale: boolean }; project?: number; sid?: number; thumbChanged?: boolean; lookChanged?: boolean; mapChanged?: boolean; sendsAt?: { youtube: number; instagram: number }; state: string; busy: boolean; error: string }
+interface Wiz { package: Pkg; thumbs: Record<'9:16' | '16:9', Thumb>; video?: string; renderedAt?: number; reviewed?: boolean; sends?: { youtube: string; instagram: string }; rendered: boolean; needsRender: boolean; plugChanged?: boolean; score?: { on: boolean; available: boolean; rows: [string, string, number][]; stale: boolean }; project?: number; sid?: number; lookChanged?: boolean; mapChanged?: boolean; sendsAt?: { youtube: number; instagram: number }; state: string; busy: boolean; error: string }
 
 const field = 'w-full bg-[#0d1117] border border-slate-700 rounded px-2 py-1.5 text-[12px] text-slate-100';
 const btn = 'px-2.5 py-1 rounded border text-[11px] disabled:opacity-40';
@@ -308,7 +309,7 @@ export function UploadDialog({ videoId, planId, onClose }: { videoId: number; pl
               <div className="rounded border border-slate-800 p-2 flex flex-col gap-1">
                 {wiz.busy ? <span className="text-amber-300">⏳ Rendering — {wiz.state}. This closes the wizard&apos;s last door when it is done.</span>
                   : wiz.error ? <span className="text-rose-300">⚠️ {wiz.error}</span>
-                  : wiz.needsRender ? <span className="text-amber-300">{wiz.thumbChanged ? 'The thumbnail was changed after this short was rendered — the video still opens on the old one. Render it again.' : wiz.lookChanged ? 'The look (text sizes, highlight, badge or ding) was changed after this short was rendered. Render it again to use it.' : wiz.mapChanged ? 'A map was switched on or off after this short was rendered. Render it again.' : wiz.score?.stale ? 'The progress report was switched, or its numbers changed, since this short was voiced — render it again.' : wiz.plugChanged ? 'The closing line was changed in Settings after this short was voiced — render it again to hear the new one.' : wiz.rendered ? 'This short was rendered before the closing line (like, share, subscribe) — it is rendered again before it goes up.' : 'This short has no render yet.'}</span>
+                  : wiz.needsRender ? <span className="text-amber-300">{wiz.lookChanged ? 'The look (text sizes, highlight, badge or ding) was changed after this short was rendered. Render it again to use it.' : wiz.mapChanged ? 'A map was switched on or off after this short was rendered. Render it again.' : wiz.score?.stale ? 'The progress report was switched, or its numbers changed, since this short was voiced — render it again.' : wiz.plugChanged ? 'The closing line was changed in Settings after this short was voiced — render it again to hear the new one.' : wiz.rendered ? 'This short was rendered before the closing line (like, share, subscribe) — it is rendered again before it goes up.' : 'This short has no render yet.'}</span>
                   : <span className="text-emerald-300">✓ Rendered with the current narration.</span>}
                 <label className={`flex items-center gap-2 text-[12px] ${wiz.score?.available ? 'text-slate-200' : 'text-slate-500'}`}
                   title="Before the closing line: the original video's false claims, fallacies and the rest, counted from its fact-check book, read out sarcastically with a ding per number">
@@ -543,7 +544,8 @@ function AudioPointCard({ p, n, base, lang, tones, ticked, onTick, onSaved, onSa
           <div className="flex gap-1.5">
             <button className={`${btn} border-slate-700 text-slate-200`} disabled={!!busy || !dirty} onClick={() => void save()}>{busy === 'save' ? 'Saving…' : 'Save'}</button>
             <button className={`${btn} border-fuchsia-600 text-fuchsia-100`} disabled={!!busy} onClick={() => void sample()} title="Voices this point as the render will (ElevenLabs, billed when the text changed); the remake then reuses it">{busy === 'sample' ? 'Voicing…' : dirty ? '▶ Save & sample' : '▶ Sample'}</button>
-            {dirty && <span className="text-[10px] text-amber-300 self-center">not saved</span>}
+            <TakeRecorder base={base} itemId={p.itemId} n={n} dirty={dirty} save={save} />
+            {dirty &&<span className="text-[10px] text-amber-300 self-center">not saved</span>}
           </div>
         </div>
       </div>

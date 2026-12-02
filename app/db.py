@@ -48,6 +48,11 @@ CREATE TABLE IF NOT EXISTS activity (
   error TEXT NOT NULL DEFAULT '', ms INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS activity_short ON activity(vid, pid);
+CREATE TABLE IF NOT EXISTS made (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, video_id INTEGER NOT NULL, plan_id INTEGER NOT NULL, run_id INTEGER,
+  data TEXT NOT NULL DEFAULT '{}', made_at REAL NOT NULL, updated_at REAL NOT NULL, deleted_at REAL,
+  UNIQUE(video_id, plan_id)
+);
 ''')
 if 'subtitles' not in {r[1] for r in _con.execute('PRAGMA table_info(videos)')}:
     _con.execute("ALTER TABLE videos ADD COLUMN subtitles TEXT NOT NULL DEFAULT '[]'")
@@ -543,6 +548,48 @@ def delete_project_rows(video_id, vkeys, run_ids, record_ids, urls):
         for rec in record_ids:
             _con.execute('DELETE FROM settings WHERE key LIKE ?', (f'idea:{rec}:%',))
         _con.commit()
+
+
+# ── made: every video SlideBook rendered, kept when its project is deleted ────
+
+def _made(r):
+    return {**json.loads(r['data']), 'id': r['id'], 'videoId': r['video_id'], 'planId': r['plan_id'], 'runId': r['run_id'],
+            'madeAt': r['made_at'], 'updatedAt': r['updated_at'], 'deletedAt': r['deleted_at']}
+
+
+def list_made():
+    with _lock:
+        return [_made(r) for r in _con.execute('SELECT * FROM made ORDER BY made_at DESC').fetchall()]
+
+
+def get_made(mid):
+    with _lock:
+        r = _con.execute('SELECT * FROM made WHERE id=?', (mid,)).fetchone()
+    return _made(r) if r else None
+
+
+def made_for(video_id, plan_id):
+    with _lock:
+        r = _con.execute('SELECT * FROM made WHERE video_id=? AND plan_id=?', (video_id, plan_id)).fetchone()
+    return _made(r) if r else None
+
+
+def add_made(video_id, plan_id, run_id, made_at):
+    with _lock:
+        _con.execute('INSERT OR IGNORE INTO made(video_id,plan_id,run_id,made_at,updated_at) VALUES(?,?,?,?,?)',
+                     (video_id, plan_id, run_id, made_at, time.time()))
+        _con.commit()
+    return made_for(video_id, plan_id)
+
+
+def save_made(mid, data, deleted_at=None):
+    """`data` replaces the record's JSON; `deleted_at` is only ever set, never cleared."""
+    keep = {'id', 'videoId', 'planId', 'runId', 'madeAt', 'updatedAt', 'deletedAt'}
+    with _lock:
+        _con.execute('UPDATE made SET data=?, updated_at=?, deleted_at=COALESCE(deleted_at, ?) WHERE id=?',
+                     (json.dumps({k: v for k, v in data.items() if k not in keep}, ensure_ascii=False), time.time(), deleted_at, mid))
+        _con.commit()
+    return get_made(mid)
 
 
 def requeue_videos():

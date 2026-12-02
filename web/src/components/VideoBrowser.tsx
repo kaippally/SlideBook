@@ -10,6 +10,7 @@ import { PackageWizard } from './PackageWizard';
 import { AssetsPanel } from './AssetsPanel';
 import { openWindow } from '../lib/windows';
 import { useVideos } from '../lib/videos';
+import { MadeEditor, MadeList, useMade } from './MadeVideos';
 
 const fmt = (t: number) => {
   const s = Math.max(0, t);
@@ -167,7 +168,12 @@ export function VideoBrowser() {
   const [time, setTime] = useState(0);
   const [playRange, setPlayRange] = useState(false);
   const [paused, setPaused] = useState(true);
-  const [leftTab, setLeftTab] = useState<'videos' | 'shorts'>(() => getUiSetting('videos:leftTab') === 'shorts' ? 'shorts' : 'videos');
+  const [leftTab, setLeftTab] = useState<'videos' | 'shorts' | 'made'>(() => { const t = getUiSetting('videos:leftTab'); return t === 'shorts' || t === 'made' ? t : 'videos'; });
+  const madeMode = leftTab === 'made';
+  const made = useMade();
+  const [madeId, setMadeId] = useState<number | null>(() => Number(getUiSetting('videos:made')) || null);
+  useEffect(() => { setUiSetting('videos:made', madeId ? String(madeId) : ''); }, [madeId]);
+  useEffect(() => { if (madeMode) void made.reload(); }, [madeMode]); // eslint-disable-line react-hooks/exhaustive-deps
   // The short you had open, kept across a reload (BUG-2084).
   const [shortPid, setShortPid] = useState<number | null>(() => Number(getUiSetting('videos:short')) || null);
   useEffect(() => { setUiSetting('videos:short', shortPid ? String(shortPid) : ''); }, [shortPid]);
@@ -292,18 +298,21 @@ export function VideoBrowser() {
     <div className="h-screen grid bg-[#0b0e13] text-slate-200"
       style={shortsMode
         ? { gridTemplateColumns: `${libW}px auto minmax(0,1fr) 440px`, gridTemplateRows: 'minmax(0,1fr)' }
+        : madeMode ? { gridTemplateColumns: `${libW}px auto minmax(0,1fr)`, gridTemplateRows: 'minmax(0,1fr)' }
         : { gridTemplateColumns: `${libW}px auto minmax(0,1fr)`, gridTemplateRows: `minmax(0,1fr) auto ${bottomH}px` }}>
       {/* Library */}
       <aside className="flex flex-col min-h-0 border-r border-slate-800">
         <div className="flex border-b border-slate-800 text-[12px]">
-          {(['videos', 'shorts'] as const).map(t => (
+          {(['videos', 'shorts', 'made'] as const).map(t => (
             <button key={t} onClick={() => setLeftTab(t)}
               className={`flex-1 py-1.5 font-semibold ${leftTab === t ? 'text-amber-300 border-b-2 border-amber-400' : 'text-slate-400 hover:text-slate-200'}`}>
-              {t === 'videos' ? 'Videos' : 'Shorts'}
+              {t === 'videos' ? 'Videos' : t === 'shorts' ? 'Shorts' : 'Made videos'}
             </button>
           ))}
         </div>
-        {leftTab === 'shorts' ? (
+        {madeMode ? (
+          <MadeList groups={made.groups} current={madeId} onPick={setMadeId} />
+        ) : leftTab === 'shorts' ? (
           <ShortsShelf videos={videos} current={shortItem?.plan.id ?? null} onPlay={i => setShortPid(i?.plan.id ?? null)} />
         ) : <>
         <div className="p-2 flex gap-1 border-b border-slate-800">
@@ -351,12 +360,14 @@ export function VideoBrowser() {
       <main className="min-h-0 min-w-0 flex flex-col bg-black">
         <div className="px-3 py-1.5 border-b border-slate-800 text-[12px] flex items-center gap-2 min-w-0">
           <span className="truncate">
-            {shortsMode ? (shortItem ? <><span className="font-semibold">{shortItem.plan.report?.package?.title || shortItem.plan.title}</span><span className="text-slate-500"> · {shortItem.video.title}</span></> : <span className="text-slate-500">Pick a short</span>)
+            {madeMode ? <span className="text-slate-500">Every video SlideBook made. Change a thumbnail, title, series or episode here, then send it to YouTube.</span>
+              : shortsMode ? (shortItem ? <><span className="font-semibold">{shortItem.plan.report?.package?.title || shortItem.plan.title}</span><span className="text-slate-500"> · {shortItem.video.title}</span></> : <span className="text-slate-500">Pick a short</span>)
               : sel ? <><span className="font-semibold">{sel.title || sel.url}</span>{sel.uploader && <span className="text-slate-500"> · {sel.uploader}</span>}{sentBy(sel) && <span className="text-sky-300/80"> · sent by {sentBy(sel)}</span>}</> : <span className="text-slate-500">Pick a video</span>}
           </span>
         </div>
         <div className="flex-1 min-h-0 relative grid place-items-center">
-          {shortsMode ? (shortUrl ? <>
+          {madeMode ? <MadeEditor groups={made.groups} id={madeId} onChanged={made.reload} />
+          : shortsMode ? (shortUrl ? <>
             <video key={shortUrl} src={shortUrl} controls preload="metadata" className="absolute inset-0 w-full h-full object-contain" />
             {shortBusy && <span className="absolute top-2 left-2 px-2 py-0.5 rounded bg-sky-950/90 text-[11px] text-sky-200 animate-pulse">Previous render: a new one is being made, see the Log tab</span>}
           </> : shortItem ? (
@@ -391,10 +402,10 @@ export function VideoBrowser() {
         </aside>
       )}
 
-      {!shortsMode && <div className="col-span-full"><Splitter dir="row" size={bottomH} onSize={setBottomH} onReset={resetBottomH} sign={-1} /></div>}
+      {!shortsMode && !madeMode && <div className="col-span-full"><Splitter dir="row" size={bottomH} onSize={setBottomH} onReset={resetBottomH} sign={-1} /></div>}
 
       {/* Control */}
-      {!shortsMode && (
+      {!shortsMode && !madeMode && (
       <section className="col-span-full min-h-0 overflow-auto border-t border-slate-800 bg-[#11151c] px-3 py-2 flex flex-col gap-2">
         <Timeline duration={duration} start={start} end={end} time={time} onRange={(s, e) => setRange([s, e])} onSeek={seek} onPlayRange={playSel} />
         <div className="flex items-center gap-2 text-[11px]">

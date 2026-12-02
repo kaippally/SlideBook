@@ -34,7 +34,7 @@ LAYOUT = {
     'short': {'box': (40, 220, 1000, 820), 'badge': (540, 140), 'col': (540, 980, 1090, 1840), 'head': 72, 'body': 62, 'aspect': '5:4'},
     'youtube': {'box': (70, 150, 1060, 795), 'badge': (600, 85), 'col': (1515, 680, 170, 1010), 'head': 64, 'body': 48, 'aspect': '4:3'},
 }
-LEAD_S, TAIL_S, HOLD = 0.3, 0.45, 1.0
+LEAD_S, TAIL_S = 0.3, 0.45
 CARD_ACCENT = '#F59E0B'
 BADGE = {'factcheck': ('FACT CHECK', 'വസ്തുതാ പരിശോധന'), 'explain': ('EXPLAINED', 'വിശദീകരണം'),
          'argue': ('THE CASE', 'വാദം'), 'story': ('THE STORY', 'കഥ'), 'verbatim': ('', '')}
@@ -322,7 +322,7 @@ def board_action(nid, action, scenes=None, index=None, note=''):
     elif action == 'ok':
         plan = _plan(it)
         words = sum(len(s['say'].split()) for s in it['board']['scenes'])
-        est = words / WPS[plan['lang']] + len(it['board']['scenes']) * (LEAD_S + TAIL_S) + HOLD
+        est = words / WPS[plan['lang']] + len(it['board']['scenes']) * (LEAD_S + TAIL_S)
         if plan['format'] == 'short' and est > shorts.LIMIT - 12:
             raise ExplainerError(f'This would run about {est:.0f} s; a Short must stay under 3:00 with the outro. Shorten the narration.')
         news._background(nid, _make_package)
@@ -592,7 +592,7 @@ def graphic_preview(it, s):
         shutil.rmtree(work, ignore_errors=True)
 
 
-# ── render: one chunk per scene (watermark included), then the thumbnail still + scenes + outro joined with the
+# ── render: one chunk per scene (watermark included), then scenes + outro joined with the
 # video copied and only the score mixed in. The watermark is stamped per chunk because a final graph that overlays the
 # logo AND mixes the score off the one concat input deadlocks in ffmpeg (stalls at the outro, BUG-1991).
 
@@ -724,7 +724,7 @@ def _render(nid):
     total_main = sum(LEAD_S + v['dur'] + TAIL_S for v in voices)
     outro = rs.asset('outros', opts.get('outro'))
     odur = rs._seconds(outro) if outro else 0.0
-    total = HOLD + total_main + odur
+    total = total_main + odur
     if plan['format'] == 'short' and total > shorts.LIMIT:
         news.save(nid, stage='board')
         raise ExplainerError(f'This Short would run {total:.0f} s; it must stay under 3:00. Shorten the narration in the storyboard.')
@@ -743,19 +743,13 @@ def _assemble(nid, it, voices, opts, outro, odur):
     plan = _plan(it)
     W, H = FORMATS[plan['format']]
     scenes = it['board']['scenes']
-    thumb = news._media(it['thumb'])
-    for p in [thumb] + [news._media(s['img']) for s in scenes if s['kind'] == 'photo']:
+    for p in [news._media(s['img']) for s in scenes if s['kind'] == 'photo']:
         if not p or not p.exists():
             raise ExplainerError('A picture is missing on disk; draw that scene again.')
     work = shorts.fresh_work(f'explainer-{it["id"]}')
     _copy_fonts(work)
     _backdrop(work / 'backdrop.png', W, H)
     chunks = []
-    # The thumbnail opens the video for one second (it carries the full logo, so the watermark starts after it).
-    _encode(work, ['-loop', '1', '-framerate', '30', '-t', f'{HOLD:.3f}', '-i', str(thumb)],
-            [f'[0:v]scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},setsar=1,fps=30,format=yuv420p[v]',
-             f'anullsrc=r=48000:cl=stereo,atrim=duration={HOLD:.3f}[a]'], '[v]', '[a]', work / 'c_thumb.mp4')
-    chunks.append(work / 'c_thumb.mp4')
     for n, (s, vo) in enumerate(zip(scenes, voices)):
         news._step(nid, f'Rendering scene {n + 1} of {len(scenes)}…')
         c, _ = _scene_chunk(work, it, n, s, vo, n == len(scenes) - 1)
@@ -775,7 +769,7 @@ def _assemble(nid, it, voices, opts, outro, odur):
         chunks.append(work / 'c_outro.mp4')
     (work / 'list.txt').write_text(''.join(f"file '{c.name}'\n" for c in chunks), encoding='utf-8')
     news._step(nid, 'Joining the scenes and the score…')
-    total = HOLD + sum(LEAD_S + v['dur'] + TAIL_S for v in voices) + odur
+    total = sum(LEAD_S + v['dur'] + TAIL_S for v in voices) + odur
     inputs = ['-f', 'concat', '-safe', '0', '-i', 'list.txt']
     g, n_in, amap = [], 1, '0:a'
     music = rs.asset('music', opts.get('music'))
@@ -790,7 +784,6 @@ def _assemble(nid, it, voices, opts, outro, odur):
         else:
             g.append('[0:a][mus]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.95[aout]')
         amap, n_in = '[aout]', n_in + 1
-    inputs += ['-i', str(thumb)]
     out_dir = MEDIA / 'shorts'
     out_dir.mkdir(parents=True, exist_ok=True)
     out = out_dir / f'explainer{it["id"]}-{plan["format"]}-{int(time.time())}.mp4'
@@ -798,7 +791,7 @@ def _assemble(nid, it, voices, opts, outro, odur):
     if g:
         (work / 'final.txt').write_text(';\n'.join(g), encoding='utf-8')
         cmd += ['-/filter_complex', 'final.txt']
-    cmd += ['-map', '0:v', '-map', amap, '-map', f'{n_in}:v', '-c:v:0', 'copy', '-c:v:1', 'mjpeg', '-disposition:v:1', 'attached_pic',
+    cmd += ['-map', '0:v', '-map', amap, '-c:v', 'copy',
             '-c:a', 'aac', '-b:a', '192k', '-movflags', '+faststart', str(out)]
     try:
         paths_run(cmd, check=True, capture_output=True, cwd=str(work), creationflags=rs.NO_WINDOW)

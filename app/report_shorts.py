@@ -728,6 +728,8 @@ def make(run_id, iid, force=False, lang=None, clips=None, book=None):
                 if u.startswith('/media/shorts/'):
                     (MEDIA / u[len('/media/'):]).unlink(missing_ok=True)
         unexport(p0)
+        import made
+        made.snapshot(v0['id'], p0['id'])
         db.update_video(v0['id'], plans=[p for p in db.get_video(v0['id'])['plans'] if p['id'] != p0['id']])
         v = db.get_video(v['id'])
     lines = ((db.get_video(v['id'], full=True).get('transcript') or {}).get('lines')) or []
@@ -1845,11 +1847,10 @@ def set_selection(run_id, items):
     return ids
 
 
-# ── the thumbnail (made before the render; it opens the short for its first 3 s) ──
+# ── the thumbnail (made before the render; never baked into the video, so it can be changed later) ──
 
 THUMBS = MEDIA / 'thumbs'
 WM_SIZE, WM_ALPHA, WM_MARGIN = 190, 0.2, 40
-THUMB_HOLD = 3.0
 
 
 def _media(url):
@@ -3102,7 +3103,7 @@ def _groups(p):
 def render(v, pid, progress):
     """The short is made of saved modules, then joined. Each point is its clips (tracked crop, subtitles, and with
     several clips each one's time; a contradiction gets a titled blackout after its first clip), then its analysis
-    card, every part fading in from and out to black. The join puts the thumbnail first and the outro last, lays the
+    card, every part fading in from and out to black. The join puts the outro last, lays the
     score under everything but the outro and the Kaipps Cafe watermark over it all. One point is a Short and must stay
     under 3:00; several points make a longer vertical video, as long as they need."""
     p = shorts.get_plan(v, pid)
@@ -3143,8 +3144,6 @@ def render(v, pid, progress):
 
     outro = asset('outros', opts.get('outro'))
     music = asset('music', opts.get('music'))
-    thumb = _media(r.get('thumb'))
-    thumb = thumb if thumb and thumb.exists() else None
     cards = [LEAD + vo['dur'] + TAIL if vo else 0.0 for vo in voices]
     sv = r.get('scoreVoice') if r.get('scoreFor') else None
     sv_f = MEDIA / sv['url'][len('/media/'):] if sv else None
@@ -3170,7 +3169,7 @@ def render(v, pid, progress):
                    sum(sg['range'][1] - sg['range'][0] for sg in g['segments']) + (TITLE_HOLD if titled[gi] else 0) + cards[gi]
                    for gi, g in enumerate(groups)]
     odur = _seconds(outro) if outro else 0.0
-    main = (THUMB_HOLD if thumb else 0.0) + sum(lengths) + sdur
+    main = sum(lengths) + sdur
     total = main + odur
     if len(groups) == 1 and total > shorts.LIMIT:
         raise ReportShortError(f'This short would run {total:.0f} s: shorten the script or the range (a Short is under 3:00).')
@@ -3236,7 +3235,7 @@ def render(v, pid, progress):
     fp = _fingerprint({'src': _stat(src), 'groups': [[sg['range'] for sg in g['segments']] for g in groups], 'crop': [cw, ch], 'blur': blur, 'oneClip': union if one_clip else None,
                        'tracks': [path_of(sg) for g in groups for sg in g['segments']], 'voices': [_stat(f) for f in voice_fs if f], 'inserts': [_stat(Path(g['insert'])) for g in groups if g.get('insert')],
                        'ass': sorted((f.name, f.read_text(encoding='utf-8')) for f in work.glob('*.ass')),
-                       'outro': _stat(outro), 'music': _stat(music), 'thumb': _stat(thumb), 'logo': _stat(LOGO_PNG), 'opts': opts, 'v': 6,
+                       'outro': _stat(outro), 'music': _stat(music), 'logo': _stat(LOGO_PNG), 'opts': opts, 'v': 7,
                        'score': [_stat(sv_f), sv['rows'], sv['at']] if sv else None})
     same = next((x for x in p.get('renders') or [] if x.get('hash') == fp and (MEDIA / x['url'][len('/media/'):]).exists()), None)
     if same:
@@ -3380,7 +3379,7 @@ def render(v, pid, progress):
                                                                            check=True, capture_output=True, creationflags=NO_WINDOW)))
     log.info('report short %s: %d modules made, %d reused', pid, len(made), len(reused))
 
-    # ── the join: thumbnail, every chunk, outro; score and watermark over it ──
+    # ── the join: every chunk, outro; score and watermark over it ──
     progress('Joining the parts' if len(groups) > 1 else 'Finishing the report short')
     inputs, g_, parts = [], [], 0
 
@@ -3388,13 +3387,6 @@ def render(v, pid, progress):
         inputs.extend(args)
         return sum(1 for x in inputs if x == '-i') - 1
 
-    if thumb:
-        k = add('-loop', '1', '-framerate', '30', '-t', f'{THUMB_HOLD:.3f}', '-i', str(thumb))
-        g_.append(f'[{k}:v]split[tb][tf];[tb]scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},gblur=sigma=30[tbg];'
-                  f'[tf]scale={W}:{H}:force_original_aspect_ratio=decrease[tfg];[tbg][tfg]overlay=(W-w)/2:(H-h)/2,setsar=1,fps=30,format=yuv420p,'
-                  f'fade=t=out:st={THUMB_HOLD - FADE:.3f}:d={FADE:.3f}[v{parts}]')
-        g_.append(f'anullsrc=r=48000:cl=stereo,atrim=duration={THUMB_HOLD:.3f}[a{parts}]')
-        parts += 1
     for c in parts_of:
         k = add('-i', str(c))
         g_.append(f'[{k}:v]setsar=1,fps=30,format=yuv420p[v{parts}]')
@@ -3431,12 +3423,8 @@ def render(v, pid, progress):
     out_dir = MEDIA / 'shorts'
     out_dir.mkdir(parents=True, exist_ok=True)
     out = out_dir / f'v{v["id"]}-r{pid}-{int(time.time())}.mp4'
-    cover = []
-    if thumb:
-        k = add('-i', str(thumb))
-        cover = ['-map', f'{k}:v', '-c:v:1', 'mjpeg', '-disposition:v:1', 'attached_pic']
     paths_run([*ff, *inputs, '-/filter_complex', 'graph.txt',
-                    '-map', vmap, '-map', amap, *cover, '-c:v:0', 'libx264', *(['-preset', 'medium', '-crf', '19'] if full else ['-preset', 'veryfast', '-crf', '21']),
+                    '-map', vmap, '-map', amap, '-c:v:0', 'libx264', *(['-preset', 'medium', '-crf', '19'] if full else ['-preset', 'veryfast', '-crf', '21']),
                     '-pix_fmt:v:0', 'yuv420p', '-r:v:0', '30', '-c:a', 'aac', '-b:a', '192k', '-movflags', '+faststart', str(out)],
                    check=True, capture_output=True, cwd=str(work), creationflags=NO_WINDOW)
     shutil.rmtree(work, ignore_errors=True)
@@ -4059,11 +4047,15 @@ def project_survey(vid):
 
 def delete_project(vid):
     """The whole video project out of SlideBook: rows and files (BUG-2056). Nothing on YouTube or Instagram is touched.
+    The record of every video it made stays (made.py), and so do the HTML and PDF reports in K-Ai-Repo.
     Refused while anything of it is rendering or being worked on."""
     v, plans, vkeys, run_ids, recs, files = _project(vid)
     if videos.busy.get(vid) or any((p.get('queue') or {}).get('state') in ('waiting', 'ready', 'pictures', 'voice', 'subtitles', 'framing', 'rendering') for p in plans):
         raise ReportShortError('Something of this video is rendering or being worked on. Wait for it to finish, then delete.')
     n, size = len(files), sum(f.stat().st_size for f in files)
+    import made
+    for p in plans:
+        made.snapshot(vid, p['id'])   # the video records stay: titles, series, YouTube ids, thumbnails (BUG-2097)
     db.delete_project_rows(vid, vkeys, run_ids, recs, {v.get('url')} | {r['url'] for r in db.list_records() if r['vkey'] in vkeys} - {None})
     videos._unlink(files)
     log.info('project of video %s deleted: %d files, %.1f MB', vid, n, size / 1048576)
@@ -4490,9 +4482,6 @@ def wizard_state(vid, pid):
     lang = r.get('lang') or r.get('language')
     son, srows = score_on(r, bool(rr)), score_rows(r)
     # The progress report switched since the voices were made (or its numbers changed in the book): render again.
-    # The render opens on the vertical thumbnail (and carries it as its cover): a thumbnail chosen after the render
-    # makes it out of date (BUG-2076).
-    thumb_new = bool(rr) and float(r.get('thumbAt') or 0) > float(rr.get('at') or 0)
     # The look set in the Audio step (sizes, highlight, badge, ding) differs from what the render was made with (BUG-2083).
     now_opts, made = defaults(), {**DEFAULTS, **(r.get('opts') or {})}
     look_new = bool(rr) and any(now_opts.get(k) != made.get(k) for k in LOOK_KEYS)
@@ -4504,14 +4493,14 @@ def wizard_state(vid, pid):
     return {'package': package_state(vid, pid), 'thumbs': thumb_brief(r['runId'], r['itemId'], r.get('lang') or r.get('language')),
             'score': {'on': son, 'available': bool(srows), 'rows': [list(x) for x in srows], 'stale': stale},
             # The project (the video's record) and short numbers, so the wizard's title names the short (BUG-2075).
-            'project': r.get('recordId'), 'sid': r.get('sid'), 'thumbChanged': thumb_new, 'lookChanged': look_new, 'mapChanged': map_new,
+            'project': r.get('recordId'), 'sid': r.get('sid'), 'lookChanged': look_new, 'mapChanged': map_new,
             # Each picture's own change time, for the page to put on its address: a picture rewritten under the same name then
             # shows at once (BUG-2078).
             'sendsAt': {k: int(f.stat().st_mtime) if (f := _media(u)) and f.exists() else 0 for k, u in upload_thumbs(r).items()},
             # The newest render, shown in the last step for review before anything goes up (BUG-2046).
             'video': (rr or {}).get('url') or '', 'renderedAt': (rr or {}).get('at') or 0, 'reviewed': reviewed_ok(p),
             'sends': upload_thumbs(r),
-            'rendered': bool(rr), 'needsRender': not rr or stale or thumb_new or look_new or map_new or r.get('plug') != PLUG_V or r.get('plugText', plug_line(lang)) != plug_line(lang),
+            'rendered': bool(rr), 'needsRender': not rr or stale or look_new or map_new or r.get('plug') != PLUG_V or r.get('plugText', plug_line(lang)) != plug_line(lang),
             # The closing line changed in Settings since the voices were made: the wizard offers the render again.
             'plugChanged': bool(rr) and r.get('plugText', plug_line(lang)) != plug_line(lang), 'state': q.get('state') or ('done' if rr else ''),
             'busy': busy, 'error': q.get('error') or '', 'youtube': r.get('publish') or {}, 'instagram': r.get('instagram') or {}}

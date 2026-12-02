@@ -14,6 +14,7 @@ export default defineConfig({
         video: resolve(__dirname, 'video.html'),
         sfx: resolve(__dirname, 'sfx.html'),
         videos: resolve(__dirname, 'videos.html'),
+        prompter: resolve(__dirname, 'prompter.html'),
       },
     },
   },

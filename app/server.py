@@ -1272,6 +1272,29 @@ async def plan_audio_refresh(req, rs):
                                       body.get('ids'), bool(body.get('includeEdited'))))
 
 
+def _take(fn):
+    async def handler(req):
+        import takes
+        try:
+            body = await req.json() if req.can_read_body else {}
+            return ok(await asyncio.to_thread(fn, takes, int(req.match_info['id']), int(req.match_info['pid']), body))
+        except analysis.AnalysisError as e:
+            return bad(str(e))
+        except Exception as e:
+            log.exception('takes: %s failed', req.path)
+            return bad(f'{type(e).__name__}: {e}', 500)
+    return handler
+
+
+# A camera take per point, recorded by OBS while the operator reads the teleprompter (BUG-2098).
+routes.get('/api/videos/{id}/plans/{pid}/takes')(_take(lambda t, v, p, b: t.state(v, p)))
+routes.get('/api/videos/{id}/plans/{pid}/takes/obs')(_take(lambda t, v, p, b: t.obs_ready()))
+routes.post('/api/videos/{id}/plans/{pid}/takes/start')(_take(lambda t, v, p, b: t.start(v, p, str(b.get('itemId') or ''), b.get('heading') or '')))
+routes.post('/api/videos/{id}/plans/{pid}/takes/stop')(_take(lambda t, v, p, b: t.stop(v, p, str(b.get('itemId') or ''), b.get('script') or '')))
+routes.post('/api/videos/{id}/plans/{pid}/takes/subtitle')(_take(lambda t, v, p, b: t.resubtitle(v, p, str(b.get('itemId') or ''))))
+routes.delete('/api/videos/{id}/plans/{pid}/takes')(_take(lambda t, v, p, b: t.remove(v, p, str(b.get('itemId') or ''))))
+
+
 @routes.post('/api/videos/{id}/plans/{pid}/thumb-use')
 @_rs_bad
 async def plan_thumb_use(req, rs):
@@ -1609,6 +1632,61 @@ async def short_publish_update(req, rs):
 @_rs_bad
 async def short_publish_status(req, rs):
     return ok(await asyncio.to_thread(rs.publish_status, int(req.match_info['id']), int(req.match_info['pid'])))
+
+
+# ── made videos: every video SlideBook rendered, kept when its project is deleted (BUG-2097) ──
+
+def _made_bad(fn):
+    async def handler(req):
+        import made
+        try:
+            return await fn(req, made)
+        except (made.MadeError, analysis.AnalysisError) as e:
+            return bad(str(e))
+        except web.HTTPException:
+            raise
+        except Exception as e:
+            log.exception('made videos: %s failed', req.path)
+            return bad(f'{type(e).__name__}: {e}', 500)
+    return handler
+
+
+@routes.get('/api/made')
+@_made_bad
+async def made_list(_, made):
+    return ok(await asyncio.to_thread(made.listing))
+
+
+@routes.patch('/api/made/{id}')
+@_made_bad
+async def made_edit(req, made):
+    """{title?, text?, seriesTitle?, episode?} — the thumbnails are made again by code; nothing goes to YouTube."""
+    b = await req.json()
+    return ok(await asyncio.to_thread(made.edit, int(req.match_info['id']), b.get('title'), b.get('text'), b.get('seriesTitle'), b.get('episode')))
+
+
+@routes.post('/api/made/{id}/picture')
+@_made_bad
+async def made_picture(req, made):
+    b = await req.json()
+    return ok(await asyncio.to_thread(made.picture, int(req.match_info['id']), b.get('aspect'), b.get('image')))
+
+
+@routes.post('/api/made/{id}/youtube')
+@_made_bad
+async def made_youtube(req, made):
+    return ok(await asyncio.to_thread(made.send_youtube, int(req.match_info['id'])))
+
+
+@routes.get('/api/made/report/{folder}/{path:.+}')
+async def made_report_file(req):
+    """The published report (index.html, report.pdf and its frames) from K-Ai-Repo — it outlives the project."""
+    from paths import REPORTS_REPO
+    root = (REPORTS_REPO / 'reports').resolve()
+    f = (root / req.match_info['folder'] / req.match_info['path']).resolve()
+    if root not in f.parents or not f.is_file():
+        raise web.HTTPNotFound()
+    return web.FileResponse(f, headers={'Cache-Control': 'no-store'})
 
 
 @routes.get('/api/short-inserts')
@@ -2073,6 +2151,8 @@ async def plan_delete(req):
         if plan['id'] == pid:
             for r in plan.get('renders') or []:
                 shorts.drop_render(v, pid, r['url'])
+    import made
+    await asyncio.to_thread(made.snapshot, v['id'], pid)
     v = db.get_video(v['id'])
     db.update_video(v['id'], plans=[p for p in v['plans'] if p['id'] != pid])
     await videos.publish(v['id'])
@@ -2224,6 +2304,7 @@ def make_app():
     app.router.add_get('/video', _page('video.html'))
     app.router.add_get('/sfx', _page('sfx.html'))
     app.router.add_get('/videos', _page('videos.html'))
+    app.router.add_get('/prompter', _page('prompter.html'))
     if (DIST / 'assets').exists():
         app.router.add_static('/assets', DIST / 'assets')
 

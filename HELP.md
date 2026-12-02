@@ -145,10 +145,21 @@ If the studio connection is down, every command answers in the chat the old way 
 
 Every link sent by Telegram lands here, and you can paste one in.
 
-- **Library** — **Videos** (thumbnails, who sent it, download progress, how many shorts) and **Shorts** (every rendered short; save to a folder, edit, delete). ✕ deletes a video and everything made from it after a warning.
+- **Library** — **Videos** (thumbnails, who sent it, download progress, how many shorts), **Shorts** (every rendered short; save to a folder, edit, delete) and **Made videos** (below). ✕ deletes a video and everything made from it after a warning. The HTML and PDF reports and the Made videos record are not deleted.
+- **Made videos** — every short SlideBook has rendered, grouped by the report it came from, with the number of videos made from each report. A record stays when its project is deleted: only the files go. Pick one to see its report (HTML, PDF), its YouTube and Instagram links, and to change:
+  - the **title**;
+  - the **words on the thumbnail** (a single video), or the **series title** and **episode** (a series). A series keeps one picture: the series title is on every episode, with an *Ep n* badge, and changing the series title changes every episode;
+  - the **picture** under the words (*Replace picture*; for a series it replaces the picture of every episode).
+  *Save* makes the thumbnails again by code (no AI). Nothing goes to YouTube until you press **Send to YouTube**, which sends the title and the thumbnail YouTube shows. It turns amber when either has changed since it was sent. Instagram cannot change a posted Reel's cover or caption. The thumbnail is never put inside the video, so none of this needs a new render.
 - **Timeline** — drag to scrub, **I** / **O** set a range, Space plays, Shift+wheel zooms. Under it, the transcript lines inside the range (*Copy*, *.srt*).
 - **🎯 One-click debunk** — the whole video: fact-checked, the Malayalam report written, the worst points picked, and a **draft** short put on the Shorts tab. The line beside the button follows it. A video fact-checked before is not checked again: its earlier check is reused. Nothing is voiced or rendered until you run the wizard on the draft.
 - **🎯 One-click debunk in Slides** — beside *Hide on pause*. It makes the debunk short exactly as the open book plays: each time segment's clip (your own range on the clip timeline, else the automatic one), then that segment's cards narrated, in book order; hidden slides are left out. No AI is called to make it, and the progress report counts this book. It opens the Shorts tab on the draft; nothing is voiced or rendered until the wizard. The book's project number (P32 and so on) sits before its title.
+- **● Record video** (Upload wizard → Audio, on each point beside *Sample*) — opens the **teleprompter** window for that point. It reopens where you last left it, at the same size.
+  - **Text:** *Size* (or Ctrl+wheel), *Width*, *Line* (where the reading line sits) and *Mirror*. Wheel or ↑/↓ moves through the text; click a word to jump to it.
+  - **🎙 Follow voice** listens to the microphone picked in the list (and the language beside it) and moves the text as you speak. If you go back to restart a sentence, it follows you. Use Edge: other browsers only listen to the default microphone.
+  - **● Record** checks OBS is open, counts **3-2-1 with a beep**, then starts OBS recording. The file is named *SlideBook V… S… P… heading*. The window gets a red border while recording.
+  - **■ Stop** ends the recording and attaches the take to the point. Closing the window stops it too. A new take replaces the old one.
+  - The take is then transcribed. Its words take the script's spelling where they match, and a copy is made with the subtitles burned in in the shorts' caption style, plus an SRT. *▶ Take* on the point opens it: the original, the subtitled copy, the SRT, *Redo subtitles*, *Delete*. The original OBS file stays where OBS saved it.
 
 <!-- for: desktop -->
 ### 6.3 Analytics tab (reports)

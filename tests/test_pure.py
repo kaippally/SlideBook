@@ -191,3 +191,14 @@ class IdeaRanges(unittest.TestCase):
         self.assertEqual(out[1][1], 36.0)          # padAfter, clamped to the duration
         self.assertIsNone(report_shorts._line_at(lines, 5.0))
         self.assertEqual(report_shorts._line_at(lines, 21.0), 2)
+
+
+class TakeAlign(unittest.TestCase):
+    def test_script_spelling_wins_where_the_take_matches(self):
+        import takes
+        heard = takes._timed_words([{'t': 0, 'd': 2, 'text': 'Satvic fud is a lab'}, {'t': 2, 'd': 2, 'text': 'um not here'}])
+        words = [w for _, _, w in takes.align(heard, 'Satvik food is a lab test')]
+        self.assertEqual(words[:5], ['Satvik', 'food', 'is', 'a', 'lab'])   # misheard words take the script's spelling
+        self.assertIn('um', words)                                         # an ad-lib stays as it was said
+        self.assertEqual(takes.align(heard, ''), heard)                    # no script: the take as heard
+        self.assertEqual(len(takes._groups(takes.align(heard, 'Satvik food is a lab test'))[0]), 4)
