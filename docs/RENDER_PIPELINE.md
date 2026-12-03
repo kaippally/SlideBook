@@ -31,6 +31,10 @@ All of them reach `rerender(vid, pid)` or a fresh plan. `rerender` does exactly 
 
 A short already in the queue (`waiting` … `rendering`) is left alone.
 
+A new short never holds two points from the same moment of the video: `make` passes its sequence through
+`distinct_moments`, which drops a point within `SAME_MOMENT` = 10 s of an earlier one. A report's summary section
+("Top 5") restates points from the sections above it, and P36 S61 played the same clip twice that way (BUG-2115).
+
 ## 3. The queue
 
 `shorts.queue_worker()` loops: it takes the **oldest** plan whose `queue.state` is `waiting`/`ready` (by `queue.at`),
@@ -70,7 +74,8 @@ Inputs → output: each point's script → `report.voices[]` (url, dur, words, h
      lang)` = (600 + 10 − clip seconds − inserts) ÷ points, at `WORDS_PER_SEC` (English 2.4, Malayalam 1.4), clamped
      75–1500. A body outside 80–125 % of that is rewritten to it by `_fit` (one call; when it grows, Gemini is handed
      the transcript ±180 s around the point and told to add substance and showable named things, never invented quotes
-     or padding) and kept with `fit: <words>`, so it is not rewritten again for the same target. A hand-edited script
+     or padding; it is also shown the short's other points (`others_of`) and told not to repeat their arguments,
+     examples, studies, openings or put-downs — padded alone, every point restated the whole thesis, BUG-2115) and kept with `fit: <words>`, so it is not rewritten again for the same target. A hand-edited script
      is never rewritten. A Malayalam script gets English words put back into English letters (`_latinise`, once,
      `latin: 2`). Each result is kept with its `src`.
 3. **What is said** — `spoken(script)` + the studies line on the last point (`CLOSING`) + the closing line on the last
@@ -78,17 +83,45 @@ Inputs → output: each point's script → `report.voices[]` (url, dur, words, h
 4. **Pronunciation** — `tts.malayalam_spoken` / `english_spoken`: your Settings → Pronunciation table first, then the
    built-in ones (`PRONOUNCE_ML`, `PRONOUNCE`), then lakh/crore numbers. The card keeps the written form.
 5. **Voice** — `narrate` → `tts.speak`, with `voice_opts(report, iid)`: today's Settings, then the point's own tone
-   (`report.tones[iid]`, set in the Audio step) if one was chosen. `voice_opts` is the only source of voice settings for
+   (`report.tones[iid]`, set in the Audio step) if one was chosen, else the tone the scene plan rated from the point's
+   intensity (`report.autoTones[iid]`: calm → plain/deadpan, pointed → sarcastic/mocking, harsh → angry/angry
+   sarcastic; random within the band but fixed per point and kept once set, never the same twice in a row, so a remake
+   reuses the voice; *Plan again* resets them, BUG-2115). `voice_opts` is the only source of voice settings for
    both the render and the Audio step's Sample, so a sampled voice is the file the render reuses. The audio file is named by a hash of **the exact text sent (tone tag included),
    the voice id, the pace and the model**. Same hash → the file on disk is reused, no ElevenLabs call.
-6. **Pictures on the card** — `card_pics(voice, report.addPics[iid])`: the pictures the operator picked in the Audio
-   step (prompt → Gemini says what to search and at which word → Wikipedia lead picture + Wikimedia Commons, fetched
-   into `media/pics`; `picture_search` / `picture_pick`), each placed when its `mention` word is spoken
-   (`place_pic`, `PIC_HOLD` = 3.5 s). Then everything showable the narration names — organisms, places, landmarks,
-   people, objects, events, up to one per `WORDS_PER_PIC` = 25 words (`species_pics`, Wikipedia lead picture at
-   `PIC_PX` = 1600 px, cached in `wikiPics`) — where they do not clash. Never two at once. The render draws each one
-   **full screen**: a tall picture (w/h ≤ 0.9) cropped to fill, a wide one whole across the middle over a blurred
-   fill of itself. The card module's key includes every picture and its times.
+6. **Visuals on the card** (`app/scenes.py`, BUG-2117) — `point_pictures` → `scenes.attach(scene, voice, addPics[iid])`:
+   - **Hand-picked pictures first** — the ones the operator picked in the Audio step (prompt → Gemini says what to
+     search and at which word → Wikipedia lead picture + Wikimedia Commons, fetched into `media/pics`;
+     `picture_search` / `picture_pick`), each placed when its `mention` word is spoken (`place_pic`, `PIC_HOLD` =
+     3.5 s). They win a clash.
+   - **Then the scene plan's visual.** `scenes.plan` sends the WHOLE numbered script to Gemini once (it runs before the
+     voices, and again after them when the voices rewrote a script to length). Per scene it gets a kind — `study`,
+     `chart`, `incident`, `picture` — a value 0–10, an intensity 1–3, the word it starts at and a reason. Figures of
+     speech and generic stock scenes score 0–2. `scenes.rank` gives half the scenes a visual, best first: strong
+     scenes (value ≥ 6) are spread so two do not sit side by side, a weak scene never takes a strong one's place. The
+     rest stay text scroll. Kept on `report.scenes`, keyed by the scripts' hash; a scene the operator changed keeps
+     its change while its own text is unchanged.
+   - **Finding each visual** (`scenes.resolve_all`, cached per scene by what it was made from):
+     - *picture* — the Wikipedia lead picture, then Commons results. Gemini looks at each one with its scene and
+       refuses one that does not show what the scene means.
+     - *study* — Gemini with Google Search finds the exact title, authors, journal and year → an unrolling paper cut
+       (`paper_clip`, 4.5 s).
+     - *chart* — Gemini with Google Search finds up to 8 figures from one named source, which must include any figure
+       the narration states → bars rising or a line drawing itself, values counting up, the source under it
+       (`chart_clip`, 6 s).
+     - *incident* — one real news report (outlet, date, headline) plus a checked free photo → the headline card over
+       the photo (`incident_still`).
+
+     Clips are full-frame RGBA `.mov` files in `media/inserts`; stills go to `media/pics`. Drawn text is English,
+     because PIL here cannot shape Malayalam.
+   - **The render** draws each picture **full screen**: a tall one (w/h ≤ 0.9) cropped to fill, a wide one whole across
+     the middle over a blurred fill of itself. Each creeps in (`PIC_ZOOM`) and fades in and out. A study or chart clip
+     is overlaid with its own alpha, fading in and out. Both give way to the map tour. The card module's key includes
+     every picture and clip and their times.
+   - **The Audio step** opens on the plan (`POST …/audio/scenes`, one call once per script). For each point it shows
+     what the scene shows, why and what was found. The kind and the search can be changed (`PUT …/audio/scenes`, found
+     again at once). *Find all visuals now* (`POST …/audio/scenes/find`) and *Plan again* (`force`, tones too) sit at
+     the top. The first plan of a short drops the old point-by-point prefilled picture lists (BUG-2108's `picsAuto`).
    **Maps are on by default** (`map_on`): a point's map tour plays whenever its narration names a country, unless the
    operator switched it off in the Audio step; `voices[].mapOn` records what the render used.
 7. Saved with `plug: PLUG_V` and `plugText` (the closing line used), re-reading the plan first so a title or thumbnail
