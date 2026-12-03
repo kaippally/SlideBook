@@ -3,7 +3,7 @@ from pathlib import Path
 
 from aiohttp import WSMsgType, web
 
-import analysis, bot, core, db, relay, shorts, tts, videos
+import analysis, core, db, relay, shorts, tts, videos
 from paths import DATA, DIST, FONTS, MEDIA, PORT, USER_SFX
 
 log = logging.getLogger('slidebook')
@@ -318,10 +318,14 @@ async def fonts(_):
 
 @routes.get('/api/titles/fonts/{name}')
 async def font_file(req):
-    p = (FONTS / req.match_info['name']).resolve()
-    if FONTS.resolve() not in p.parents or not p.is_file():
-        raise web.HTTPNotFound()
-    return web.FileResponse(p, headers={'Cache-Control': 'public, max-age=86400'})
+    """A font from SlideBook's store, else from StudioMate's library (data/fonts) — the Thumbnail Maker's saved text
+    styles name faces from that one library (StudioMate rule 18)."""
+    from paths import STUDIOMATE
+    for root in (FONTS, STUDIOMATE / 'data' / 'fonts'):
+        p = (root / req.match_info['name']).resolve()
+        if root.resolve() in p.parents and p.is_file():
+            return web.FileResponse(p, headers={'Cache-Control': 'public, max-age=86400'})
+    raise web.HTTPNotFound()
 
 
 # ── control + live state ──────────────────────────────────────────────────────
@@ -473,7 +477,6 @@ async def ws_handler(req):
     await ws.prepare(req)
     core.clients.add(ws)
     await ws.send_str(json.dumps(core.snapshot()))
-    await ws.send_str(json.dumps(bot.snapshot()))
     try:
         async for msg in ws:
             if msg.type == WSMsgType.TEXT and msg.data == 'ping':
@@ -493,11 +496,23 @@ async def analyse(req):
     url = (body.get('url') or '').strip()
     if not url.startswith(('http://', 'https://')):
         return bad('paste a full link (https://…)')
+    # Picked up from Telegram with no action chosen (a group post, a link with no menu): into the library only, no AI
+    # at all — and never a video that was deleted before (Nishad, 2026-12-03, BUG-2120).
+    if body.get('libraryOnly'):
+        if db.is_ignored(videos.url_hash(url)):
+            return ok({'skipped': True, 'existing': {'warning': 'This video was deleted from SlideBook before, so it is not picked up again. Paste it in SlideBook to bring it back.'}})
+        v = await videos.ingest(url, body.get('origin') or 'telegram', sender=body.get('sender'))
+        return ok({'libraryOnly': True, 'videoId': v['id']})
+    # Anything asked for on purpose brings a deleted video back.
+    db.unignore(videos.url_hash(url))
     book_id = body.get('bookId')
     if body.get('mode') == 'live':
         book_id = (core.state.get('live') or {}).get('bookId')
-    opts = {k: body[k] for k in ('language', 'stanceId', 'instruction', 'kind', 'examine', 'speakers', 'context', 'expectation', 'notify', 'transcribeOnly', 'debunk')
+    opts = {k: body[k] for k in ('language', 'stanceId', 'instruction', 'kind', 'examine', 'speakers', 'context', 'expectation', 'notify', 'transcribeOnly', 'debunk', 'book')
             if body.get(k)}
+    # The slide-book menu's "into the book on air / this book" asks for a book; nothing else makes one (GAP-26).
+    if book_id:
+        opts['book'] = True
     if body.get('lang') in LANGS:
         opts['language'] = LANGS[body['lang']]
     known = videos.transcribed(url) if body.get('kind') not in ('debate', 'panel') else None
@@ -565,7 +580,8 @@ def _record_summary(r):
     return {**r, 'videoId': analysis.youtube_id(r['url']), 'analyses': len(analyses), 'requests': len(jobs),
             'lastJob': core.job_summary(jobs[0] if jobs else None),
             'asks': sum(1 for x in runs if x['kind'] == 'ask'), 'reports': sum(1 for x in runs if x['kind'] == 'report'),
-            'lastBookId': next((x['book_id'] for x in analyses if x['book_id']), None)}
+            'lastBookId': next((x['book_id'] for x in analyses if x['book_id']), None),
+            'virality': (db.get_setting(f'virality:{r["id"]}') or {}).get('score')}
 
 
 @routes.get('/api/records')
@@ -646,20 +662,14 @@ async def _write_reports(r, request, base, languages, deliver=None):
     made = []
     for language in languages:
         try:
-            rep = await asyncio.to_thread(reasoning.write_report, r, request, base['result'] if base else None, language)
+            run = await asyncio.to_thread(core.write_report, r, request, base, language)
         except reasoning.ClaudeError as e:
             if deliver:
                 await relay.post({'type': 'slidebook-report', 'chatId': deliver, 'error': str(e), 'title': r['title']})
             if made or deliver:
                 break
             raise
-        await asyncio.to_thread(reasoning.add_frames, r, rep['report'], db.new_id('r'))
-        if language == 'Malayalam':
-            import usage
-            rep['report'] = usage.apply_report(rep['report'])   # Nishad's words, enforced on exact matches (BUG-2036)
-        run = db.add_run(r['vkey'], r['id'], 'report', request, rep['model'], json.dumps(rep['report'], ensure_ascii=False),
-                         {**rep['usage'], 'cost': rep['cost'], 'language': language}, base_run=base['id'] if base else None)
-        made.append({'runId': run['id'], 'version': run['version'], 'language': language, 'title': rep['report'].get('title', '')})
+        made.append({'runId': run['id'], 'version': run['version'], 'language': language, 'title': json.loads(run['result']).get('title', '')})
         if deliver:
             await relay.post({'type': 'slidebook-report', 'runId': run['id'], 'chatId': deliver})
     if request:
@@ -671,15 +681,15 @@ async def _write_reports(r, request, base, languages, deliver=None):
 async def record_report(req):
     """A phone report written by Claude from the record and an analysis (the given run, else the newest),
     shaped by the free-text request and the learned report preferences. The request is then folded into
-    those preferences, so the next report starts closer to what is wanted. Always English then Malayalam
-    unless one language is named. With `deliver` it answers at once and the PDFs follow in Telegram."""
+    those preferences, so the next report starts closer to what is wanted. In the video's own language unless one is
+    named (Nishad, 2026-12-03: one report, never an automatic pair). With `deliver` it answers at once and the PDFs follow in Telegram."""
     import reasoning
     r = record_or_404(req.match_info['id'])
     body = await req.json()
     request = (body.get('request') or '').strip()
     runs = db.list_runs(r['vkey'], 'analyse')
     base = db.get_run(int(body['runId'])) if body.get('runId') else (runs[0] if runs else None)
-    languages = [body['language']] if body.get('language') in ('English', 'Malayalam') else ['English', 'Malayalam']
+    languages = [body['language']] if body.get('language') in ('English', 'Malayalam') else [core.report_language(r)]
     if body.get('deliver'):
         asyncio.ensure_future(_write_reports(r, request, base, languages, int(body['deliver'])))
         return ok({'queued': True, 'languages': languages, 'title': r['title']})
@@ -1054,13 +1064,13 @@ async def report_debunk(req, rs):
         count = (db.get_setting(f'debunk:{run["record_id"]}') or {}).get('count') if run else None
     out = await asyncio.to_thread(rs.debunk, req.match_info['id'], body.get('chatId'), body.get('lang'), int(count) if count else None,
                                   body.get('ids') or None, body.get('blur') if isinstance(body.get('blur'), bool) else None,
-                                  body.get('thumbs') if isinstance(body.get('thumbs'), list) else None)
+                                  body.get('parts') if isinstance(body.get('parts'), list) else None)
     asyncio.ensure_future(shorts.queue_worker())
     await videos.publish(out['videoId'])
     return ok(out)
 
 
-DEBUNK_OPTS = ('english', 'malayalam', 'thumbV', 'thumbH')
+DEBUNK_OPTS = ()   # the reports and thumbnail chips were retired 2026-12-03: one report in the video's language, thumbnails in the wizard
 
 
 def rs_mod():
@@ -1070,11 +1080,9 @@ def rs_mod():
 
 @routes.get('/api/records/{id}/debunk-options')
 async def debunk_options_get(req):
-    """The one-click debunk's options for this video — which reports (English, Malayalam) and which thumbnails
-    (vertical, landscape) — as set from the link menu, the transcript message in Telegram, or the Mini App. Each
-    option is a Gemini charge, so nothing is on unless it was asked for (BUG-2004)."""
+    """The debunk's saved options for this video: how many points Claude picks (`count`)."""
     r = record_or_404(req.match_info['id'], full=False)
-    return ok({k: bool((db.get_setting(f'debunk:{r["id"]}') or {}).get(k)) for k in DEBUNK_OPTS})
+    return ok({'count': (db.get_setting(f'debunk:{r["id"]}') or {}).get('count') or 3})
 
 
 @routes.put('/api/records/{id}/debunk-options')
@@ -1180,7 +1188,34 @@ async def plan_thumb_generate(req, rs):
     """The studio's one button: vertical + landscape from the canvas picture, the words and the prompt (BUG-2051)."""
     b = await req.json()
     return ok(await asyncio.to_thread(rs.generate_set, int(req.match_info['id']), int(req.match_info['pid']),
-                                      b.get('name'), b.get('photo'), b.get('text'), b.get('prompt')))
+                                      b.get('name'), b.get('photo'), b.get('text'), b.get('prompt'), b.get('host', True) is not False,
+                                      b.get('character') or ''))
+
+
+@routes.get('/api/thumb-host')
+@_rs_bad
+async def thumb_host(req, rs):
+    return ok(rs.host_state())
+
+
+@routes.put('/api/thumb-host')
+@_rs_bad
+async def thumb_host_save(req, rs):
+    b = await req.json()
+    return ok(await asyncio.to_thread(rs.host_save, b.get('image'), b.get('description'), bool(b.get('clearPhoto')), b.get('pick'), b.get('remove')))
+
+
+@routes.get('/api/thumb-characters')
+@_rs_bad
+async def thumb_characters(req, rs):
+    return ok(rs.characters_state())
+
+
+@routes.put('/api/thumb-characters')
+@_rs_bad
+async def thumb_characters_save(req, rs):
+    b = await req.json()
+    return ok(await asyncio.to_thread(rs.characters_save, b.get('image'), b.get('noteUrl'), b.get('note'), b.get('remove')))
 
 
 @routes.post('/api/videos/{id}/plans/{pid}/thumb-picture')
@@ -1234,6 +1269,12 @@ async def plan_pictures_search(req, rs):
     return ok(await asyncio.to_thread(rs.picture_search, int(req.match_info['id']), int(req.match_info['pid']), str(body.get('itemId') or ''), body.get('prompt')))
 
 
+@routes.post('/api/videos/{id}/plans/{pid}/audio/pictures/auto')
+@_rs_bad
+async def plan_pictures_auto(req, rs):
+    return ok(await asyncio.to_thread(rs.pictures_auto, int(req.match_info['id']), int(req.match_info['pid'])))
+
+
 @routes.post('/api/videos/{id}/plans/{pid}/audio/pictures')
 @_rs_bad
 async def plan_pictures_pick(req, rs):
@@ -1264,6 +1305,22 @@ async def plan_audio_sample(req, rs):
     return ok(await asyncio.to_thread(rs.sample_voice, int(req.match_info['id']), int(req.match_info['pid']), str(body.get('itemId') or '')))
 
 
+# One point rendered alone at 540x960 to look at before the real render (BUG-2121).
+@routes.get('/api/videos/{id}/plans/{pid}/previews')
+@_rs_bad
+async def plan_previews(req, rs):
+    import previews
+    return ok(await asyncio.to_thread(previews.state, int(req.match_info['id']), int(req.match_info['pid'])))
+
+
+@routes.post('/api/videos/{id}/plans/{pid}/previews')
+@_rs_bad
+async def plan_preview_start(req, rs):
+    import previews
+    body = await req.json()
+    return ok(await asyncio.to_thread(previews.start, int(req.match_info['id']), int(req.match_info['pid']), str(body.get('itemId') or '')))
+
+
 @routes.post('/api/videos/{id}/plans/{pid}/audio/refresh')
 @_rs_bad
 async def plan_audio_refresh(req, rs):
@@ -1291,7 +1348,10 @@ routes.get('/api/videos/{id}/plans/{pid}/takes')(_take(lambda t, v, p, b: t.stat
 routes.get('/api/videos/{id}/plans/{pid}/takes/obs')(_take(lambda t, v, p, b: t.obs_ready()))
 routes.post('/api/videos/{id}/plans/{pid}/takes/start')(_take(lambda t, v, p, b: t.start(v, p, str(b.get('itemId') or ''), b.get('heading') or '')))
 routes.post('/api/videos/{id}/plans/{pid}/takes/stop')(_take(lambda t, v, p, b: t.stop(v, p, str(b.get('itemId') or ''), b.get('script') or '')))
-routes.post('/api/videos/{id}/plans/{pid}/takes/subtitle')(_take(lambda t, v, p, b: t.resubtitle(v, p, str(b.get('itemId') or ''))))
+routes.post('/api/videos/{id}/plans/{pid}/takes/review')(_take(lambda t, v, p, b: t.review(v, p, str(b.get('itemId') or ''))))
+routes.put('/api/videos/{id}/plans/{pid}/takes/keep')(_take(lambda t, v, p, b: t.set_keep(v, p, str(b.get('itemId') or ''), b.get('keep') or {})))
+routes.put('/api/videos/{id}/plans/{pid}/takes/use')(_take(lambda t, v, p, b: t.set_use(v, p, str(b.get('itemId') or ''), bool(b.get('use')))))
+routes.post('/api/videos/{id}/plans/{pid}/takes/approve')(_take(lambda t, v, p, b: t.approve(v, p, str(b.get('itemId') or ''))))
 routes.delete('/api/videos/{id}/plans/{pid}/takes')(_take(lambda t, v, p, b: t.remove(v, p, str(b.get('itemId') or ''))))
 
 
@@ -1359,6 +1419,23 @@ async def thumb_refs(req, rs):
     return ok(await asyncio.to_thread(rs.thumb_refs, int(req.match_info['id']), req.match_info['name']))
 
 
+@routes.get('/api/thumb-styles')
+@_rs_bad
+async def thumb_styles(req, rs):
+    """The Thumbnail Maker's saved text styles (StudioMate uiSettings `thambi.text_styles`), so the wizard's text
+    layer wears exactly the looks Nishad already made there (2026-12-03)."""
+    return ok(await asyncio.to_thread(rs.thumb_styles))
+
+
+@routes.put('/api/videos/{id}/thumbs/{name}/canvas')
+@_rs_bad
+async def thumb_canvas(req, rs):
+    """The wizard's text editor rendered the words over the bare picture: `image` (a JPEG data URL at full size) and
+    `layer` (the text, its style and where it sits) — saved as the thumbnail and its word layer."""
+    body = await req.json()
+    return ok(await asyncio.to_thread(rs.save_canvas, int(req.match_info['id']), req.match_info['name'], body.get('image') or '', body.get('layer') or {}))
+
+
 @routes.put('/api/videos/{id}/thumbs/{name}/text')
 @_rs_bad
 async def thumb_text(req, rs):
@@ -1420,11 +1497,26 @@ async def plan_wizard_thumbs(req, rs):
     return ok(out)
 
 
+@routes.get('/api/videos/{id}/plans/{pid}/preflight')
+@_rs_bad
+async def plan_preflight(req, rs):
+    keep = req.query.get('keepSettings')
+    return ok(await asyncio.to_thread(rs.preflight, int(req.match_info['id']), int(req.match_info['pid']),
+                                      None if keep is None else keep in ('1', 'true')))
+
+
 @routes.post('/api/videos/{id}/plans/{pid}/rerender')
 @_rs_bad
 async def plan_rerender(req, rs):
-    """The short rendered again in place with the current closing line (the wizard's fourth step)."""
-    out = await asyncio.to_thread(rs.rerender, int(req.match_info['id']), int(req.match_info['pid']))
+    """The video rendered again in place. `keepSettings`: keep the voice and look it was made with instead of today's
+    Settings (GAP-19). Refused while the pre-flight finds something blocking (no title, no thumbnail) unless `force`."""
+    b = (await req.json()) if req.can_read_body else {}
+    if not b.get('force'):
+        pf = await asyncio.to_thread(rs.preflight, int(req.match_info['id']), int(req.match_info['pid']), b.get('keepSettings'))
+        if pf['blocking']:
+            return bad(' '.join(pf['blocking']))
+    out = await asyncio.to_thread(rs.rerender, int(req.match_info['id']), int(req.match_info['pid']),
+                                  b['keepSettings'] if isinstance(b.get('keepSettings'), bool) else None)
     asyncio.ensure_future(shorts.queue_worker())
     await videos.publish(int(req.match_info['id']))
     return ok(out)
@@ -1617,6 +1709,38 @@ async def short_instagram(req, rs):
 @_rs_bad
 async def short_instagram_status(req, rs):
     return ok(await asyncio.to_thread(rs.instagram_status, int(req.match_info['id']), int(req.match_info['pid'])))
+
+
+# The teaser (2026-12-03): up to 3:00 cut from the reviewed render, to Instagram as a Reel and to YouTube as a Short,
+# both pointing to the full video. The full video goes to YouTube only.
+
+@routes.get('/api/videos/{id}/plans/{pid}/teaser')
+@_rs_bad
+async def short_teaser(req, rs):
+    return ok(await asyncio.to_thread(rs.teaser_state, int(req.match_info['id']), int(req.match_info['pid'])))
+
+
+@routes.post('/api/videos/{id}/plans/{pid}/teaser')
+@_rs_bad
+async def short_teaser_make(req, rs):
+    out = await asyncio.to_thread(rs.make_teaser, int(req.match_info['id']), int(req.match_info['pid']))
+    await videos.publish(int(req.match_info['id']))
+    return ok(out)
+
+
+@routes.post('/api/videos/{id}/plans/{pid}/teaser/review')
+@_rs_bad
+async def short_teaser_review(req, rs):
+    b = (await req.json()) if req.can_read_body else {}
+    return ok(await asyncio.to_thread(rs.review_teaser, int(req.match_info['id']), int(req.match_info['pid']), b.get('at')))
+
+
+@routes.post('/api/videos/{id}/plans/{pid}/teaser/youtube')
+@_rs_bad
+async def short_teaser_youtube(req, rs):
+    out = await asyncio.to_thread(rs.publish_teaser_youtube, int(req.match_info['id']), int(req.match_info['pid']))
+    await videos.publish(int(req.match_info['id']))
+    return ok(out)
 
 
 @routes.post('/api/videos/{id}/plans/{pid}/publish-update')
@@ -1896,6 +2020,59 @@ def video_or_404(req):
     return v
 
 
+@routes.get('/api/ai-estimates')
+async def ai_estimates(_):
+    """The likely cost of one press of each AI action (BUG-2122): the mean of its recent calls, a fallback until it ran."""
+    return ok(await asyncio.to_thread(db.ai_estimates, tts.provider()))
+
+
+@routes.get('/api/videos/{id}/cost')
+async def video_cost(req):
+    """What this video actually cost, by purpose — thumbnails, previews, voice samples, renders, searches, Claude runs
+    (BUG-2122). `pid` adds how much of it was this one draft's render stages."""
+    v = video_or_404(req)
+    pid = int(req.query['pid']) if req.query.get('pid', '').isdigit() else None
+    return ok(await asyncio.to_thread(db.cost_breakdown, core.video_key(v['url']), pid))
+
+
+@routes.get('/api/videos/{id}/pipeline')
+async def video_pipeline(req):
+    """Where one video stands in Analyse → Virality → Debunk → wizard (the single window's tabs, 2026-12-03): its record,
+    virality score, the original video's comments, the newest analysis, its reports, its drafts and the job running."""
+    v = video_or_404(req)
+    vkey = core.video_key(v['url'])
+    rec = db.latest_record(vkey)
+    out = {'videoId': v['id'], 'url': v['url'], 'record': None, 'virality': None, 'reception': None, 'analysis': None,
+           'reports': [], 'drafts': [], 'bookId': None, 'job': None, 'youtube': bool(analysis.youtube_id(v['url']))}
+    if rec:
+        out['record'] = {k: rec[k] for k in ('id', 'kind', 'lang', 'speakers', 'names', 'title', 'duration', 'version')}
+        out['record']['lines'] = len(rec.get('lines') or [])
+        out['virality'] = db.get_setting(f'virality:{rec["id"]}')
+        out['reception'] = db.get_setting(f'reception:{rec["id"]}')
+        a = core.latest_analysis(rec)
+        if a:
+            out['analysis'] = {'id': a['id'], 'version': a['version'], 'at': a['created_at'], 'bookId': a.get('book_id')}
+        out['reports'] = [{'id': r['id'], 'version': r['version'], 'language': (r.get('usage') or {}).get('language') or '',
+                           'at': r['created_at'], 'baseRun': r.get('base_run'), 'title': (json.loads(r['result'] or '{}') or {}).get('title', '')}
+                          for r in db.list_runs(vkey, 'report')]
+        out['bookId'] = next((x['book_id'] for x in db.list_runs(vkey, 'analyse') if x.get('book_id') and db.get_book(x['book_id'])), None)
+    for p in v.get('plans') or []:
+        r = p.get('report') or {}
+        if not r:
+            continue
+        q = p.get('queue') or {}
+        out['drafts'].append({'planId': p['id'], 'title': (r.get('package') or {}).get('title') or p.get('title') or '', 'sid': r.get('sid'),
+                              'state': q.get('state') or ('done' if p.get('renders') else 'draft'), 'error': q.get('error') or '',
+                              'rendered': bool(p.get('renders')), 'runId': r.get('runId'), 'itemId': r.get('itemId'), 'lang': r.get('lang') or r.get('language'),
+                              'series': r.get('series') or None, 'points': len(r.get('itemIds') or [r.get('itemId')]), 'at': p.get('at') or 0})
+    out['drafts'].sort(key=lambda d: -float(d['at'] or 0))
+    job = next((j for j in db.list_jobs(40) if core.video_key(j['url']) == vkey and j['status'] in ('pending', 'running', 'held')), None)
+    if job:
+        out['job'] = {'id': job['id'], 'status': job['status'], 'step': job['step'], 'debunk': bool(job['options'].get('debunk')),
+                      'book': bool(job['options'].get('book'))}
+    return ok(out)
+
+
 @routes.get('/api/videos')
 async def videos_list(_):
     return ok([videos.payload(v) for v in db.list_videos()])
@@ -1907,6 +2084,7 @@ async def videos_add(req):
     if not url.startswith(('http://', 'https://')):
         return bad('paste a full link (https://…)')
     known = videos.transcribed(url)
+    db.unignore(videos.url_hash(url))   # pasted on purpose: a video deleted before comes back (BUG-2120)
     return ok({**videos.payload(await videos.ingest(url, 'app')), **({'existing': videos.already_note(known)} if known else {})})
 
 
@@ -1916,6 +2094,7 @@ async def videos_delete(req):
     if videos.busy.get(v['id']):
         return bad(f"Busy: {videos.busy[v['id']]} — try again when it finishes.")
     n = videos.purge(v)
+    videos.forget_for_good(v)
     await core.broadcast({'type': 'videoGone', 'videoId': v['id']})
     return ok({'files': n})
 
@@ -1932,7 +2111,10 @@ async def project_survey(req, rs):
 async def project_delete(req, rs):
     """The whole video project out of SlideBook — rows and files; YouTube and Instagram are not touched (BUG-2056)."""
     vid = int(req.match_info['id'])
+    v = db.get_video(vid)
     out = await asyncio.to_thread(rs.delete_project, vid)
+    if v:
+        videos.forget_for_good(v)
     await core.broadcast({'type': 'videoGone', 'videoId': vid})
     return ok(out)
 
@@ -1958,56 +2140,99 @@ async def videos_retry(req):
 
 @routes.post('/api/videos/{id}/debunk')
 async def videos_debunk(req):
-    """One-click debunk from the Videos window (BUG-2058): the whole video fact-checked as one speaker; when that is
-    done `_after_job` writes the Malayalam report and saves the debunk short as a DRAFT for the upload wizard — the
-    same chain StudioMate's bot runs for Telegram, without a chat."""
+    """Debunk a library video: the same queued job as the record's Debunk. A video not yet analysed is analysed in the
+    same job first (transcript, virality), then fact-checked, reported and drafted."""
     v = video_or_404(req)
-    if any(j['url'] == v['url'] and (j['options'] or {}).get('debunk') and (j['status'] in ('awaiting', 'pending', 'running', 'held') or (j['options'] or {}).get('chaining'))
-           for j in db.list_jobs(30)):
+    rec = db.latest_record(core.video_key(v['url']))
+    return await _enqueue_debunk(v['url'], rec, (await req.json()) if req.can_read_body else {})
+
+
+async def _enqueue_debunk(url, rec, body):
+    if any(j['url'] == url and (j['options'] or {}).get('debunk') and j['status'] in ('pending', 'running', 'held') for j in db.list_jobs(40)):
         return bad('A debunk of this video is already running.')
-    jid = db.enqueue(v['url'], 'app', options={'kind': 'single', 'examine': ['claims', 'fallacies'], 'language': 'Malayalam',
-                                               'debunk': {'malayalam': True, 'local': True}})
+    d = {k: body[k] for k in ('ids', 'count', 'parts', 'blur', 'note') if body.get(k) is not None}
+    if body.get('chatId'):
+        d['chatId'] = int(body['chatId'])
+    opts = {'debunk': d or True, **({'recordId': rec['id']} if rec else {'kind': 'single'})}
+    if body.get('notify'):
+        opts['notify'] = body['notify']
+    jid = db.enqueue(url, body.get('origin') or 'app', chat_id=(body.get('notify') or {}).get('chatId') or d.get('chatId'), options=opts)
     job = db.get_job(jid)
     await core.broadcast({'type': 'job', 'job': job})
     return ok(job)
 
 
-async def _after_job(job, source):
-    """A finished fact-check that was a desktop one-click debunk goes on to its report and its draft short. A Telegram
-    debunk (it carries `notify`) is the bot's to continue."""
-    opts = job.get('options') or {}
-    if not (opts.get('debunk') or {}).get('local') or opts.get('notify') or not source.get('recordId'):
-        return
+@routes.post('/api/records/{id}/debunk')
+async def record_debunk(req):
+    """Debunk (Nishad, 2026-12-03: Analyse → Virality → Debunk): the fact-check, the one report in the video's language
+    and a draft — `ids` the operator's points (else Claude picks), `parts` their split into episodes, `chatId` the chat
+    that gets the report PDF and later the video."""
+    r = record_or_404(req.match_info['id'], full=False)
+    return await _enqueue_debunk(r['url'], r, (await req.json()) if req.can_read_body else {})
 
-    async def step(text, **extra):
-        db.update_job(job['id'], step=text, options={**opts, **extra})
-        await core.broadcast({'type': 'job', 'job': db.get_job(job['id'])})
 
+@routes.post('/api/records/{id}/book')
+async def record_book(req):
+    """Make a slide book from this video — only ever on request (GAP-26). The analysis is reused when there is one."""
+    r = record_or_404(req.match_info['id'], full=False)
+    if any((j['options'] or {}).get('recordId') == r['id'] and (j['options'] or {}).get('book') and j['status'] in ('pending', 'running', 'held')
+           for j in db.list_jobs(40)):
+        return bad('A slide book of this video is already being made.')
+    body = (await req.json()) if req.can_read_body else {}
+    jid = db.enqueue(r['url'], body.get('origin') or 'app', options={'recordId': r['id'], 'book': True,
+                                                                     **({'notify': body['notify']} if body.get('notify') else {})})
+    job = db.get_job(jid)
+    await core.broadcast({'type': 'job', 'job': job})
+    return ok(job)
+
+
+@routes.get('/api/records/{id}/virality')
+async def record_virality(req):
+    import virality
+    r = record_or_404(req.match_info['id'], full=False)
+    return ok(virality.get(r['id']))
+
+
+@routes.post('/api/records/{id}/virality')
+async def record_virality_again(req):
+    """Score the virality again (one Gemini call)."""
+    import paths
+    import virality
+    r = record_or_404(req.match_info['id'])
+
+    def go():
+        paths._ctx.vkey = r['vkey']
+        try:
+            return virality.score(r)
+        finally:
+            paths._ctx.vkey = ''
     try:
-        rec = db.get_record(source['recordId'])
-        # A report already written since this job began (a resume after a restart) is used, never paid for twice.
-        done = next((x for x in db.list_runs(rec['vkey'], 'report') if x['created_at'] >= job['created_at']
-                     and (x.get('usage') or {}).get('language') == 'Malayalam'), None)
-        if done:
-            run_id = done['id']
-        else:
-            await step('Writing the Malayalam report…', chaining=True)
-            made = await _write_reports(rec, '', db.get_run(source['runId']) if source.get('runId') else None, ['Malayalam'])
-            run_id = made[0]['runId']
-        import report_shorts
-        drafted = next((p for v in db.list_videos() for p in v.get('plans') or [] if (p.get('report') or {}).get('runId') == run_id), None)
-        if drafted:
-            await step('✓ Draft ready. Open the Shorts tab and run the wizard.', chaining=False)
-            return
-        await step('Picking the worst points…', chaining=True)
-        dd = await asyncio.to_thread(report_shorts.debunk, run_id)
-        for s in dd.get('shorts') or [dd]:
-            await videos.publish(s['videoId'])
-        await step(f'✓ Draft ready — {dd.get("total") or dd.get("count")} points. Open the Shorts tab and run the wizard.', chaining=False)
+        return ok(await asyncio.to_thread(go))
     except Exception as e:
-        log.warning('desktop debunk after job %s failed: %s', job['id'], e)
-        db.update_job(job['id'], status='failed', error=f'Debunk: {e}'[:500], options={**opts, 'chaining': False})
-        await core.broadcast({'type': 'job', 'job': db.get_job(job['id'])})
+        return bad(f'Could not score it: {e}', 502)
+
+
+@routes.get('/api/records/{id}/reception')
+async def record_reception(req):
+    r = record_or_404(req.match_info['id'], full=False)
+    return ok(db.get_setting(f'reception:{r["id"]}'))
+
+
+@routes.post('/api/records/{id}/reception')
+async def record_reception_read(req):
+    """Read the comments of the ORIGINAL video — the one being considered for a reaction, never SlideBook's own videos
+    (Nishad, 2026-12-03). A button after transcription; one Sonnet call, booked to the video."""
+    import reception
+    r = record_or_404(req.match_info['id'], full=False)
+    if not reception.is_youtube(r['url']):
+        return bad('Comments can be read only for a YouTube video.')
+    try:
+        out = await asyncio.to_thread(reception.check, r['url'], r['vkey'])
+    except Exception as e:
+        return bad(f'Could not read the comments: {e}', 502)
+    out = {**out, 'at': time.time()}
+    db.set_setting(f'reception:{r["id"]}', out)
+    return ok(out)
 
 
 # ── the transcript ────────────────────────────────────────────────────────────
@@ -2235,6 +2460,66 @@ async def open_url(req):
     return ok()
 
 
+_prompter_opened = 0.0
+import os as _os
+# The browsers the teleprompter may open in, best first, each with the publisher its signature must name.
+PROMPTER_BROWSERS = [(r'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe', 'O=Microsoft Corporation'),
+                     (r'C:\Program Files\Microsoft\Edge\Application\msedge.exe', 'O=Microsoft Corporation'),
+                     (r'C:\Program Files\Google\Chrome\Application\chrome.exe', 'O=Google LLC'),
+                     (r'C:\Program Files (x86)\Google\Chrome\Application\chrome.exe', 'O=Google LLC'),
+                     (_os.path.expandvars(r'%LOCALAPPDATA%\Google\Chrome\Application\chrome.exe'), 'O=Google LLC')]
+
+
+def _genuine_browser():
+    """The first installed browser whose signature is valid and names its real publisher. On this PC an unsigned
+    Chrome 145 sat in Edge's folders under Edge's name and in Chrome's x86 folder (2026-12-02): never start one."""
+    from pathlib import Path as P
+    found = [(p, org) for p, org in PROMPTER_BROWSERS if P(p).is_file()]
+    if not found:
+        return None, 'Neither Microsoft Edge nor Google Chrome is installed.'
+    script = '; '.join(f"$s = Get-AuthenticodeSignature '{p}'; \"$($s.Status)|$($s.SignerCertificate.Subject)\"" for p, _ in found)
+    out = subprocess.run(['powershell', '-NoProfile', '-Command', script], capture_output=True, text=True,
+                         creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0)).stdout.strip().splitlines()
+    for (p, org), line in zip(found, out):
+        status, _, signer = line.partition('|')
+        if status == 'Valid' and org in signer:
+            return p, ''
+        log.warning('prompter: %s is not a genuine browser (%s, %s) — skipped', p, status, signer or 'no signer')
+    return None, ('No genuine browser found: every msedge.exe / chrome.exe here is unsigned or signed by someone else. '
+                  'Install Microsoft Edge or Google Chrome from its own website.')
+
+
+@routes.post('/api/prompter/open')
+async def prompter_open(req):
+    """The teleprompter opens as an app window, where it was last left, in a genuine Edge or Chrome — never the
+    default browser: its voice following is the browser's speech recognition, and a Chromium without Google's speech
+    keys (Avast Secure Browser, the default here) offers the API but fails every request with "network" (BUG-2099).
+    Normal priority: the PM2 stack runs BelowNormal and a child inherits it."""
+    from urllib.parse import urlencode
+    b = await req.json()
+    edge, why = await asyncio.to_thread(_genuine_browser)
+    if not edge:
+        return bad(why)
+    global _prompter_opened
+    if time.time() - _prompter_opened < 8:   # a window that keeps reopening itself must not become a loop
+        return bad('The teleprompter is already opening.')
+    _prompter_opened = time.time()
+    url = f'http://127.0.0.1:8780/prompter?{urlencode({"base": b.get("base") or "", "item": b.get("item") or "", "n": b.get("n") or "", "edge": 1})}'
+    g = db.get_setting('prompterGeom') or {}
+    args = [edge, f'--app={url}']
+    if g.get('w') and g.get('h'):
+        args += [f'--window-position={int(g.get("x", 0))},{int(g.get("y", 0))}', f'--window-size={int(g["w"])},{int(g["h"])}']
+    subprocess.Popen(args, creationflags=0x20 | getattr(subprocess, 'DETACHED_PROCESS', 0))
+    return ok()
+
+
+@routes.put('/api/prompter/geom')
+async def prompter_geom(req):
+    b = await req.json()
+    db.set_setting('prompterGeom', {k: int(b[k]) for k in ('x', 'y', 'w', 'h') if isinstance(b.get(k), (int, float))})
+    return ok()
+
+
 @routes.post('/api/videos/{id}/plans/{pid}/references')
 @_rs_bad
 async def plan_references(req, rs):
@@ -2279,23 +2564,6 @@ async def reveal(req):
     return ok()
 
 
-@routes.get('/api/bot')
-async def bot_get(_):
-    return ok(bot.snapshot())
-
-
-@routes.put('/api/bot')
-async def bot_put(req):
-    body = await req.json()
-    token = (body.get('token') or '').strip() or (db.get_setting('botToken') or '')
-    uid = str(body.get('userId') or '').strip()
-    if not re.fullmatch(r'\d+:[\w-]{20,}', token):
-        return bad('That is not a bot token (it looks like 123456:ABC…, from @BotFather).')
-    if not uid.isdigit():
-        return bad('The user id is a number (ask @userinfobot).')
-    return ok(await bot.reconfigure(token, uid))
-
-
 def make_app():
     app = web.Application(client_max_size=500 * 1024 ** 2)
     app.add_routes(routes)
@@ -2316,16 +2584,9 @@ def make_app():
             log.info('removed %d unreferenced images', removed)
         core.listeners.append(relay.on_broadcast)
         app['worker'] = asyncio.create_task(core.worker())
-        app['bot'] = asyncio.create_task(bot.supervise())
         videos.backfill()
         app['videos'] = asyncio.create_task(videos.worker())
         app['transcribe'] = asyncio.create_task(shorts.transcribe_worker())
-        core.after_job = _after_job
-        # A desktop debunk cut off by a restart between its book and its draft goes on from where it stopped.
-        for j in db.list_jobs(50):
-            o = j.get('options') or {}
-            if j['status'] == 'done' and o.get('chaining') and (o.get('debunk') or {}).get('local') and j.get('book_id') and db.get_book(j['book_id']):
-                asyncio.ensure_future(_after_job(j, db.get_book(j['book_id'])['source']))
         shorts.resume_queue()
         import report_shorts
         asyncio.ensure_future(asyncio.to_thread(report_shorts.export_all))   # report shorts into their project folders
@@ -2336,7 +2597,6 @@ def make_app():
 
     async def on_stop(app):
         app['worker'].cancel()
-        app['bot'].cancel()
         app['videos'].cancel()
         app['transcribe'].cancel()
 
