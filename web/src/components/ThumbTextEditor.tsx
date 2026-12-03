@@ -103,7 +103,7 @@ export function ThumbTextEditor({ videoId, name, url, baseUrl, aspect, layer, te
   return (
     <div className="flex items-start gap-3">
       <div className="flex flex-col gap-1">
-        <canvas ref={host} className="rounded border border-slate-700" />
+        <div className="w-[642px] h-[642px] grid place-items-center"><canvas ref={host} className="rounded border border-slate-700" /></div>
         <span className="text-[10px] text-slate-500">Drag the words to move them · pull a corner to size them · the saved picture is {url ? 'replaced' : 'made'} at full size</span>
       </div>
       <div className="flex flex-col gap-1.5 w-[250px]">

@@ -165,13 +165,13 @@ export function ThumbStudio({ videoId, planId, title, inUse, onUse, onOwn }: {
       <div className="flex flex-col gap-2 min-h-0 items-center">
         {editing ? (
           <div className="flex flex-col gap-1.5 items-start">
-            {pair && <div className="flex rounded overflow-hidden border border-slate-700 text-[11px]">
+            <div className={`flex rounded overflow-hidden text-[11px] min-h-[26px] ${pair ? 'border border-slate-700' : ''}`}>{pair && <>
               {[cur, pair].filter((m): m is Made => !!m).map(m => (
                 <button key={m.name} disabled={!m.layers?.baseUrl} onClick={() => setEditName(m.name)}
                   className={`px-3 py-1 font-semibold disabled:opacity-40 ${editName === m.name ? 'bg-amber-500/25 text-amber-100' : 'text-slate-400 hover:text-slate-200'}`}>
                   {m.aspect === '16:9' ? 'Landscape — YouTube' : 'Vertical — cover'}</button>
               ))}
-            </div>}
+            </>}</div>
             <ThumbTextEditor key={editing.name} videoId={videoId} name={editing.name} url={editing.url} baseUrl={editing.layers!.baseUrl!}
               aspect={editing.aspect === '16:9' ? '16:9' : '9:16'} layer={editing.layers?.canvas ?? null} text={editing.layers?.text || text} title={title}
               onSaved={() => void loadMade()} />

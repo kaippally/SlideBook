@@ -2222,9 +2222,13 @@ async def record_virality_again(req):
         finally:
             paths._ctx.vkey = ''
     try:
-        return ok(await asyncio.to_thread(go))
+        out = await asyncio.to_thread(go)
     except Exception as e:
         return bad(f'Could not score it: {e}', 502)
+    for v in db.list_videos():
+        if core.video_key(v['url']) == r['vkey']:
+            await videos.publish(v['id'])
+    return ok(out)
 
 
 @routes.get('/api/records/{id}/reception')
