@@ -66,8 +66,13 @@ Inputs → output: each point's script → `report.voices[]` (url, dur, words, h
      the report point now. Otherwise it is **dropped and made again** from the corrected point. That is how a report
      correction reaches the voice.
    - The report's own language starts from the point's text. The other language is translated by Gemini (one call).
-   - A body over 85 words is condensed (one call), and a Malayalam script gets English words put back into English
-     letters (`_latinise`, once, `latin: 2`). Each result is kept with its `src`.
+   - **Ten-minute floor** (2026-12-02): every report short runs at least `MIN_VIDEO` = 600 s. `narration_words(plan,
+     lang)` = (600 + 10 − clip seconds − inserts) ÷ points, at `WORDS_PER_SEC` (English 2.4, Malayalam 1.4), clamped
+     75–1500. A body outside 80–125 % of that is rewritten to it by `_fit` (one call; when it grows, Gemini is handed
+     the transcript ±180 s around the point and told to add substance and showable named things, never invented quotes
+     or padding) and kept with `fit: <words>`, so it is not rewritten again for the same target. A hand-edited script
+     is never rewritten. A Malayalam script gets English words put back into English letters (`_latinise`, once,
+     `latin: 2`). Each result is kept with its `src`.
 3. **What is said** — `spoken(script)` + the studies line on the last point (`CLOSING`) + the closing line on the last
    point (`plug_line(lang)`: Settings → Closing line, else `PLUG`).
 4. **Pronunciation** — `tts.malayalam_spoken` / `english_spoken`: your Settings → Pronunciation table first, then the
@@ -79,8 +84,13 @@ Inputs → output: each point's script → `report.voices[]` (url, dur, words, h
 6. **Pictures on the card** — `card_pics(voice, report.addPics[iid])`: the pictures the operator picked in the Audio
    step (prompt → Gemini says what to search and at which word → Wikipedia lead picture + Wikimedia Commons, fetched
    into `media/pics`; `picture_search` / `picture_pick`), each placed when its `mention` word is spoken
-   (`place_pic`, `PIC_HOLD` s). Then the species the narration names (`species_pics`, cached in `wikiPics`) where
-   they do not clash. Never two at once. The card module's key includes every picture and its times.
+   (`place_pic`, `PIC_HOLD` = 3.5 s). Then everything showable the narration names — organisms, places, landmarks,
+   people, objects, events, up to one per `WORDS_PER_PIC` = 25 words (`species_pics`, Wikipedia lead picture at
+   `PIC_PX` = 1600 px, cached in `wikiPics`) — where they do not clash. Never two at once. The render draws each one
+   **full screen**: a tall picture (w/h ≤ 0.9) cropped to fill, a wide one whole across the middle over a blurred
+   fill of itself. The card module's key includes every picture and its times.
+   **Maps are on by default** (`map_on`): a point's map tour plays whenever its narration names a country, unless the
+   operator switched it off in the Audio step; `voices[].mapOn` records what the render used.
 7. Saved with `plug: PLUG_V` and `plugText` (the closing line used), re-reading the plan first so a title or thumbnail
    saved meanwhile is not lost.
 
@@ -109,9 +119,13 @@ exists when tracking is on.
    `media/modules` named by a fingerprint of its source and range.
 4. **Modules** — each point's clip part and card part is a `.mov` in `media/modules` named by
    `_fingerprint({key, graph, 'v': MODULE_V})`. An unchanged card is not rendered again.
-5. **The join** — every part → outro. The score goes under everything but the outro (unless
+5. **Point 0, the welcome** (2026-12-03, BUG-2121) — when the short has an approved, ticked camera take under itemId
+   `welcome` (`WELCOME`; script in `report.welcome`, recorded from the Audio step's *Point 0 — Welcome* row), it is the
+   first part, before the first clip, as a `take` module. Its file is in `fp` and in the render entry (`welcome`), so a
+   new welcome asks for a render again.
+6. **The join** — every part → outro. The score goes under everything but the outro (unless
    `musicUnderOutro`), ducked under the voice, at `musicGain` dB. The watermark goes over it all.
-6. **Saved** — new entry at the front of `plan.renders` (`url`, `length`, `hash: fp`, `modules`). Modules no render uses
+7. **Saved** — new entry at the front of `plan.renders` (`url`, `length`, `hash: fp`, `modules`). Modules no render uses
    any more are deleted. `export()` copies the video and its package into the report's project folder (gitignored there).
 
 ## 6. What triggers what — the change table
@@ -168,3 +182,21 @@ replacing it needs *Also replace scripts I edited by hand*.
 5. **Saving the plan from a long stage**: re-read the plan just before `save_plan` and merge (see the end of
    `_stage_voice`). A stage runs for minutes and the operator keeps working.
 6. **Do not** redraw thumbnails, re-translate, or call Gemini in a stage unless its cache said the input changed.
+
+## 9. Point previews (`previews.py`, BUG-2121)
+
+### 9.1 What a preview is
+
+**▶ Preview** on a point in the Audio step renders that point alone at 540x960 (`PREVIEW_W`, `PREVIEW_H`): its clips
+with subtitles, its card with the voice-over, its Wikipedia pictures and map, and the progress report when it is the
+last point. No outro, no music, no watermark, no welcome. It is outside the queue and never touches `plan.renders`.
+
+### 9.2 How it runs
+
+`previews.start` → a thread: `point_voice` + `point_pictures` (the same helpers `_stage_voice` uses, so the voice file
+is the one the render reuses), `score_voice` on the last point, `_stage_subs` and `_stage_framing` with `only=` that
+point's clip ranges (other clips keep their cache), then `render(..., preview={itemId, voice, score})` → returns the
+file in `media/previews`. Preview modules go to `media/modules/preview`, so the render's clean-up never deletes them;
+the clip cuts and Demucs output are shared with the real render. State: `report.previews[itemId]` =
+`{state: working|done|error, step, url, at, dur, error}`; a preview cut off by a restart reads as an error.
+Routes: `GET/POST /api/videos/{id}/plans/{pid}/previews`.

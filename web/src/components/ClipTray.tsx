@@ -4,7 +4,7 @@ import { attempt, notify } from './Dialog';
 
 // The clip collection: the report points ticked with Select, plus any vertical videos of your own inserted among
 // them, in the order they will play, along the bottom of the report. Drag a card to move it; the + between cards
-// inserts a video there. Render ML / Render EN make it all one video (through the thumbnail dialog).
+// inserts a video there. Draft ML / Draft EN make it all one draft — the wizard renders it (2026-12-03).
 
 interface Item { id: string; tag: string; headline: string; t: string; tEnd: string; speaker: string; image: string }
 interface Insert { id: string; name: string; dur: number; thumb: string }
@@ -104,10 +104,10 @@ export function ClipTray({ runId, order, onOrder, onRender }: {
       </div>
       <input ref={file} type="file" accept="video/*" className="hidden" onChange={e => { const f = e.target.files?.[0]; e.target.value = ''; if (f) void upload(f); }} />
       <div className="w-[150px] shrink-0 border-l border-slate-800 p-2 flex flex-col gap-1.5 justify-center">
-        <span className="text-[10px] text-center text-slate-500" title="Each part is rendered as its own chunk, then all are joined. Several points usually run past 3:00, so the result is a vertical video rather than a Short.">
+        <span className="text-[10px] text-center text-slate-500" title="Each part is rendered as its own chunk, then all are joined. Every video runs at least ten minutes; the teaser for Instagram and YouTube Shorts is cut from it.">
           {points} point{points === 1 ? '' : 's'}{order.length > points ? ` + ${order.length - points} video${order.length - points === 1 ? '' : 's'}` : ''} · drag to reorder</span>
-        <button disabled={!points} onClick={() => onRender('Malayalam')} className="px-2 py-1.5 rounded border border-fuchsia-500 text-[12px] font-semibold text-fuchsia-100 hover:bg-fuchsia-500/15 disabled:opacity-30">Render ML</button>
-        <button disabled={!points} onClick={() => onRender('English')} className="px-2 py-1.5 rounded border border-sky-500 text-[12px] font-semibold text-sky-100 hover:bg-sky-500/15 disabled:opacity-30">Render EN</button>
+        <button disabled={!points} onClick={() => onRender('Malayalam')} className="px-2 py-1.5 rounded border border-fuchsia-500 text-[12px] font-semibold text-fuchsia-100 hover:bg-fuchsia-500/15 disabled:opacity-30">Draft ML</button>
+        <button disabled={!points} onClick={() => onRender('English')} className="px-2 py-1.5 rounded border border-sky-500 text-[12px] font-semibold text-sky-100 hover:bg-sky-500/15 disabled:opacity-30">Draft EN</button>
         <button onClick={() => onOrder([])} className="text-[10px] text-slate-500 hover:text-slate-300">Clear</button>
       </div>
     </div>

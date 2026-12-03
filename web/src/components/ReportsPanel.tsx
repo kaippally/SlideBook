@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import { api } from '../lib/api';
+import { projectHit, projectTag } from '../lib/project';
 import { attempt, notify } from './Dialog';
 import type { JobSummary } from '../lib/types';
 
@@ -37,8 +38,8 @@ export function ReportsPanel({ selected, onSelect }: { selected: number | null; 
 
   const groups = useMemo(() => {
     const needle = q.trim().toLowerCase();
-    return records.map(rec => ({ rec, items: reports.filter(x => x.recordId === rec.id && (!needle || `${x.title} ${x.request} ${rec.title}`.toLowerCase().includes(needle))) }))
-      .filter(g => g.items.length || (!needle || g.rec.title.toLowerCase().includes(needle)));
+    return records.map(rec => ({ rec, items: reports.filter(x => x.recordId === rec.id && (!needle || projectHit(needle, rec.id) || `${x.title} ${x.request} ${rec.title}`.toLowerCase().includes(needle))) }))
+      .filter(g => g.items.length || (!needle || projectHit(needle, g.rec.id) || g.rec.title.toLowerCase().includes(needle)));
   }, [records, reports, q]);
 
   return (
@@ -59,7 +60,7 @@ export function ReportsPanel({ selected, onSelect }: { selected: number | null; 
       </div>
       <div className="px-2 py-1.5 border-b border-slate-800 flex items-center gap-1">
         <div className="relative flex-1 min-w-0">
-          <input value={q} onChange={e => setQ(e.target.value)} placeholder="Search reports" className="w-full bg-[#0d1117] border border-slate-700 rounded pl-2 pr-5 py-0.5 text-[11px] text-slate-200" />
+          <input value={q} onChange={e => setQ(e.target.value)} placeholder="Search reports or P#" className="w-full bg-[#0d1117] border border-slate-700 rounded pl-2 pr-5 py-0.5 text-[11px] text-slate-200" />
           {q && <button onClick={() => setQ('')} className="absolute right-1 top-0.5 text-[11px] text-slate-500 hover:text-white">✕</button>}
         </div>
         <span className="text-[10px] text-slate-500 tabular-nums">{reports.length}</span>
@@ -67,7 +68,7 @@ export function ReportsPanel({ selected, onSelect }: { selected: number | null; 
       <div className="flex-1 overflow-y-auto">
         {groups.map(({ rec, items }) => (
           <div key={rec.id}>
-            <div className="px-2 pt-2 pb-1 text-[10px] font-semibold uppercase tracking-wider text-slate-400 bg-[#0e1118] truncate" title={rec.title}>{rec.title || rec.url}</div>
+            <div className="px-2 pt-2 pb-1 text-[10px] font-semibold uppercase tracking-wider text-slate-400 bg-[#0e1118] truncate" title={rec.title}><span className="mr-1 font-mono text-amber-200">{projectTag(rec.id)}</span>{rec.title || rec.url}</div>
             {!items.length && <div className="px-3 py-1 text-[11px] text-slate-600">No reports yet</div>}
             {rec.lastJob && rec.lastJob.status !== 'done' && (
               <div className={`px-3 pb-1 text-[11px] truncate ${rec.lastJob.status === 'failed' ? 'text-rose-300/80' : 'text-amber-300/90'}`} title={rec.lastJob.error}>

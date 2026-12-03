@@ -110,6 +110,9 @@ def _background(nid, fn, *args):
         _busy.add(nid)
 
     def go():
+        import paths
+        # Every Gemini call on this thread is booked to the story (/api/cost summary, GAP-08).
+        paths._ctx.vkey = f'news:{nid}'
         try:
             fn(nid, *args)
         except Exception as e:
@@ -283,7 +286,7 @@ def _check(nid, lang):
               + f'Fact-check this story. Write every field in {write_in}; for Malayalam, write the way Kerala readers talk, '
                 'and keep English names and technical terms in English letters.')
     out = reasoning.run(NEWS_RULES, prompt, reasoning.ANALYSE_MODEL, schema=CHECK_SCHEMA, tools=('WebSearch', 'WebFetch'),
-                        timeout=1800)
+                        timeout=1800, book={'label': 'News fact-check', 'vkey': f'news:{nid}'})
     return save(nid, check=out['data'], checkedAt=time.time(), checkLang=lang or '', usage=out['usage'])
 
 
@@ -322,26 +325,19 @@ def _report(nid):
 # ── pictures (used by explainer.py) ───────────────────────────────────────────
 
 def _draw(prompt, photos=(), aspect='9:16'):
-    """One Gemini picture → its bytes (JPEG). `photos` are reference images sent before the prompt."""
+    """One Gemini picture → its bytes (JPEG). `photos` are reference images sent before the prompt. The call itself is
+    report_shorts._image_call, the one image call in the app (its retries and refusal handling)."""
     from google.genai import types
     from PIL import Image
+    import report_shorts
     parts = [types.Part.from_bytes(data=p.read_bytes(), mime_type='image/jpeg') for p in photos]
-    client = analysis.gemini_client()   # held: a client dropped mid-call is closed under the request
-    err = 'no picture came back'
-    for _ in range(2):
-        try:
-            r = client.models.generate_content(
-                model=shorts.IMAGE_MODEL, contents=[*parts, prompt],
-                config=types.GenerateContentConfig(response_modalities=['IMAGE'], image_config=types.ImageConfig(aspect_ratio=aspect)))
-            got = r.candidates[0].content.parts if r.candidates and r.candidates[0].content else None
-            data = next((x.inline_data.data for x in got or [] if x.inline_data and x.inline_data.data), None)
-            if data:
-                buf = io.BytesIO()
-                Image.open(io.BytesIO(data)).convert('RGB').save(buf, 'JPEG', quality=92)
-                return buf.getvalue()
-        except Exception as e:
-            err = str(e)
-    raise NewsError(f'Gemini drew no picture: {err[:200]}')
+    try:
+        data = report_shorts._image_call([*parts, prompt], aspect)
+    except report_shorts.ReportShortError as e:
+        raise NewsError(str(e))
+    buf = io.BytesIO()
+    Image.open(io.BytesIO(data)).convert('RGB').save(buf, 'JPEG', quality=92)
+    return buf.getvalue()
 
 
 def _with_logo(data):

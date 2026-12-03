@@ -4,10 +4,6 @@ import { BooksPanel } from './components/BooksPanel';
 import { SlideCanvas } from './components/SlideCanvas';
 import { AudioOutPicker } from './components/AudioOutPicker';
 import { SlidesPanel } from './components/SlidesPanel';
-import { ReportView, ReportsPanel } from './components/ReportsPanel';
-import { ShortDefaultsPanel, type ShortLang } from './components/ShortDefaultsPanel';
-import { ThumbDialog, type MakeRequest } from './components/ThumbDialog';
-import { ClipTray } from './components/ClipTray';
 import { getUiSetting, setUiSetting } from './lib/uiSettings';
 import { ClipPanel } from './components/ClipPanel';
 import { Inspector, type InspectorActions, type VideoActions } from './components/Inspector';
@@ -15,7 +11,6 @@ import type { StageObject } from './components/SlideCanvas';
 import { resolveVideo, videoStyle, type VideoObjectStyle } from './lib/videoObject';
 import { SettingsDialog, type Settings } from './components/SettingsDialog';
 import { useSoundFx } from './lib/soundfx';
-import { BotDialog, botNeedsSetup, useBotStatus } from './components/BotDialog';
 import { Dialog, NoticeHost, askConfirm, attempt, notify } from './components/Dialog';
 import { api, control, subscribe, useBook, useBooks, useServerState } from './lib/api';
 import { fmtTime, resolveBookPage } from './lib/bookModel';
@@ -31,12 +26,9 @@ const CLIP_PREFIX = 'slidebook-pages:';
 
 import { openWindow } from './lib/windows';
 
-/** A finished short plays in the Videos window: waiting there if the window opens now, sent live if it is open. */
-function previewShort(url: string) {
-  setUiSetting('videos:play', url);
-  void api('/api/videos/play', { method: 'POST', json: { url } }).catch(() => {});
-  openWindow('/videos', 'SlideBook Videos', 1400, 900);
-}
+/** The single window's other tabs (2026-12-03): the book editor is its Slides tab, and its Videos button goes back to
+    the Video tab of the same window. */
+const toVideos = () => window.dispatchEvent(new CustomEvent('sb-tab', { detail: 'video' }));
 
 export function App() {
   const srv = useServerState();
@@ -53,51 +45,8 @@ export function App() {
   const live = !!book && srv.live?.bookId === book.id;
   const [slideState, setSlideState] = useState<SlideState>('hold');
   const [stageSel, setStageSel] = useState<StageObject>('slide');
-  const [leftTab, setLeftTab] = useState<'books' | 'slides' | 'reports'>(() => {
-    const t = getUiSetting('leftTab');
-    return t === 'books' || t === 'reports' ? t : 'slides';
-  });
+  const [leftTab, setLeftTab] = useState<'books' | 'slides'>(() => (getUiSetting('leftTab') === 'books' ? 'books' : 'slides'));
   useEffect(() => { setUiSetting('leftTab', leftTab); }, [leftTab]);
-  const [reportId, setReportId] = useState<number | null>(null);
-  const [reportItem, setReportItem] = useState<string | null>(null);
-  const [reportLang, setReportLang] = useState<ShortLang>('English');
-  const [makeReq, setMakeReq] = useState<MakeRequest | null>(null);
-  // Report points ticked with Select, in play order: the clip collection along the bottom of the report.
-  const [collect, setCollect] = useState<string[]>([]);
-  const setCollection = (ids: string[]) => {
-    setCollect(ids);
-    document.querySelectorAll('iframe').forEach(f => f.contentWindow?.postMessage({ type: 'slidebook-report-select', items: ids }, '*'));
-    // Saved on every change (reorder, remove, clear) so nothing is lost before the render is done.
-    if (reportId) void api(`/api/runs/${reportId}/selection`, { method: 'PUT', json: { items: ids } }).catch(() => {});
-  };
-  useEffect(() => { setCollect([]); }, [reportId]);
-  // The server clears a collection once its short has rendered.
-  useEffect(() => subscribe(msg => {
-    if (msg.type === 'reportSelection' && msg.runId === reportId) {
-      setCollect(msg.items ?? []);
-      document.querySelectorAll('iframe').forEach(f => f.contentWindow?.postMessage({ type: 'slidebook-report-select', items: msg.items ?? [] }, '*'));
-    }
-  }), [reportId]);
-  useEffect(() => {
-    setReportItem(null);
-    if (reportId) void api<{ usage?: { language?: string } }>(`/api/runs/${reportId}`)
-      .then(r => setReportLang(r.usage?.language === 'Malayalam' ? 'Malayalam' : 'English')).catch(() => {});
-  }, [reportId]);
-  // The report page (an iframe) says which point was clicked, and asks for a finished short to be previewed.
-  useEffect(() => {
-    const onMsg = (e: MessageEvent) => {
-      if (e.data?.type === 'slidebook-report-item') {
-        setReportItem(String(e.data.itemId));
-        if (e.data.lang === 'English' || e.data.lang === 'Malayalam') setReportLang(e.data.lang);
-      }
-      if (e.data?.type === 'slidebook-preview-short') previewShort(String(e.data.url));
-      if (e.data?.type === 'slidebook-report-selection' && Array.isArray(e.data.items)) setCollect(e.data.items.map(String));
-      if (e.data?.type === 'slidebook-make-short' && (e.data.lang === 'English' || e.data.lang === 'Malayalam'))
-        setMakeReq({ runId: Number(e.data.runId), itemId: String(e.data.itemId), lang: e.data.lang, force: !!e.data.force });
-    };
-    window.addEventListener('message', onMsg);
-    return () => window.removeEventListener('message', onMsg);
-  }, []);
   const [sfxLib] = useSoundFx();
   const [rangeDraft, setRangeDraft] = useState<{ first: number; t0: number; t1: number } | null>(null);
   const [cue, setCue] = useState<{ t: number; n: number } | null>(null);
@@ -125,11 +74,6 @@ export function App() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settings, setSettings] = useState<Settings | null>(null);
   const [confirmDel, setConfirmDel] = useState<string[] | null>(null);
-  const botStatus = useBotStatus();
-  const [botOpen, setBotOpen] = useState(false);
-  const [botDismissed, setBotDismissed] = useState('');
-  const botKey = botStatus ? `${botStatus.studiomate}|${botStatus.own}|${botStatus.ownError}` : '';
-  useEffect(() => { if (botNeedsSetup(botStatus) && botKey !== botDismissed && !settingsOpen) setBotOpen(true); }, [botStatus, botKey, botDismissed, settingsOpen]);
 
   useEffect(() => { api<Settings>('/api/settings').then(s => { setSettings(s); if (!s.hasGeminiKey) setSettingsOpen(true); }).catch(() => {}); }, []);
   useEffect(() => { setStageSel('slide'); }, [viewId]);
@@ -404,19 +348,17 @@ export function App() {
   return (
     <div className="app-body h-full flex flex-col">
       <div className="flex-1 min-h-0 flex">
-        <div className={`${leftTab === 'reports' ? 'w-[25vw] min-w-[300px]' : 'w-[300px]'} shrink-0 min-h-0 flex flex-col border-r border-slate-800`}>
+        <div className="w-[300px] shrink-0 min-h-0 flex flex-col border-r border-slate-800">
           <div className="flex border-b border-slate-800 bg-[#0b0d10]">
-            {(['books', 'slides', 'reports'] as const).map(t => (
+            {(['books', 'slides'] as const).map(t => (
               <button key={t} onClick={() => setLeftTab(t)} disabled={t === 'slides' && !book}
                 className={`flex-1 py-1.5 text-[11px] font-semibold uppercase tracking-wide disabled:opacity-30 ${leftTab === t ? 'text-white border-b-2 border-sky-500' : 'text-slate-500 hover:text-slate-300'}`}>
-                {t === 'books' ? 'Book' : t === 'slides' ? 'Slides' : 'Analytics'}
+                {t === 'books' ? 'Book' : 'Slides'}
               </button>
             ))}
           </div>
           <div className="flex-1 min-h-0">
-            {leftTab === 'reports'
-              ? <ReportsPanel selected={reportId} onSelect={setReportId} />
-              : leftTab === 'slides' && book
+            {leftTab === 'slides' && book
               ? <SlidesPanel book={book} rangeDraft={rangeDraft} view={page} live={live ? srv.live!.page : null} onGoto={goto}
                   onSegment={n => { setCanvasMode('play'); void control('goto', book.id, n, { replay: true }); }}
                   onJoin={(p, t) => actions.onPageCard(p, { t })} onHide={p => patchPage(p.id, { hidden: !p.hidden }, true)}
@@ -463,13 +405,6 @@ export function App() {
           </div>
         </div>
         <div className="relative flex-1 min-w-0 min-h-0 flex flex-col bg-[#08090c]">
-          {leftTab === 'reports' && (reportId
-            ? <div className="absolute inset-0 z-40 flex flex-col bg-[#08090c]">
-                <div className="relative flex-1 min-h-0"><ReportView runId={reportId} /></div>
-                {collect.length > 0 && <ClipTray runId={reportId} order={collect} onOrder={setCollection}
-                  onRender={lang => setMakeReq({ runId: reportId, itemId: collect.join('+'), lang, force: false })} />}
-              </div>
-            : <div className="absolute inset-0 z-40 grid place-items-center bg-[#08090c] text-[12px] text-slate-500">Pick a report on the left, or write a new one.</div>)}
           <div className="flex items-center gap-2 px-3 py-1.5 border-b border-slate-800 text-[12px]">
             {project != null && <span className="shrink-0 px-1.5 rounded bg-slate-800 text-[11px] font-mono text-amber-200" title="Project number: the video's record, shared by its book, its reports and its shorts">P{project}</span>}
             <span className="font-semibold text-slate-100 truncate">{book?.title ?? 'No book open'}</span>
@@ -478,7 +413,7 @@ export function App() {
               {srv.live && !live && <span className="text-[11px] text-emerald-300">On air: {books.find(b => b.id === srv.live!.bookId)?.title ?? '…'} p{srv.live.page}</span>}
               {srv.live && <button onClick={() => void control('unair')} className="px-2 py-0.5 rounded border border-slate-700 text-[11px] text-slate-300 hover:border-slate-500">Take off air</button>}
               <AudioOutPicker />
-              <button onClick={() => openWindow('/videos', 'SlideBook Videos', 1400, 900)} className="px-2 py-0.5 rounded border border-slate-700 text-[11px] text-slate-300 hover:border-slate-500" title="Videos sent by Telegram, their one-click debunk, and every short">Videos</button>
+              <button onClick={toVideos} className="px-2 py-0.5 rounded border border-slate-700 text-[11px] text-slate-300 hover:border-slate-500" title="Back to the video this book came from">Videos</button>
               <button onClick={openVideo} className="px-2 py-0.5 rounded border border-slate-700 text-[11px] text-slate-300 hover:border-slate-500" title="The cards and the transcript in a separate window — click to go to a card or play a moment on the canvas">Navigator</button>
               <button onClick={() => openWindow('/output', 'SlideBook Output', 960, 560)} className="px-2 py-0.5 rounded border border-slate-700 text-[11px] text-slate-300 hover:border-slate-500" title="Preview what OBS shows">Output</button>
               <button onClick={() => openWindow('/help', 'SlideBook Help', 900, 900)} className="px-2 py-0.5 rounded border border-slate-700 text-[11px] text-slate-300 hover:border-slate-500" title="Help — the same guide the Telegram app shows">? Help</button>
@@ -510,18 +445,10 @@ export function App() {
               onCue={t => void api('/api/cue', { method: 'POST', json: { bookId: book.id, t } })} />
           )}
         </div>
-        {leftTab === 'reports'
-          ? <div className="w-[360px] shrink-0 border-l border-slate-800 min-h-0"><ShortDefaultsPanel runId={reportId} itemId={reportItem} lang={reportLang} onLang={setReportLang} onPreview={previewShort}
-              locked={collect.length > 0} onMake={(itemId, lang, force) => reportId && setMakeReq({ runId: reportId, itemId, lang, force })} /></div>
-          : <Inspector book={book} page={page} state={slideState} onState={setSlideState} a={actions} hasVideo={hasVideo}
-              stage={book?.source?.video && canvasMode === 'edit' ? stageSel : 'slide'} va={videoActions} fetching={fetching === book?.id} />}
+        <Inspector book={book} page={page} state={slideState} onState={setSlideState} a={actions} hasVideo={hasVideo}
+              stage={book?.source?.video && canvasMode === 'edit' ? stageSel : 'slide'} va={videoActions} fetching={fetching === book?.id} />
       </div>
-      {makeReq && <ThumbDialog req={makeReq} onClose={() => setMakeReq(null)}
-        onStarted={() => {
-          document.querySelectorAll('iframe').forEach(f => f.contentWindow?.postMessage({ type: 'slidebook-report-refresh' }, '*'));
-        }} />}
-      {settingsOpen && <SettingsDialog onClose={() => setSettingsOpen(false)} onSaved={setSettings} bot={botStatus} onBot={() => setBotOpen(true)} />}
-      {botOpen && <BotDialog status={botStatus} onClose={() => { setBotOpen(false); setBotDismissed(botKey); }} />}
+      {settingsOpen && <SettingsDialog onClose={() => setSettingsOpen(false)} onSaved={setSettings} />}
       {confirmDel && book && (
         <Dialog title={`Delete ${confirmDel.length} page${confirmDel.length > 1 ? 's' : ''}?`} danger acceptLabel="Delete"
           onClose={() => setConfirmDel(null)} onAccept={() => { void doDelete(confirmDel); setConfirmDel(null); }}>

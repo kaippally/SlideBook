@@ -203,8 +203,10 @@ SHORTS_JS = '''<script>
     } catch (e) { box.textContent = '⚠ ' + e.message; h.textContent = was; }
     h.disabled = false;
   }));
-  const label = { waiting: 'Queued…', voice: 'Voice-over…', subtitles: 'Subtitles…', framing: 'Finding the speaker…', rendering: 'Rendering…', pictures: 'Working…', ready: 'Queued…', done: '▶ Preview', failed: 'Failed — retry' };
-  const name = { English: 'English short', Malayalam: 'മലയാളം short' };
+  const label = { waiting: 'Queued…', voice: 'Voice-over…', subtitles: 'Subtitles…', framing: 'Finding the speaker…', rendering: 'Rendering…', pictures: 'Working…', ready: 'Queued…', done: '▶ Preview', failed: 'Failed — retry', draft: 'draft — open it in the wizard' };
+  const name = { English: 'English', Malayalam: 'മലയാളം' };
+  // A draft is not a render in progress: it waits for the wizard, which is where it opens (2026-12-03).
+  const still = s => ['done', 'failed', 'draft'].includes(s);
   let timer = 0;
   const paint = list => {
     const by = Object.fromEntries(list.map(x => [x.itemId + '|' + x.lang, x]));
@@ -214,12 +216,12 @@ SHORTS_JS = '''<script>
       b.dataset.url = s && s.url || '';
       b.dataset.state = s ? s.state : '';
       b.dataset.vid = s ? s.videoId : ''; b.dataset.pid = s ? s.planId : '';
-      const busy = s && !['done', 'failed'].includes(s.state);
-      b.className = 'mks' + (!s ? '' : s.state === 'done' ? ' done' : s.state === 'failed' ? ' failed' : ' busy');
+      const busy = s && !still(s.state);
+      b.className = 'mks' + (!s ? '' : s.state === 'done' ? ' done' : s.state === 'failed' ? ' failed' : s.state === 'draft' ? '' : ' busy');
       b.textContent = busy && Date.now() - (+b.dataset.armed || 0) < 3000 ? `${n}: click again to abort`
-        : s && label[s.state] ? `${n}: ${label[s.state]}${busy ? ' ■' : ''}` : `Make ${n}`;
-      b.title = busy ? 'Click twice to abort this short' : s && s.error || '';
-      if (s && !['done', 'failed'].includes(s.state)) active = true;
+        : s && label[s.state] ? `${n}: ${label[s.state]}${busy ? ' ■' : ''}` : `Draft ${n}`;
+      b.title = busy ? 'Click twice to abort this render' : s && s.error || '';
+      if (busy) active = true;
     }
     btns.forEach(b => { b.disabled = order.length > 0; });
     // A point already used in a short (on its own or in a combined one) says so, so it is not used again by
@@ -290,6 +292,7 @@ SHORTS_JS = '''<script>
     pick(it, it.dataset.item, b ? b.dataset.lang : null);
     if (!b || b.disabled) return;
     if (b.dataset.state === 'done' && b.dataset.url) { parent.postMessage({ type: 'slidebook-preview-short', url: b.dataset.url }, '*'); return; }
+    if (b.dataset.state === 'draft') { parent.postMessage({ type: 'slidebook-open-draft', videoId: +b.dataset.vid, planId: +b.dataset.pid }, '*'); return; }
     if (b.dataset.state && b.dataset.state !== 'failed') {
       // Abort is two clicks within 3 s, so a stray click on a busy button never throws a render away.
       if (Date.now() - (+b.dataset.armed || 0) < 3000) {
@@ -303,7 +306,7 @@ SHORTS_JS = '''<script>
       }
       return;
     }
-    // The app asks for the thumbnail first, then queues the short and tells this page to refresh.
+    // The app drafts it (no voice, no thumbnail, no render — the wizard does those) and tells this page to refresh.
     parent.postMessage({ type: 'slidebook-make-short', runId: run, itemId: b.dataset.item, lang: b.dataset.lang, force: b.dataset.state === 'failed' }, '*');
   });
   window.addEventListener('message', e => { if (e.data && e.data.type === 'slidebook-report-refresh') load(); });
@@ -335,8 +338,8 @@ def render(rep, url='', video_id=None, made_at=None, screen=False, tally=None, l
                (f'<span class="who">{_e(it["speaker"])}</span>' if it.get('speaker') else '') + when(it)
         img = f'<img class="frame" src="{_e(it["image"])}" alt="">' if it.get('image') else ''
         btn = (f'<div class="mkrow"><label class="mksel"><input type="checkbox" data-item="{key}"> Select</label>'
-               f'<button class="mks" data-item="{key}" data-lang="English">Make English short</button>'
-               f'<button class="mks" data-item="{key}" data-lang="Malayalam">Make മലയാളം short</button>'
+               f'<button class="mks" data-item="{key}" data-lang="English">Draft English</button>'
+               f'<button class="mks" data-item="{key}" data-lang="Malayalam">Draft മലയാളം</button>'
                f'<button class="hear" data-item="{key}" title="Read this point alone with the AI voice — one narration, nothing rendered">🎙 Hear this point</button>'
                f'<button class="edit" data-item="{key}" title="Reword this point here; the voice reads the new words next time">✎ Edit text</button></div>'
                f'<div class="heard" data-item="{key}"></div>') if screen and run_id and it.get('t') else ''
@@ -356,7 +359,7 @@ def render(rep, url='', video_id=None, made_at=None, screen=False, tally=None, l
     brand = (f'<div class="brand">{f"<img src=\"{logo}\" alt=\"Kaipps Cafe\">" if logo else ""}'
              f'<div><b>Authored by {_e(AUTHOR)}</b><span>© {year} {_e(OWNER)}. All rights reserved.</span></div></div>'
              f'<p class="disclaimer">{_e(DISCLAIMER)}</p>')
-    return f'''<!doctype html><html data-lang="{_e(language or 'Malayalam')}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>{_e(rep.get("title"))}</title>
+    return f'''<!doctype html><html data-lang="{_e(language or 'Malayalam')}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>{_e(rep.get("title"))}{_e(" · " + source) if source else ""}</title>
 {'<base target="_blank">' if screen else ''}<style>{faces}{CSS}</style></head><body class="{'screen' if screen else ''}">
 {brand}<h1>{_e(rep.get("title"))}</h1>{f'<p class="sub">{_e(rep["subtitle"])}</p>' if rep.get('subtitle') else ''}
 <div class="src">{f'<b>{_e(source)}</b> · ' if source else ''}{f'<a href="{_e(url)}">{_e(url)}</a> · ' if url else ''}{_e(stamp)}</div>

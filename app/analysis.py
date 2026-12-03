@@ -71,7 +71,8 @@ _PURPOSE = {'_translate': 'Translate the script', '_condense': 'Shorten the scri
             'synthesize': 'Voice-over (speech)', 'speak': 'Voice-over (speech)', 'gemini_transcribe': 'Transcribe the clip',
             'make_thumb': 'Thumbnail picture', 'draft_thumb': 'Thumbnail prompt', 'package_titles': 'Titles',
             'package_description': 'Description', 'find': 'Find shorts', 'pictures': 'Pictures for the short',
-            'analyse_transcript': 'Fact-check a range', 'summarise': 'Summary'}
+            'analyse_transcript': 'Fact-check a range', 'summarise': 'Summary',
+            'score': 'Virality score'}
 
 
 def _caller():
@@ -83,7 +84,7 @@ def _caller():
         ctx['vid'], ctx['pid'] = key
     for f in inspect.stack()[2:18]:
         mod = Path(f.filename).stem
-        if mod not in ('report_shorts', 'shorts', 'tts', 'videos', 'analysis', 'core'):
+        if mod not in ('report_shorts', 'shorts', 'tts', 'videos', 'analysis', 'core', 'virality'):
             continue
         if not label and f.function not in ('_ask', '_logged', 'call', 'gemini_client'):
             label = _PURPOSE.get(f.function, f.function.strip('_').replace('_', ' '))

@@ -228,7 +228,8 @@ def _write_board(nid, note=''):
               + (f'\n\nThe operator\'s notes: {plan["notes"]}' if plan.get('notes') else '')
               + (f'\n\nThe operator rejected this earlier storyboard; write a clearly better one. Their note: {note}\n'
                  + json.dumps(it.get('board'), ensure_ascii=False) if note and it.get('board') else ''))
-    out = reasoning.run(VIDEO_RULES, prompt, reasoning.ASK_MODEL, schema=BOARD_SCHEMA, timeout=1200)
+    out = reasoning.run(VIDEO_RULES, prompt, reasoning.ASK_MODEL, schema=BOARD_SCHEMA, timeout=1200,
+                        book={'label': 'Explainer storyboard', 'vkey': f'news:{nid}'})
     board = out['data']
     for s in board['scenes']:
         if s['kind'] not in kinds:
@@ -392,17 +393,16 @@ def _make_thumb(nid, note=''):
         f'The video is titled "{it["title"]}"' + (f' and its verdict is {_verdict(it)}' if plan['kind'] == 'factcheck' else '') + '. '
         + (f'{len(pics)} pictures from the video are attached; use them for the people, setting and colours. ' if pics else '')
         + f'Image style: {IMAGE_STYLES[plan["imageStyle"]]}. Write ONE prompt (English, 90-150 words): the idea in one sentence, then a '
-          'bold composition with one simple visual metaphor readable at a glance, dramatic lighting and strong contrast. It must render '
-          f'a short bold title in {plan["lang"]}: EXACTLY "{title}", character for character, large and readable on a phone. Keep the '
-          'top-right corner plain (a logo goes there). No other text, logos or watermarks. '
+          'bold composition with one simple visual metaphor readable at a glance, dramatic lighting and strong contrast, with clear space '
+          'in the upper third for a title that is added later. Keep the top-right corner plain (a logo goes there). No text, letters, '
+          'logos or watermarks at all. '
         + (f'The operator rejected the last thumbnail (its prompt: "{it.get("thumbPrompt") or ""}"). Their direction, which wins over '
            f'everything above except the plain top-right corner: {note} ' if note else '')
         + 'Respond ONLY with JSON {"prompt":"..."}.', 0.6, images=[p.read_bytes() for p in pics])
     prompt = ' '.join(str(raw.get('prompt') or '').split())
     if not prompt:
         raise ExplainerError('Gemini wrote no thumbnail prompt.')
-    prompt += rs.exact_title_line(title)
-    url = news._store(news._with_logo(news._draw(prompt, pics, aspect=aspect)))
+    url = news._store(news._with_logo(rs.lettered(news._draw(prompt + rs.NO_TEXT_LINE, pics, aspect=aspect), title, aspect, f'news{nid}')))
     news.save(nid, thumb=url, thumbPrompt=prompt, thumbTitle=title)
 
 

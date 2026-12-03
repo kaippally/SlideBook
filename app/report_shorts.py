@@ -21,6 +21,7 @@ import db
 import facetrack
 import privacy
 import report_html
+import scenes
 import shorts
 import tts
 import videos
@@ -327,17 +328,29 @@ def _point_context(run_id, iid):
     return '\n'.join(f'{analysis.ms_to_timecode(float(l["t"]) * 1000)} {l["text"]}' for l in near)[:12000]
 
 
-def _fit_words(run_id, iid, body, language, words):
+def _fit_words(run_id, iid, body, language, words, others=()):
     # Gemini asked to lengthen writes about two thirds of the words asked for (S52: 146–178 of 239), so a short
     # text goes round again, from the longer version, until it is close.
     for _ in range(3):
-        body = _fit_once(run_id, iid, body, language, words)
+        body = _fit_once(run_id, iid, body, language, words, others)
         if len(body.split()) >= 0.9 * words:
             break
     return body
 
 
-def _fit_once(run_id, iid, body, language, words):
+def others_of(r, iid):
+    """The other points of the short as their scripts stand, for a point being rewritten to see what is already said."""
+    lang = r.get('lang') or r.get('language')
+    out = []
+    for y in r.get('itemIds') or [r['itemId']]:
+        if y != iid:
+            sc = script(r['runId'], y, lang)
+            if sc.get('body'):
+                out.append(f"{sc.get('heading') or ''}: {sc['body']}")
+    return out
+
+
+def _fit_once(run_id, iid, body, language, words, others=()):
     n = len(body.split())
     if n > words:
         task = (f'Shorten this analysis to about {words} words in {language}, keeping its verdict, its key facts and its tone')
@@ -353,7 +366,12 @@ def _fit_once(run_id, iid, body, language, words):
                       f'letters, never respelled in Malayalam script and never followed by their meaning in brackets. The narrator talks about a video, '
                       f'never a record or a transcript: never say what was not found or unclear — if the video does not say it, say '
                       f'"the video does not say" or leave it out. Respond ONLY with JSON {{"text":"..."}}.\n\n{body}'
-                      + (f'\n\nTRANSCRIPT AROUND THE POINT (for facts only, never quoted as a transcript):\n{ctx}' if ctx else ''), 0.3)
+                      + (f'\n\nTRANSCRIPT AROUND THE POINT (for facts only, never quoted as a transcript):\n{ctx}' if ctx else '')
+                      # Each point was padded on its own, so every one restated the whole thesis with the same openings and
+                      # insults (P36 S61, BUG-2115): the rest of the short is shown so this point says only its own thing.
+                      + ('\n\nTHE OTHER POINTS OF THIS SHORT, already narrated before or after this one. Do NOT repeat their '
+                         'arguments, examples, studies, opening phrases or put-downs; say only what is particular to this point, '
+                         'and open differently from all of them:\n' + '\n'.join(f'- {o[:600]}' for o in others) if others else ''), 0.3)
     return ' '.join(str(raw.get('text') or '').split()) or body
 
 
@@ -379,7 +397,7 @@ def narrate(text, lang, opts):
     return {**v, 'words': tts.regroup(v['words'], shown, counts)}
 
 
-def voice(run_id, iid, opts=None, lang=None, closing=False, plug=False, words=None):
+def voice(run_id, iid, opts=None, lang=None, closing=False, plug=False, words=None, others=()):
     """The point's voice-over in one language (made once per text/voice/pace). The point is first rewritten to about
     `words` words (narration_words: the length the ten-minute floor needs), and that text is kept as the point's script
     so the card shows exactly what is read. `closing`: the short's last
@@ -390,7 +408,7 @@ def voice(run_id, iid, opts=None, lang=None, closing=False, plug=False, words=No
     words = words or MIN_POINT_WORDS
     if not sc.get('edited') and not (0.9 * words <= len(sc['body'].split()) <= 1.5 * words):
         run = report_item(run_id, iid)[0]
-        sc = {**sc, 'body': _fit_words(run_id, iid, sc['body'], sc['lang'], words), 'edited': False, 'fit': words}
+        sc = {**sc, 'body': _fit_words(run_id, iid, sc['body'], sc['lang'], words, others), 'edited': False, 'fit': words}
         sc.pop('latin', None)
         _save(run_id, run, iid, sc['lang'], sc)
     if sc['lang'] == 'Malayalam' and sc.get('latin') != 2:
@@ -683,6 +701,25 @@ def ids_of(key):
     return [x for x in sequence_of(key) if not is_insert(x)]
 
 
+SAME_MOMENT = 10.0
+
+
+def distinct_moments(run_id, seq):
+    """The sequence without a point whose moment in the video is within SAME_MOMENT seconds of an earlier one: a report's
+    summary section ("Top 5") restates points from the sections above it, and a short that took both played the same
+    clip twice (P36 S61, BUG-2115)."""
+    out, seen = [], []
+    for x in seq:
+        if not is_insert(x):
+            t = _secs(report_item(run_id, x)[2].get('t'))
+            if t is not None and any(abs(t - s) < SAME_MOMENT for s in seen):
+                continue
+            if t is not None:
+                seen.append(t)
+        out.append(x)
+    return out
+
+
 # ── inserted videos: a vertical clip of the operator's own, placed anywhere among the points ──
 
 INSERTS = SHORT_ASSETS / 'inserts'
@@ -753,8 +790,8 @@ def make(run_id, iid, force=False, lang=None, clips=None, book=None):
     unless `force`; one taken out of the queue before it rendered goes back to draft. `clips` ({itemId: [[t0, t1]…]})
     gives each point its clips as they are, no cut chosen by Gemini; `book` marks a short laid out by a slide book
     (from_book), which plays exactly those clips in that order."""
-    seq = sequence_of(iid)
-    ids = ids_of(iid)
+    seq = distinct_moments(run_id, sequence_of(iid))
+    ids = [x for x in seq if not is_insert(x)]
     if not ids:
         raise ReportShortError('Pick at least one point of the report: an inserted video cannot be a short on its own.')
     missing = [x for x in seq if is_insert(x) and not insert(x)]
@@ -1621,23 +1658,8 @@ def teaser_youtube_status(vid, pid):
 
 PIC_HOLD = 3.5
 PIC_PX = 1600
-WORDS_PER_PIC = 25
 WIKI_UA = 'SlideBook/0.1 (studio tool; local)'
 WIKI_RETRY = 7 * 86400
-
-
-def _species_in(text):
-    most = max(4, len(text.split()) // WORDS_PER_PIC)
-    raw = shorts._ask('List everything this narration names that a viewer could be SHOWN a picture of: a plant, animal or other organism, '
-                      'a city, region, river, mountain or landmark (not a country), a public or historical figure, a scientist, an object, '
-                      'an artefact, a building, a food, a scripture, a historical event, a scientific idea that has an illustration. Not '
-                      'the speaker being debunked. For each give "mention": the FIRST word of the mention exactly as it is written in the '
-                      'text (copy it unchanged, in whatever script, with any ending it carries), and "wiki": the English Wikipedia article '
-                      'title for it ("Peanut", "Chili pepper", "Varanasi", "Charles Darwin", "Rosetta Stone", "Indus Valley Civilisation"). '
-                      f'At most {most}, in the order mentioned, each thing once. Respond ONLY with JSON {{"species":[{{"mention":"...","wiki":"..."}}]}} — '
-                      '{"species":[]} when there is none.\n\n' + text, 0.1)
-    items = raw.get('species') if isinstance(raw, dict) else raw
-    return [x for x in items or [] if isinstance(x, dict) and x.get('mention') and x.get('wiki')][:most]
 
 
 def _norm_word(w):
@@ -1716,34 +1738,6 @@ def _pic_ratio(path):
         return im.width / max(1, im.height)
 
 
-def species_pics(vo):
-    """[{url, title, mention, from, to}] for one card's voice-over: every organism named, shown PIC_HOLD seconds from
-    the moment it is said (on the card's clock, LEAD included), never two at once."""
-    text = ' '.join(x for x in (vo.get('heading'), vo.get('body')) if x)
-    if not text.strip() or not vo.get('words'):
-        return []
-    try:
-        found = _species_in(text)
-    except Exception as e:
-        log.info('species lookup failed: %s', e)
-        return []
-    out, last = [], -1.0
-    for sp in found:
-        at = mention_time(vo['words'], sp['mention'])
-        if at is None or at < last:
-            continue
-        pic = wiki_picture(sp['wiki'])
-        if not pic:
-            continue
-        a = round(at + LEAD, 3)
-        b = round(min(a + PIC_HOLD, float(vo.get('dur') or 0) + LEAD), 3)
-        if b - a < 0.8:
-            continue
-        out.append({'url': pic['url'], 'title': pic['title'], 'mention': sp['mention'], 'from': a, 'to': b})
-        last = b
-    return out
-
-
 def place_pic(vo, mention):
     """(from, to) on the card's clock for a picture shown when `mention` is said, or None when the word is not spoken."""
     at = mention_time(vo.get('words') or [], mention)
@@ -1799,27 +1793,6 @@ def card_map(vo):
     return {'url': f'/media/maps/{f.name}', 'from': round(a + LEAD, 3), 'to': round(b + LEAD, 3), 'countries': [n for _, n, _ in stops]}
 
 
-def card_pics(vo, asked, species=True):
-    """Every picture on one card: the ones the operator asked for in the Audio step (`asked`, they win a clash), then
-    the species the narration names. Never two at once, in the order they are said."""
-    mine = []
-    for x in asked:
-        t = place_pic(vo, x.get('mention') or '')
-        if t and shorts.pic_path(x.get('url') or ''):
-            mine.append({'url': x['url'], 'title': x.get('title') or '', 'mention': x['mention'], 'from': t[0], 'to': t[1], 'asked': True})
-    out = sorted(mine, key=lambda q: q['from'])
-    for sp in (species_pics(vo) if species else []):
-        if all(sp['to'] <= q['from'] or sp['from'] >= q['to'] for q in out):
-            out.append(sp)
-    out.sort(key=lambda q: q['from'])
-    keep, last = [], -1.0
-    for q in out:
-        if q['from'] >= last:
-            keep.append(q)
-            last = q['to']
-    return keep
-
-
 # ── the queue stages ──────────────────────────────────────────────────────────
 
 def _stage_voice(v, pid, progress):
@@ -1828,6 +1801,9 @@ def _stage_voice(v, pid, progress):
     ids = r.get('itemIds') or [r['itemId']]
     progress('Looking up the studies it quotes')
     refs = references(v['id'], pid)
+    # The scene plan first (BUG-2117): its intensity sets each point's tone before the voices are made.
+    progress('Planning the visuals of each scene')
+    scenes.plan(v['id'], pid)
     p = shorts.get_plan(db.get_video(v['id']), pid)
     r = p['report']
     # The progress report, when it is on and the video has a book, carries the closing line instead of the last point.
@@ -1841,7 +1817,9 @@ def _stage_voice(v, pid, progress):
     if srows:
         progress('Writing the progress report')
         sv = score_voice(r, srows, {**defaults(), **(r.get('opts') or {})})
-    progress('Finding Wikipedia pictures of what it names')
+    # The voices may have rewritten the scripts to length: the plan follows the text as it is read, then every visual is found.
+    scenes.resolve_all(v['id'], pid, progress)
+    r = shorts.get_plan(db.get_video(v['id']), pid)['report']
     for x, vo in zip(ids, voices):
         point_pictures(r, x, vo)
     # Re-read before saving: this stage runs for minutes, and a series title, a package or a thumbnail saved meanwhile
@@ -1856,15 +1834,13 @@ def point_voice(r, x, refs, srows, words):
     ids = r.get('itemIds') or [r['itemId']]
     last = x == ids[-1]
     return voice(r['runId'], x, voice_opts(r, x), r.get('lang') or r.get('language'), closing=bool(refs) and last,
-                 plug=last and not srows, words=words)
+                 plug=last and not srows, words=words, others=others_of(r, x))
 
 
 def point_pictures(r, x, vo):
-    """The Wikipedia pictures and the map tour on one point's card, written onto its voice-over."""
-    # A point whose pictures were prefilled keeps exactly its list, unless its text changed since (BUG-2108).
-    auto = (r.get('picsAuto') or {}).get(x)
-    vo['pics'] = card_pics(vo, (r.get('addPics') or {}).get(x) or [],
-                           species=not auto or auto != _pics_key(r['runId'], x, r.get('lang') or r.get('language')))
+    """The pictures, the study or chart clip and the map tour on one point's card, written onto its voice-over: the
+    pictures picked by hand, then the scene plan's visual (BUG-2117)."""
+    vo['pics'], vo['clips'] = scenes.attach(scenes.scene_of(r, x), vo, (r.get('addPics') or {}).get(x) or [])
     vo['mapOn'] = map_on(r, x)
     vo['map'] = card_map(vo) if vo['mapOn'] else None   # the Audio step's Show map (BUG-2090)
     return vo
@@ -1872,8 +1848,9 @@ def point_pictures(r, x, vo):
 
 def voice_opts(r, iid):
     """The settings one point is voiced with — the ONE place both the render and the Audio step's Sample get them, so a
-    sampled file is the file the render reuses: today's Settings, then the point's own tone if the operator chose one."""
-    tone = (r.get('tones') or {}).get(iid)
+    sampled file is the file the render reuses: today's Settings, then the point's own tone if the operator chose one,
+    else the tone the scene plan gave it from its intensity (BUG-2115)."""
+    tone = (r.get('tones') or {}).get(iid) or (r.get('autoTones') or {}).get(iid)
     # "Keep this video's voice settings" (GAP-19): the settings it was made with win over a later change in Settings.
     base = {**defaults(), **(r.get('opts') or {})} if r.get('keepSettings') else {**(r.get('opts') or {}), **defaults()}
     return {**base, **({'tone': tone} if tone else {})}
@@ -2552,7 +2529,7 @@ def characters_save(image=None, note_url=None, note=None, remove=None):
 
 def host_state():
     """The host's pictures and description for the thumbnail step (Nishad, 2026-12-02, BUG-2106): saved once for every
-    video. Every picture ever uploaded is kept for reuse (`photos`, BUG-2121); `photo` is the one in use."""
+    video. Every picture ever uploaded is kept for reuse (`photos`, BUG-2123); `photo` is the one in use."""
     h = db.get_setting(HOST_KEY) or {}
     photos = [u for u in dict.fromkeys([*(h.get('photos') or []), h.get('photo') or '']) if _media_ok(u)]
     photo = h.get('photo') or ''
@@ -3654,8 +3631,11 @@ def render(v, pid, progress, preview=None):
         mp = voices[gi].get('map') if voices[gi] else None
         mp_f = _media(mp['url']) if mp else None
         mp = mp if mp_f and mp_f.exists() else None
+        # The scene plan's study paper cut or chart (BUG-2117): a full-frame clip with its own alpha, over the text.
+        clips = [x for x in (voices[gi].get('clips') or []) if _media(x['url']) and _media(x['url']).exists() and x['to'] > x['from']]
         if mp:
             pics = [x for x in pics if x['to'] <= mp['from'] or x['from'] >= mp['to']]
+            clips = [x for x in clips if x['to'] <= mp['from'] or x['from'] >= mp['to']]
         pic_in, pic_g, cur = [], [], 'c0'
         for j, x in enumerate(pics):
             d = x['to'] - x['from']
@@ -3673,8 +3653,15 @@ def render(v, pid, progress, preview=None):
                          f'setpts=PTS-STARTPTS+{x["from"]:.3f}/TB[p{j}]')
             pic_g.append(f'[{cur}][p{j}]overlay=x=0:y=0:eof_action=pass:format=auto[c{j + 1}]')
             cur = f'c{j + 1}'
+        for j, x in enumerate(clips):
+            k, d = 2 + len(pics) + j, x['to'] - x['from']
+            pic_in += ['-i', str(_media(x['url']))]
+            pic_g.append(f'[{k}:v]scale={W}:{H},trim=duration={d:.3f},format=rgba,fade=t=in:st=0:d=0.3:alpha=1,'
+                         f'fade=t=out:st={max(0.0, d - 0.4):.3f}:d=0.4:alpha=1,setpts=PTS-STARTPTS+{x["from"]:.3f}/TB[q{j}]')
+            pic_g.append(f'[{cur}][q{j}]overlay=x=0:y=0:eof_action=pass:format=auto[d{j}]')
+            cur = f'd{j}'
         if mp:
-            k = 2 + len(pics)
+            k = 2 + len(pics) + len(clips)
             pic_in += ['-i', str(mp_f)]
             mscale = f'scale={W}:-2,' if preview else ''
             pic_g.append(f'[{k}:v]{mscale}format=rgba,fade=t=in:st=0:d=0.25:alpha=1,setpts=PTS-STARTPTS+{mp["from"]:.3f}/TB[mp]')
@@ -3686,6 +3673,7 @@ def render(v, pid, progress, preview=None):
                  f'[1:a]{norm},adelay={int(LEAD * 1000)}:all=1,apad=whole_dur={card:.3f},atrim=duration={card:.3f}[ac]')
         parts_of.append(module('card', {'src': _stat(src), 'still': at, 'voice': _stat(voice_fs[gi]), 'ass': ass(f'card{gi}.ass'),
                                         'pics': [[_stat(shorts.pic_path(x['url'])), x['from'], x['to']] for x in pics],
+                                        'clips': [[_stat(_media(x['url'])), x['from'], x['to']] for x in clips],
                                         'map': [_stat(mp_f), mp['from']] if mp else None},
                                ['-loop', '1', '-framerate', '30', '-t', f'{card:.3f}', '-i', str(still), '-i', str(voice_fs[gi]), *pic_in], graph,
                                before=lambda at=at, still=still: paths_run([*ff, '-ss', f'{at:.3f}', '-i', str(src), '-frames:v', '1', str(still)],
@@ -4398,7 +4386,7 @@ def _project(vid):
                 files |= set(THUMBS.glob(f'{url(u).stem}.*'))
         files |= {url((r.get('teaser') or {}).get('url'))}
         for vo in r.get('voices') or []:
-            files |= {url(vo.get('url'))} | {url(x.get('url')) for x in vo.get('pics') or []}
+            files |= {url(vo.get('url'))} | {url(x.get('url')) for x in [*(vo.get('pics') or []), *(vo.get('clips') or [])]}
         for rr in p.get('renders') or []:
             files |= {url(rr.get('url')), url(rr.get('tg'))} | {MODULES / m for m in rr.get('modules') or [] if isinstance(m, str)}
         files |= {url(im.get('url')) for im in p.get('images') or []}
@@ -4587,7 +4575,9 @@ def audio_state(vid, pid):
                     'voiceBody': vo.get('body') or '',
                     # The countries the text names (the map toggle shows only then), and whether the map is on (BUG-2090).
                     'countries': [c['name'] for c in _countries_in(' '.join(x for x in (sc.get('heading'), sc.get('body')) if x))],
-                    'map': map_on(r, iid)})
+                    'map': map_on(r, iid),
+                    # What the scene plan shows on this point and the tone it rated (BUG-2117, BUG-2115).
+                    'scene': scenes.brief(r, iid), 'autoTone': (r.get('autoTones') or {}).get(iid) or ''})
     w = r.get('welcome') or {}
     return {'lang': lang, 'runId': r['runId'], 'points': out, 'settings': settings_diff(r), 'tones': list(tts.TONES),
             # Point 0: the welcome the operator records on camera, played before the first clip; its teleprompter text.
@@ -4625,7 +4615,7 @@ def sample_voice(vid, pid, iid):
     last = iid == ids[-1]
     refs = references(vid, pid) if last else []
     vo = voice(r['runId'], iid, voice_opts(r, iid), r.get('lang') or r.get('language'), closing=bool(refs), plug=last,
-               words=narration_words(p, r.get('lang') or r.get('language')))
+               words=narration_words(p, r.get('lang') or r.get('language')), others=others_of(r, iid))
     # The card's words and their times too, so the Audio step's preview can light them as the sample plays (BUG-2071).
     tag = (report_item(r['runId'], iid)[2].get('tag') or '').strip()
     # The map tour too when the point's map is on, so the preview plays it in time with the voice (BUG-2091). Its
@@ -4832,48 +4822,30 @@ def picture_pick(vid, pid, iid, url, title, mention):
     return audio_state(vid, pid)
 
 
-def pictures_auto(vid, pid):
-    """The Audio step opens with each point's pictures already chosen (Nishad, 2026-12-02, BUG-2108): what the script
-    names that can be shown (species_in), each one's Wikipedia lead picture, at the word that names it. Once per
-    point (`picsAuto`), so a picture the operator removes stays removed; he changes them from there."""
-    p = shorts.get_plan(db.get_video(vid), pid)
-    r = p['report']
-    lang = r.get('lang') or r.get('language')
-    for iid in r.get('itemIds') or [r['itemId']]:
-        if iid in (r.get('picsAuto') or {}):
-            continue
-        text = spoken(script(r['runId'], iid, lang))
-        try:
-            found = _species_in(text)
-        except shorts.ShortError as e:
-            log.info('pictures prefill skipped for %s: %s', iid, e)
-            continue
-        add = []
-        for sp in found:
-            pic = wiki_picture(sp['wiki'])
-            if pic and all(x['url'] != pic['url'] for x in add):
-                add.append({'url': pic['url'], 'title': pic['title'][:120], 'mention': ' '.join(sp['mention'].split()[:1])})
-        # Re-read: the operator may have picked or removed a picture while Wikipedia was being asked.
-        r = shorts.get_plan(db.get_video(vid), pid)['report']
-        have = (r.get('addPics') or {}).get(iid) or []
-        urls = {x['url'] for x in have}
-        shorts.save_plan(vid, pid, report={**r, 'addPics': {**(r.get('addPics') or {}), iid: have + [x for x in add if x['url'] not in urls]},
-                                           'picsAuto': {**(r.get('picsAuto') or {}), iid: _pics_key(r['runId'], iid, lang)}})
+def scene_plan(vid, pid, force=False):
+    """The Audio step opens on the scene plan (BUG-2117): one Gemini call over the whole script says what each scene shows,
+    in place of the point-by-point noun picker that illustrated "in front of the camera" with a camera (BUG-2108).
+    `force` plans again from scratch, the tones too."""
+    scenes.plan(vid, pid, force=force)
     return audio_state(vid, pid)
 
 
-def _src_text(text):
-    return hashlib.sha1(' '.join(str(text).split()).encode('utf-8')).hexdigest()[:16]
+def scene_edit(vid, pid, iid, kind=None, query=None):
+    """The Audio step's change to one scene's visual: its kind and what to look for; found again at once."""
+    p = scenes.edit(vid, pid, iid, kind, query)
+    s = next(x for x in p['scenes'] if x['itemId'] == iid)
+    if s['kind'] in scenes.VISUAL:
+        r = shorts.get_plan(db.get_video(vid), pid)['report']
+        sc = script(r['runId'], iid, r.get('lang') or r.get('language'))
+        scenes.resolve(s, ' '.join(x for x in (sc.get('heading'), sc.get('body')) if x))
+        shorts.patch_report(vid, pid, scenes=p)
+    return audio_state(vid, pid)
 
 
-def _pics_key(run_id, iid, lang):
-    """What a point's prefilled pictures were chosen for: the report point it comes from, or the text by hand when the
-    script was edited. Not the narration as voiced — the voice stage lengthens and latinises it, and a key on that text
-    made every render ask Gemini for the pictures again (GAP-14)."""
-    sc = script(run_id, iid, lang)
-    if sc.get('edited'):
-        return 'e:' + _src_text(spoken(sc))
-    return sc.get('src') or _src_hash(report_item(run_id, iid)[2])
+def scenes_find(vid, pid):
+    """Every visual of the plan found now (the render does it too), so the Audio step can show them before rendering."""
+    scenes.resolve_all(vid, pid)
+    return audio_state(vid, pid)
 
 
 def picture_remove(vid, pid, iid, url):
@@ -4969,7 +4941,7 @@ def preflight(vid, pid, keep_settings=None):
     was = {**DEFAULTS, **(r.get('opts') or {})}
     voice_changed = any(now.get(k) != was.get(k) for k in ('voice', 'voiceMl', 'pace', 'tone'))
     points, said = [], 0
-    calls = {'Translate the script': 0, 'fit once': 0, 'latin ask': 0, 'species in': 0, 'transcribe part': 0}
+    calls = {'Translate the script': 0, 'fit once': 0, 'latin ask': 0, 'transcribe part': 0}
     tts_chars = 0
     for k, iid in enumerate(ids):
         sc = script(r['runId'], iid, lang)
@@ -4981,13 +4953,12 @@ def preflight(vid, pid, keep_settings=None):
         vo = voices[k] if k < len(voices) else {}
         text_same = bool(vo) and vo.get('body') == body and vo.get('heading') == (sc.get('heading') or '')
         revoice = fit or translate or latin or not vo.get('url') or not text_same or voice_changed
-        pics = (r.get('picsAuto') or {}).get(iid) != _pics_key(r['runId'], iid, lang) and revoice
+        pics = scenes.scene_of(r, iid) is None   # the scene plan is made again for this point's text
         target = words if fit else n
         said += target / rate + LEAD + TAIL
         calls['Translate the script'] += translate
         calls['fit once'] += 2 if fit else 0      # measured: it usually goes round twice to reach the length
         calls['latin ask'] += latin
-        calls['species in'] += pics
         tts_chars += round(target * 6.5) if revoice else 0
         points.append({'itemId': iid, 'translate': translate, 'lengthen': fit, 'latinise': latin, 'voice': revoice, 'pictures': pics,
                        'words': target})

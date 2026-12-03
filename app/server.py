@@ -1269,10 +1269,25 @@ async def plan_pictures_search(req, rs):
     return ok(await asyncio.to_thread(rs.picture_search, int(req.match_info['id']), int(req.match_info['pid']), str(body.get('itemId') or ''), body.get('prompt')))
 
 
-@routes.post('/api/videos/{id}/plans/{pid}/audio/pictures/auto')
+@routes.post('/api/videos/{id}/plans/{pid}/audio/scenes')
 @_rs_bad
-async def plan_pictures_auto(req, rs):
-    return ok(await asyncio.to_thread(rs.pictures_auto, int(req.match_info['id']), int(req.match_info['pid'])))
+async def plan_scenes(req, rs):
+    body = await req.json() if req.can_read_body else {}
+    return ok(await asyncio.to_thread(rs.scene_plan, int(req.match_info['id']), int(req.match_info['pid']), bool(body.get('force'))))
+
+
+@routes.put('/api/videos/{id}/plans/{pid}/audio/scenes')
+@_rs_bad
+async def plan_scene_edit(req, rs):
+    body = await req.json()
+    return ok(await asyncio.to_thread(rs.scene_edit, int(req.match_info['id']), int(req.match_info['pid']), str(body.get('itemId') or ''),
+                                      body.get('kind'), body.get('query')))
+
+
+@routes.post('/api/videos/{id}/plans/{pid}/audio/scenes/find')
+@_rs_bad
+async def plan_scenes_find(req, rs):
+    return ok(await asyncio.to_thread(rs.scenes_find, int(req.match_info['id']), int(req.match_info['pid'])))
 
 
 @routes.post('/api/videos/{id}/plans/{pid}/audio/pictures')
@@ -2022,14 +2037,14 @@ def video_or_404(req):
 
 @routes.get('/api/ai-estimates')
 async def ai_estimates(_):
-    """The likely cost of one press of each AI action (BUG-2122): the mean of its recent calls, a fallback until it ran."""
+    """The likely cost of one press of each AI action (BUG-2124): the mean of its recent calls, a fallback until it ran."""
     return ok(await asyncio.to_thread(db.ai_estimates, tts.provider()))
 
 
 @routes.get('/api/videos/{id}/cost')
 async def video_cost(req):
     """What this video actually cost, by purpose — thumbnails, previews, voice samples, renders, searches, Claude runs
-    (BUG-2122). `pid` adds how much of it was this one draft's render stages."""
+    (BUG-2124). `pid` adds how much of it was this one draft's render stages."""
     v = video_or_404(req)
     pid = int(req.query['pid']) if req.query.get('pid', '').isdigit() else None
     return ok(await asyncio.to_thread(db.cost_breakdown, core.video_key(v['url']), pid))

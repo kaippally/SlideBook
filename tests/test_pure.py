@@ -11,7 +11,7 @@ sys.argv = ['test']
 class SourceTag(unittest.TestCase):
     def test_platform_ids(self):
         import core
-        self.assertEqual(core.source_tag('https://www.facebook.com/reel/1124345660578699', 22), 'FB 1124345660578699 · #22')
+        self.assertEqual(core.source_tag('https://www.facebook.com/reel/1124345660578699', 22), 'FB 1124345660578699 · P22')
         self.assertEqual(core.source_tag('https://www.facebook.com/share/r/1Fezf6ihze/'), 'FB 1Fezf6ihze')
         self.assertEqual(core.source_tag('https://youtu.be/dQw4w9WgXcQ?si=abc'), 'YT dQw4w9WgXcQ')
         self.assertEqual(core.source_tag('https://www.instagram.com/reel/C1a2b3D4/'), 'IG C1a2b3D4')
@@ -172,11 +172,9 @@ class ShortTag(unittest.TestCase):
     def test_short_tag_carries_record_and_short_number(self):
         import report_shorts as rs
         self.assertEqual(rs.short_tag({'url': 'https://www.facebook.com/reel/1124345660578699'}, {'recordId': 22, 'sid': 19}),
-                         'FB 1124345660578699 · #22 · S19')
+                         'FB 1124345660578699 · P22 · S19')
 
 
-if __name__ == '__main__':
-    unittest.main()
 
 
 class IdeaRanges(unittest.TestCase):
@@ -193,12 +191,106 @@ class IdeaRanges(unittest.TestCase):
         self.assertEqual(report_shorts._line_at(lines, 21.0), 2)
 
 
-class TakeAlign(unittest.TestCase):
-    def test_script_spelling_wins_where_the_take_matches(self):
+class TakeEdit(unittest.TestCase):
+    def test_islands_bridge_breaths_and_drop_clicks(self):
+        import numpy as np
         import takes
-        heard = takes._timed_words([{'t': 0, 'd': 2, 'text': 'Satvic fud is a lab'}, {'t': 2, 'd': 2, 'text': 'um not here'}])
-        words = [w for _, _, w in takes.align(heard, 'Satvik food is a lab test')]
-        self.assertEqual(words[:5], ['Satvik', 'food', 'is', 'a', 'lab'])   # misheard words take the script's spelling
-        self.assertIn('um', words)                                         # an ad-lib stays as it was said
-        self.assertEqual(takes.align(heard, ''), heard)                    # no script: the take as heard
-        self.assertEqual(len(takes._groups(takes.align(heard, 'Satvik food is a lab test'))[0]), 4)
+        env = np.full(400, -70.0)                  # 4 s of room
+        env[50:150] = -20                          # 0.5–1.5 s speech
+        env[170:250] = -20                         # a 0.2 s breath later: the same phrase
+        env[300:305] = -20                         # a 50 ms click
+        self.assertEqual(takes.islands(env), [(0.5, 2.5)])
+
+    def test_sentences_heading_first(self):
+        import takes
+        self.assertEqual(takes.sentences('Head line\nOne. Two?\nThree'), ['Head line', 'One.', 'Two?', 'Three'])
+
+    SCRIPT = ['ഇതിന്റെ വേര് Bhagavad Gita 17 തരംതിരിവാണ്, പിന്നീട് yoga guna theory ആക്കി.',
+              'എന്തിന് 40, എന്തിന് സ്ത്രീകൾ മാത്രം എന്ന് video-യിൽ പറയുന്നില്ല.',
+              'ഒരു ഭക്ഷണം satvik ആണോ എന്ന് പറയാൻ.']
+
+    def test_last_reading_of_the_same_words_stays(self):
+        import takes
+        rows = [('ഇതിന്റെ പേര് Bhagavad Gita 17', [1], 'script'),      # misheard word; restarted at "Bhagavad Gita": trimmed
+                ('um', [], 'filler'),
+                ('Bhagavad Gita 17 തരംതിരിവാണ്', [1], 'script'),
+                ('പിന്നീട് yoga guna theory ആക്കി', [1], 'script'),        # the rest of the line after a pause: stays
+                ('എന്തിന് 40', [2], 'script'), ('എന്തിന് സ്ത്രീകൾ മാത്രം', [2], 'script'),
+                ('എന്തിന് 40', [2], 'script'),                            # whole line again: both earlier phrases go
+                ('എന്തിന് സ്ത്രീകൾ മാത്രം എന്ന് video-യിൽ പറയുന്നില്ല', [2], 'script'),
+                ('ഒരു ഭക്ഷണം ഒരു ഭക്ഷണം satvik ആണോ', [3], 'script'),      # doubled in one breath: second reading
+                ('ഒരു ഭക്ഷണം satvik ആണോ എന്ന് പറയാൻ', [3], 'script')]
+        spans = [(k * 3.0, k * 3.0 + 2.0) for k in range(len(rows))]
+        j = {'clips': [{'clip': k + 1, 'text': t, 'sentences': s, 'kind': kind} for k, (t, s, kind) in enumerate(rows)]}
+        clips, ai = takes.parse_review(j, spans, self.SCRIPT)
+        self.assertEqual([c['id'] for c in clips if c['keep']], [1, 3, 4, 7, 8, 10])
+        self.assertEqual(clips[0]['w1'], 2)
+        self.assertEqual(clips[8]['w0'], 2)
+        self.assertEqual(clips[6]['reason'], 'last of 2 attempts')
+        self.assertEqual([w for _, _, w in takes.edit_words(takes.segments(clips, 40.0)[:1])], ['ഇതിന്റെ', 'വേര്'])   # script spelling
+        self.assertFalse(takes.verdict(clips, self.SCRIPT, ai)['retake'])
+
+    def test_shared_case_ending_is_not_a_repeat(self):
+        import takes
+        sents = ['വവ്വാലുകളുടെയും പക്ഷികളുടെ കാഷ്ടവും കാണും, ദിവസവും വാഴയില തിളപ്പിച്ച് കുടിച്ചാൽ']
+        j = {'clips': [{'clip': 1, 'text': 'വവ്വാലുകളുടെയും പക്ഷികളുടെയും കാഷ്ടങ്ങളും കാണും.', 'sentences': [1], 'kind': 'script'}]}
+        clips, _ = takes.parse_review(j, [(0.0, 3.0)], sents)
+        self.assertTrue(clips[0]['keep'])
+        self.assertIsNone(clips[0].get('w0'))
+
+    def test_verdict_names_what_the_edit_cannot_hide(self):
+        import takes
+        j = {'clips': [{'clip': 1, 'text': 'ഒരു ഭക്ഷണം satvik ആണോ എന്ന് പറയാൻ', 'sentences': [3], 'kind': 'script'}]}
+        clips, ai = takes.parse_review(j, [(0.0, 2.0)], self.SCRIPT)
+        v = takes.verdict(clips, self.SCRIPT, ai)
+        self.assertEqual(v['missing'], [1, 2])
+        self.assertTrue(v['lines'][0].startswith('not read in full: '))
+        self.assertEqual([(a, b) for a, b, _ in takes.segments(clips, 3.0)], [(0.0, 2.18)])   # padded inside the take
+
+
+class MalayalamSuffixes(unittest.TestCase):
+    """BUG-2107: Tokyo-വിൽ is written Tokyo-യിൽ; Nicotine-ന് is shown as written and said Nicotine-ഇന് (നിക്കോട്ടിനിന്)."""
+    def test_written_glide(self):
+        import tts
+        self.assertEqual(tts.ml_suffix_written('Tokyo-വിൽ'), 'Tokyo-യിൽ')
+        self.assertEqual(tts.ml_suffix_written('Germany-വിൽ'), 'Germany-യിൽ')
+        self.assertEqual(tts.ml_suffix_written('"Moscow-വിലെ,'), '"Moscow-യിലെ,')
+        self.assertEqual(tts.ml_suffix_written('Peru-വിൽ'), 'Peru-വിൽ')
+        self.assertEqual(tts.ml_suffix_written('Europe-വിൽ'), 'Europe-വിൽ')
+
+    def test_spoken_n(self):
+        import tts
+        self.assertEqual(tts.ml_suffix_spoken('Nicotine-ന്'), 'Nicotine-ഇന്')
+        self.assertEqual(tts.ml_suffix_spoken('Morphine-ന്റെ'), 'Morphine-ഇന്റെ')
+        self.assertEqual(tts.ml_suffix_spoken('Tokyo-ന്'), 'Tokyo-ന്')
+        said, shown, _ = tts.malayalam_spoken('Tokyo-വിൽ Nicotine-ന് വില.')
+        self.assertEqual(shown[:2], ['Tokyo-യിൽ', 'Nicotine-ന്'])
+        self.assertTrue(said.startswith('Tokyo-യിൽ Nicotine-ഇന്'))
+
+
+class ReportLanguage(unittest.TestCase):
+    """One report, in the video's own language (Nishad, 2026-12-03): never an automatic English + Malayalam pair."""
+    def test_follows_the_video(self):
+        import core
+        self.assertEqual(core.report_language({'lang': 'ml'}), 'Malayalam')
+        self.assertEqual(core.report_language({'lang': 'en'}), 'English')
+        self.assertEqual(core.report_language({'lang': ''}), 'English')
+
+
+class TeaserCard(unittest.TestCase):
+    """The teaser's end card points to the full video, in the short's language, on two lines plus the handle."""
+    def test_malayalam_card(self):
+        import report_shorts as rs
+        ass = rs.teaser_card('Malayalam', 1080, 1920, 170.0)
+        line = ass[-1]
+        self.assertTrue(line.startswith('Dialogue: 0,0:02:50.00,'))
+        self.assertIn('മുഴുവൻ വീഡിയോ\\NYouTube-ൽ കാണൂ', line)
+        self.assertIn('{\\rB}@kaippscafe', line)
+
+    def test_under_three_minutes(self):
+        import report_shorts as rs
+        self.assertLess(rs.TEASER_MAX + rs.TEASER_END, 180)
+
+
+if __name__ == '__main__':
+    unittest.main()

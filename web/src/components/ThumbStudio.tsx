@@ -225,7 +225,7 @@ export function ThumbStudio({ videoId, planId, title, inUse, onUse, onOwn }: {
               <textarea value={hostDesc} onChange={e => setHostDesc(e.target.value)} onBlur={() => { if (host && hostDesc !== host.description) void saveHost({ description: hostDesc }); }}
                 rows={2} className={`w-full bg-[#0d1117] border border-slate-700 rounded px-2 py-1 text-[12px] text-slate-200 ${hostOn ? '' : 'opacity-50'}`}
                 placeholder="e.g. a bald man in his fifties with a grey beard and black glasses, pointing at the claim with a sceptical smile" />
-              {/* Every host picture ever uploaded stays here for reuse (BUG-2121): click one to use it. */}
+              {/* Every host picture ever uploaded stays here for reuse (BUG-2123): click one to use it. */}
               <RefStrip photos={host?.photos ?? []} inUse={host?.photo ?? ''} busy={!!busy} onPick={u => void saveHost({ pick: u })} onRemove={u => void saveHost({ remove: u })} />
             </div>
           </div>

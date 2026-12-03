@@ -17,7 +17,6 @@ log = logging.getLogger('slidebook')
 
 clients = set()
 listeners = []  # callables(msg) — relay.py hears job updates through this
-after_job = None  # async (job, source) once a book is made — the desktop one-click debunk goes on from there (BUG-2058)
 
 
 async def broadcast(msg):
@@ -514,10 +513,17 @@ class Stages:
     skipped over and the percentage simply jumps. Weights are rough shares of the usual run time."""
 
     PLANS = {
-        'link': [('read', 'Reading the link', 2), ('download', 'Downloading the video', 8), ('transcribe', 'Transcribing', 45),
-                 ('analyse', 'Claude is analysing', 40), ('book', 'Making the slide book', 5)],
+        'analyse': [('read', 'Reading the link', 3), ('download', 'Downloading the video', 15), ('transcribe', 'Transcribing', 72),
+                    ('virality', 'Scoring the virality', 10)],
+        'link-debunk': [('read', 'Reading the link', 2), ('download', 'Downloading the video', 6), ('transcribe', 'Transcribing', 30),
+                        ('virality', 'Scoring the virality', 4), ('analyse', 'Claude is fact-checking', 30),
+                        ('report', 'Claude is writing the report', 25), ('pick', 'Picking the points', 3)],
+        'link-book': [('read', 'Reading the link', 2), ('download', 'Downloading the video', 8), ('transcribe', 'Transcribing', 45),
+                      ('virality', 'Scoring the virality', 5), ('analyse', 'Claude is analysing', 35), ('book', 'Making the slide book', 5)],
+        'debunk': [('analyse', 'Claude is fact-checking', 50), ('report', 'Claude is writing the report', 45), ('pick', 'Picking the points', 5)],
+        'book': [('analyse', 'Claude is analysing', 90), ('book', 'Making the slide book', 10)],
         'transcribe': [('read', 'Reading the link', 5), ('download', 'Downloading the video', 15), ('transcribe', 'Transcribing', 80)],
-        'reanalyse': [('analyse', 'Claude is analysing', 90), ('book', 'Making the slide book', 10)],
+        'reanalyse': [('analyse', 'Claude is analysing', 100)],
     }
 
     def __init__(self, progress, plan):
@@ -563,7 +569,7 @@ def source_tag(url, rec_id=None):
     """The short name of the video being debunked, printed on everything made from it — the report header, the
     short's card, the upload title, every chat caption — so nobody has to ask which video is meant (BUG-2009):
     'YT dQw4w9WgXcQ', 'FB 1124345660578699', 'IG C1a2b3', else 'host/last-path-part'; with the record number appended
-    ('· #22') when known."""
+    ('· P22', the project number) when known."""
     import re
     from urllib.parse import urlparse
     u = str(url or '')
@@ -582,7 +588,7 @@ def source_tag(url, rec_id=None):
             tag = f'IG {m.group(1)}' if m else f'IG {parts[-1] if parts else host}'
         else:
             tag = f'{host}/{parts[-1]}' if parts else host or u[:40]
-    return f'{tag} · #{int(rec_id)}' if rec_id else tag
+    return f'{tag} · P{int(rec_id)}' if rec_id else tag
 
 
 def _stance_line(stance):
@@ -607,7 +613,8 @@ def _claude_cards(rec, brief_text, language, examine, base=None, max_claims=25, 
 
 
 def _reanalyse_job(opts, crit, progress):
-    """A fresh Claude pass over a saved record — no download, no transcription."""
+    """A fresh Claude pass over a saved record — no download, no transcription. It makes an analysis run only; a slide
+    book is made from it when the operator asks (GAP-26)."""
     stages = Stages(progress, 'reanalyse')
     rec = db.get_record(int(opts['recordId']))
     if not rec:
@@ -620,14 +627,121 @@ def _reanalyse_job(opts, crit, progress):
     brief_text = '\n'.join(p for p in (brief(opts), opts.get('prompt', '')) if p)
     res, cards, run = _claude_cards(rec, brief_text, language, examine, base=base,
                                     max_claims=int(crit.get('maxResults') or 25), stages=stages)
-    stages('book', f'{len(cards)} cards')
+    return {'step': f'Analysis v{run["version"]}: {len(res["claims"])} claims, {len(res["fallacies"])} fallacies',
+            'options': {'recordId': rec['id'], 'analysisRun': run['id']}}, None
+
+
+def latest_analysis(rec):
+    """The newest analysis run made from this record, or None."""
+    return next((r for r in db.list_runs(rec['vkey'], 'analyse') if r['record_id'] == rec['id']), None)
+
+
+def write_report(rec, request, base, language):
+    """One report by Claude from the record and an analysis run, saved as a report run (Nishad's usage dictionary
+    applied to a Malayalam one). Returns the run."""
+    import reasoning
+    import usage
+    rep = reasoning.write_report(rec, request, base['result'] if base else None, language)
+    reasoning.add_frames(rec, rep['report'], db.new_id('r'))
+    if language == 'Malayalam':
+        rep['report'] = usage.apply_report(rep['report'])   # Nishad's words, enforced on exact matches (BUG-2036)
+    return db.add_run(rec['vkey'], rec['id'], 'report', request, rep['model'], json.dumps(rep['report'], ensure_ascii=False),
+                      {**rep['usage'], 'cost': rep['cost'], 'language': language}, base_run=base['id'] if base else None)
+
+
+def report_language(rec):
+    """The one language a video's report is written in: the video's own (Nishad, 2026-12-03). A Malayalam video's report
+    keeps the speakers' English terms in English letters (reasoning.MALAYALAM_RULES)."""
+    return analysis.lang_for(None, rec.get('lang') or '')
+
+
+def _analysis_for(rec, opts, crit, stages):
+    """The record's newest analysis, else a new one by Claude (single speaker: claims and fallacies; a debate: all)."""
+    run = latest_analysis(rec)
+    if run:
+        stages('analyse', f'reusing the fact-check of {time.strftime("%d %b", time.localtime(run["created_at"]))}', 1)
+        return run
+    stance = next((s for s in crit['stances'] if s['id'] == (opts.get('stanceId') or crit['activeId'])), crit['stances'][0])
+    language = analysis.lang_for(opts.get('language') or crit.get('language'), rec['lang'])
+    examine = opts.get('examine') or (FULL_EXAMINE if rec['kind'] == 'debate' else ['claims', 'fallacies'])
+    brief_text = '\n'.join(p for p in (brief(opts), _stance_line(stance)) if p)
+    return _claude_cards(rec, brief_text, language, examine, max_claims=int(crit.get('maxResults') or 25), stages=stages)[2]
+
+
+def _debunk_job(rec, opts, crit, stages):
+    """Debunk (the operator's button after the virality score): the fact-check (reused when there is one), the ONE
+    report in the video's language (reused when it exists for that fact-check), the points picked — Claude's pick, or
+    the operator's `ids` — and a DRAFT for the wizard. No slide book (GAP-26)."""
+    import relay
+    import report_shorts
+    d = opts['debunk'] if isinstance(opts.get('debunk'), dict) else {}
+    chat = (opts.get('notify') or {}).get('chatId') or d.get('chatId')
+    run = _analysis_for(rec, opts, crit, stages)
+    lang = report_language(rec)
+    rep = next((r for r in db.list_runs(rec['vkey'], 'report')
+                if r.get('base_run') == run['id'] and (r.get('usage') or {}).get('language') == lang), None)
+    if rep:
+        stages('report', f'reusing the {lang} report', 1)
+    else:
+        rep = stages.ticking('report', f'in {lang}', _claude_sec(rec),
+                             lambda: write_report(rec, d.get('note') or opts.get('expectation') or '', run, lang))
+        if chat:
+            relay.post_sync({'type': 'slidebook-report', 'runId': rep['id'], 'chatId': chat})
+    stages('pick', "the operator's points" if d.get('ids') else 'Claude picks the strongest points')
+    dd = report_shorts.debunk(rep['id'], chat, count=d.get('count'), ids=d.get('ids') or None,
+                              blur=d.get('blur') if isinstance(d.get('blur'), bool) else None, parts=d.get('parts') or None)
+    drafts = [{'videoId': s['videoId'], 'planId': s['planId'], 'count': s['count'], 'headlines': s['headlines']} for s in dd['shorts']]
+    return {'step': f'✓ Draft ready — {dd["total"]} points' + (f' in {len(drafts)} episodes' if len(drafts) > 1 else '') + '. Open it in the wizard.',
+            'options': {'recordId': rec['id'], 'analysisRun': run['id'], 'reportRun': rep['id'], 'drafts': drafts,
+                        **({'series': dd['series']} if dd.get('series') else {})}}, None
+
+
+def book_cards(rec, run):
+    """The slide book's pages from a stored analysis run — no Claude call (GAP-26)."""
+    import reasoning
+    examine = (run.get('usage') or {}).get('examine') or (FULL_EXAMINE if rec['kind'] == 'debate' else ['claims', 'fallacies'])
+    return analysis.build_debate_cards(reasoning.shape(json.loads(run['result']), examine), rec['lines'], examine)
+
+
+def book_source(rec, run, cards):
     vid = analysis.youtube_id(rec['url'])
-    source = {'url': rec['url'], 'title': f'{rec["title"] or rec["url"]} — v{run["version"]}', 'duration': rec['duration'],
-              'videoId': vid, 'start': 0, 'platform': 'youtube' if vid else 'other', 'video': rec['video'],
-              'lines': rec['lines'], 'langCode': rec['lang'], 'transcriptVia': rec['via'], 'speakers': rec['speakers'],
-              'recordId': rec['id'], 'runId': run['id'], 'analysedAt': time.time(), 'model': res['model'], 'language': language,
-              'claims': len(res['claims']), 'fallacies': len(res['fallacies']), 'exchanges': len(res['exchanges'])}
-    return source, cards
+    res = json.loads(run['result'] or '{}')
+    return {'url': rec['url'], 'title': rec['title'] or rec['url'], 'duration': rec['duration'], 'videoId': vid,
+            'start': analysis.youtube_start(rec['url']) if vid else 0, 'platform': 'youtube' if vid else 'other', 'video': rec['video'],
+            'lines': rec['lines'], 'langCode': rec['lang'], 'transcriptVia': rec['via'], 'speakers': rec['speakers'],
+            'recordId': rec['id'], 'runId': run['id'], 'analysedAt': run['created_at'], 'model': run.get('model') or '',
+            'language': (run.get('usage') or {}).get('language') or '', 'generated': True,
+            'kind': 'debate' if rec['kind'] == 'debate' else 'single', 'claims': len(res.get('claims') or []),
+            'fallacies': len(res.get('fallacies') or []), 'exchanges': len(res.get('exchanges') or [])}
+
+
+def _book_job(rec, opts, crit, stages):
+    """Make a slide book — only when the operator asks (GAP-26). The analysis is reused when there is one."""
+    run = _analysis_for(rec, opts, crit, stages)
+    if not rec.get('video') or not (MEDIA / rec['video'][len('/media/'):]).exists():
+        lib = _library_file(rec['url'], wait=0)
+        if lib:
+            rec = {**rec, 'video': f'/media/video/{lib.name}'}
+    cards = book_cards(rec, run)
+    stages('book', f'{len(cards)} cards')
+    return book_source(rec, run, cards), cards
+
+
+def _library_file(url, wait=1800):
+    """The Videos library's download of this link: used instead of a second download. A download still running is
+    waited for (up to `wait` seconds) — the bot's link goes to the library and to this job at the same time (SB-01)."""
+    import videos
+    t0 = time.time()
+    while True:
+        v = db.video_by_url(url)
+        if not v or v['status'] == 'failed':
+            return None
+        if v['status'] == 'ready' and v.get('video'):
+            f = videos._file(v)
+            return f if f and f.exists() else None
+        if time.time() - t0 >= wait:
+            return None
+        time.sleep(3)
 
 
 def process_job(job, progress):
@@ -641,47 +755,69 @@ def process_job(job, progress):
 
 
 def _process_job(job, progress):
+    """One queued job. A link is ANALYSED: downloaded, transcribed once and scored for virality — nothing else is spent
+    (Nishad, 2026-12-03). `debunk` goes on to the fact-check, the report and a draft; `book` to a slide book;
+    `transcribeOnly` stops at the record. A job on a saved record (`recordId`) is a debunk, a book or a re-analysis."""
     url = job['url']
     opts = job['options']
     crit = analysis.critique()
-    stance = next((s for s in crit['stances'] if s['id'] == (opts.get('stanceId') or crit['activeId'])), crit['stances'][0])
 
     if opts.get('recordId'):
+        rec = db.get_record(int(opts['recordId']))
+        if not rec:
+            raise analysis.AnalysisError('That record no longer exists.')
+        if opts.get('debunk'):
+            return _debunk_job(rec, opts, crit, Stages(progress, 'debunk'))
+        if opts.get('book'):
+            return _book_job(rec, opts, crit, Stages(progress, 'book'))
         return _reanalyse_job(opts, crit, progress)
-    stages = Stages(progress, 'transcribe' if opts.get('transcribeOnly') else 'link')
+    plan = 'transcribe' if opts.get('transcribeOnly') else 'link-debunk' if opts.get('debunk') else 'link-book' if opts.get('book') else 'analyse'
+    stages = Stages(progress, plan)
     stages('read')
     meta = analysis.probe(url)
     vid = analysis.youtube_id(url)
-    source = {'url': url, 'title': meta['title'], 'uploader': meta['uploader'], 'duration': meta['duration'],
-              'videoId': vid, 'start': analysis.youtube_start(url) if vid else 0, 'platform': 'youtube' if vid else 'other'}
     debate = opts.get('kind') in ('debate', 'panel')
 
     # The record is the one transcription of this video. A debate needs a speaker-labelled one; a speaker-
     # labelled record serves a plain analysis too.
     rec = db.latest_record(video_key(url))
     if rec and (rec['kind'] == 'debate' or not debate):
-        if opts.get('transcribeOnly'):
-            stages('transcribe', f'reusing the saved transcript v{rec["version"]}', 1)
-            return {'madeRecord': rec['id'], 'title': rec['title']}, None
-        if rec['video'] and (MEDIA / rec['video'][len('/media/'):]).exists():
-            source['video'] = rec['video']
-        else:
-            stages('download')
-            source['video'] = f'/media/video/{analysis.download_media(url, f"job{job["id"]}").name}'
         stages('transcribe', f'reusing the saved transcript v{rec["version"]}', 1)
-        return _analyse_record(rec, source, opts, crit, stance, debate, stages)
-    rec = None
+    else:
+        rec = _transcribe(job, url, meta, vid, debate, opts, stages)
+    if opts.get('transcribeOnly'):
+        return {'madeRecord': rec['id'], 'title': rec['title'], 'step': f'Transcribed — record #{rec["id"]}',
+                'options': {'madeRecord': rec['id']}}, None
+    import virality
+    v = virality.get(rec['id'])
+    if v:
+        stages('virality', 'already scored', 1)
+    else:
+        stages('virality', 'reading the transcript')
+        try:
+            v = virality.score(rec)
+        except Exception as e:
+            log.warning('virality score failed for record %s: %s', rec['id'], e)
+            v = None
+    out = {'recordId': rec['id'], 'madeRecord': rec['id'], 'virality': v}
+    if opts.get('debunk'):
+        res, _ = _debunk_job(rec, opts, crit, stages)
+        return {**res, 'options': {**out, **res['options']}}, None
+    if opts.get('book'):
+        return _book_job(rec, opts, crit, stages)
+    score = f'virality {v["score"]}/100' if v else 'virality not scored'
+    return {'step': f'✓ Analysed — {score}. Debunk when you are ready.', 'options': out}, None
 
+
+def _transcribe(job, url, meta, vid, debate, opts, stages):
+    """Download (the library's copy when there is one) and transcribe → the saved record."""
     tr = None
-    if vid:
+    if vid and not debate:
         stages('read', 'looking for captions', 0.5)
         try:
             tr = analysis.youtube_captions(vid)
         except Exception as e:
             log.info('captions unavailable for %s: %s', vid, e)
-    debate = opts.get('kind') in ('debate', 'panel')
-    if debate:
-        tr = None   # captions carry no speakers: a debate is always transcribed by ear
     # A video already in the library with its whole transcript is reused as it is — a plain transcript
     # carries no speakers, so a debate still needs its own.
     import videos   # videos imports core
@@ -694,14 +830,12 @@ def _process_job(job, progress):
     tr_cache = DATA / 'work' / f'job{job["id"]}-{"debate" if debate else "plain"}.transcript.json'
     if not tr and tr_cache.exists():
         tr = json.loads(tr_cache.read_text(encoding='utf-8'))
-    # The video is always fetched: the canvas plays the clip before each fact-check and fallacy card.
-    if known:
-        path = videos._file(known)
-        source['video'] = known['video']
-    else:
+    stages('download', 'the library copy')
+    path = _library_file(url)
+    if not path:
         stages('download')
         path = analysis.download_media(url, f'job{job["id"]}')
-        source['video'] = f'/media/video/{path.name}'
+    video = f'/media/video/{path.name}'
     if not tr:
         what = 'who said what' if debate else 'with Gemini'
         stages('transcribe', what)
@@ -711,38 +845,23 @@ def _process_job(job, progress):
         tr_cache.write_text(json.dumps(tr, ensure_ascii=False), encoding='utf-8')
     if not tr or not tr['lines']:
         raise analysis.AnalysisError('No speech found to analyse.')
-    if source['duration']:
+    if meta['duration']:
         # Gemini's clock can run a little past the end of the final part; the recording's own length wins.
         for l in tr['lines']:
-            l['t'] = min(l['t'], max(0, source['duration'] - 1))
+            l['t'] = min(l['t'], max(0, meta['duration'] - 1))
     speakers = tr.get('speakers') or sorted({l.get('speaker') for l in tr['lines'] if l.get('speaker')})
     rec = db.save_record(video_key(url), 'debate' if debate else 'plain', url, meta['title'], meta['duration'] or 0,
-                         source['video'], tr['lines'], speakers, tr.get('langCode') or '', tr.get('via') or '')
-    # The bot hears of the record when there are speakers to name, and for a one-click debunk (it asks about the
-    # thumbnails then) even when a single speaker went unlabelled.
-    if opts.get('notify') and (speakers or opts.get('debunk')):
+                         video, tr['lines'], speakers, tr.get('langCode') or '', tr.get('via') or '')
+    # The bot hears of the record when there are speakers to name.
+    if opts.get('notify') and speakers:
         import relay
         relay.post_sync({'type': 'slidebook-record', **opts['notify'], 'recordId': rec['id'], 'title': rec['title'],
-                         'speakers': speakers, 'url': url, 'debunk': opts.get('debunk') or False})
-    if opts.get('transcribeOnly'):
-        return {'madeRecord': rec['id'], 'title': rec['title']}, None
-    return _analyse_record(rec, source, opts, crit, stance, debate, stages)
-
-
-def _analyse_record(rec, source, opts, crit, stance, debate, stages):
-    language = analysis.lang_for(opts.get('language') or crit.get('language'), rec['lang'])
-    examine = (opts.get('examine') or FULL_EXAMINE) if debate else ['claims', 'fallacies']
-    brief_text = '\n'.join(p for p in (brief(opts), _stance_line(stance)) if p)
-    res, cards, run = _claude_cards(rec, brief_text, language, examine, max_claims=int(crit.get('maxResults') or 25), stages=stages)
-    stages('book', f'{len(cards)} cards')
-    source.update(lines=rec['lines'], langCode=rec['lang'], transcriptVia=rec['via'], generated=True, speakers=rec['speakers'],
-                  recordId=rec['id'], runId=run['id'], analysedAt=time.time(), model=res['model'], language=language,
-                  stance=stance['name'], kind=opts.get('kind') or 'single', claims=len(res['claims']),
-                  fallacies=len(res['fallacies']), exchanges=len(res['exchanges']))
-    return source, cards
+                         'speakers': speakers, 'url': url})
+    return rec
 
 
 async def _ask_held():
+
     """A request held for the Claude limit, now past its reset: ask the sender (Telegram) whether to run it.
     A desktop request has no chat; its row in the jobs list says so and carries Retry."""
     import relay
@@ -758,46 +877,12 @@ async def _ask_held():
         await broadcast({'type': 'job', 'job': db.get_job(j['id'])})
 
 
-def _checked_book(url):
-    """The newest book of a fact-check this video already had, with its record — or None."""
-    for run in db.list_runs(video_key(url), 'analyse'):
-        b = db.get_book(run['book_id']) if run.get('book_id') else None
-        if b and (b.get('source') or {}).get('recordId'):
-            return b
-    return None
-
-
-async def _reuse_check(job):
-    """A debunk of a video that was already fact-checked uses that check: no second Claude analysis, no second book
-    (Nishad, 2026-12-01: about $0.73 a time, and the video had been checked before, BUG-2062). The report, the draft
-    and the progress report all go on from the old book exactly as from a new one."""
-    opts = job['options'] or {}
-    b = _checked_book(job['url']) if opts.get('debunk') and not opts.get('recordId') else None
-    if not b:
-        return False
-    src = b['source']
-    when = time.strftime('%d %b', time.localtime(src.get('analysedAt') or b.get('createdAt') or time.time()))
-    if opts.get('notify'):
-        import relay
-        rec = db.get_record(src['recordId'], full=False) or {}
-        await relay.post({'type': 'slidebook-record', **opts['notify'], 'recordId': src['recordId'], 'title': rec.get('title') or b['title'],
-                          'speakers': rec.get('speakers') or [], 'url': job['url'], 'debunk': opts.get('debunk') or False})
-    db.update_job(job['id'], status='done', step=f'Reused the fact-check of {when} — {src.get("claims", 0)} claims, {src.get("fallacies", 0)} fallacies',
-                  book_id=b['id'], error='')
-    await broadcast({'type': 'job', 'job': db.get_job(job['id'])})
-    if after_job:
-        asyncio.ensure_future(after_job(db.get_job(job['id']), src))
-    return True
-
-
 async def worker():
     while True:
         await _ask_held()
         job = db.claim_job()
         if not job:
             await asyncio.sleep(1.5)
-            continue
-        if await _reuse_check(job):
             continue
         loop = asyncio.get_running_loop()
 
@@ -808,9 +893,9 @@ async def worker():
         await broadcast({'type': 'job', 'job': db.get_job(job['id'])})
         try:
             source, cards = await asyncio.to_thread(process_job, job, progress)
-            if cards is None:   # transcribe only: the record is the whole result, no book
-                db.update_job(job['id'], status='done', step=f'Transcribed — record #{source["madeRecord"]}', error='',
-                              options={**job['options'], 'madeRecord': source['madeRecord']})
+            if cards is None:   # no book: analysed, debunked, transcribed or re-analysed — the result is in the options
+                db.update_job(job['id'], status='done', step=source.get('step') or 'Done', error='',
+                              options={**job['options'], **(source.get('options') or {})})
                 await broadcast({'type': 'job', 'job': db.get_job(job['id'])})
                 continue
             target =job['book_id'] if job['mode'] == 'append' and job['book_id'] and db.get_book(job['book_id']) else None
@@ -826,9 +911,8 @@ async def worker():
                 # A new analysis gives its video's reports a new tally; public copies are republished.
                 import relay
                 await relay.post({'type': 'slidebook-book-corrected', 'bookId': book_id})
-            db.update_job(job['id'], status='done', step=f'{source["claims"]} claims, {source["fallacies"]} fallacies', book_id=book_id, error='')
-            if after_job:
-                asyncio.ensure_future(after_job(db.get_job(job['id']), source))
+            db.update_job(job['id'], status='done', step=f'Slide book: {source["claims"]} claims, {source["fallacies"]} fallacies', book_id=book_id, error='',
+                          options={**job['options'], 'recordId': source.get('recordId'), 'analysisRun': source.get('runId')})
         except Exception as e:
             log.warning('job %s failed: %s', job['id'], traceback.format_exc())
             if LIMIT.search(str(e)):

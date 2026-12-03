@@ -1,4 +1,4 @@
-import hashlib, json, sqlite3, threading, time, uuid
+import hashlib, json, re, sqlite3, threading, time, uuid
 
 from paths import DB_FILE
 
@@ -48,6 +48,10 @@ CREATE TABLE IF NOT EXISTS activity (
   error TEXT NOT NULL DEFAULT '', ms INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS activity_short ON activity(vid, pid);
+CREATE TABLE IF NOT EXISTS ignored_videos (
+  hash TEXT PRIMARY KEY, vkey TEXT NOT NULL DEFAULT '', url TEXT NOT NULL DEFAULT '', title TEXT NOT NULL DEFAULT '',
+  deleted_at REAL NOT NULL
+);
 CREATE TABLE IF NOT EXISTS made (
   id INTEGER PRIMARY KEY AUTOINCREMENT, video_id INTEGER NOT NULL, plan_id INTEGER NOT NULL, run_id INTEGER,
   data TEXT NOT NULL DEFAULT '{}', made_at REAL NOT NULL, updated_at REAL NOT NULL, deleted_at REAL,
@@ -236,6 +240,10 @@ def referenced_media():
             refs.add(snd['url'][len('/media/'):])
     with _lock:
         refs |= {r['thumb'] for r in _con.execute("SELECT thumb FROM videos WHERE thumb<>''").fetchall()}
+        # An image a setting names is in use too — the thumbnail host's photos were deleted at every start because
+        # only books and video tiles were counted (BUG-2123).
+        for r in _con.execute("SELECT value FROM settings WHERE value LIKE '%images/%'").fetchall():
+            refs |= set(re.findall(r'images/[\w.-]+', r['value']))
     return refs
 
 
@@ -366,6 +374,20 @@ def _gemini_usd(table, r):
     text_out = max(0, r['tout'] - r['tout_audio'] - r['tout_image'])
     return (text_in * p['in'] + r['tin_audio'] * p['in_audio'] + text_out * p['out']
             + r['tout_audio'] * p['out_audio'] + r['tout_image'] * p['out_image']) / 1e6
+
+
+def mean_cost(labels, last=60):
+    """{label: (mean USD per call, calls seen)} over the newest successful calls of each purpose — the pre-flight's
+    estimate (GAP-18). A purpose never seen is left out."""
+    table = prices()
+    out = {}
+    with _lock:
+        for label in labels:
+            rows = [dict(x) for x in _con.execute("SELECT model, tin, tout, tin_audio, tout_audio, tout_image, usd FROM activity "
+                                                  "WHERE kind='ai' AND ok=1 AND label=? ORDER BY id DESC LIMIT ?", (label, last)).fetchall()]
+            if rows:
+                out[label] = (sum(_gemini_usd(table, r) for r in rows) / len(rows), len(rows))
+    return out
 
 
 def _cost_rows(where, args):
@@ -522,9 +544,32 @@ def next_pending_video():
 
 
 def next_untranscribed_video(skip=()):
+    # Only a video pasted in the app is transcribed unasked; one picked up from Telegram gets no AI until someone
+    # presses Analyse (Nishad, 2026-12-03, BUG-2120).
     with _lock:
-        rows = _con.execute("SELECT * FROM videos WHERE status='ready' AND transcript IN ('', '{}') ORDER BY id DESC").fetchall()
+        rows = _con.execute("SELECT * FROM videos WHERE status='ready' AND origin='app' AND transcript IN ('', '{}') ORDER BY id DESC").fetchall()
     return next((_video(r) for r in rows if r['id'] not in skip), None)
+
+
+# ── videos deleted for good (BUG-2120) ─────────────────────────────────────────
+# A video deleted from the library is remembered by the hash of its normalised address (core.video_key, so a share
+# link's tracker or a different URL form is still the same video), and Telegram never brings it back.
+
+def ignore_video(h, vkey, url, title=''):
+    with _lock:
+        _con.execute('INSERT OR REPLACE INTO ignored_videos(hash,vkey,url,title,deleted_at) VALUES(?,?,?,?,?)', (h, vkey, url, title or '', time.time()))
+        _con.commit()
+
+
+def is_ignored(h):
+    with _lock:
+        return _con.execute('SELECT 1 FROM ignored_videos WHERE hash=?', (h,)).fetchone() is not None
+
+
+def unignore(h):
+    with _lock:
+        _con.execute('DELETE FROM ignored_videos WHERE hash=?', (h,))
+        _con.commit()
 
 
 def delete_video(video_id):
@@ -703,3 +748,107 @@ def book_video_for(url):
         if src.get('url') == url and src.get('video'):
             return src
     return None
+
+
+# ── estimates and the actual cost of a video (Nishad, 2026-12-03, BUG-2124) ─────────────────────────────────────────
+# Every AI button shows what it is likely to cost — the mean of its recent calls on the ledger, with a fallback when it
+# has never run — and every video shows what was actually spent on it, by purpose.
+
+# The ledger's label for each action the operator can press. Several labels make one action where one press makes
+# several calls (a thumbnail set is two pictures; the description looks up the studies and the named sources).
+ESTIMATE_LABELS = {
+    'transcribeMinute': ['transcribe part'], 'virality': ['Virality score'], 'comments': ['Comments on the original video'],
+    'rank': ['picking the worst points'], 'titles': ['Titles'], 'description': ['Description', 'propose dois', 'mentions', 'mention links'],
+    'thumbPicture': ['image call', 'Thumbnail picture', 'draw picture'], 'thumbPrompt': ['Thumbnail prompt'],
+    'translate': ['Translate the script'], 'lengthen': ['fit once'], 'latinise': ['latin ask', 'latinise'],
+    'pictures': ['species in'], 'pictureSearch': ['picture search'], 'voice': ['Voice-over (speech)'],
+}
+# Used until an action has run at least once (rough, from the price table and measured runs).
+ESTIMATE_FALLBACK = {'transcribeMinute': 0.005, 'virality': 0.002, 'comments': 0.15, 'rank': 0.02, 'titles': 0.003,
+                     'description': 0.01, 'thumbPicture': 0.04, 'thumbPrompt': 0.003, 'translate': 0.003, 'lengthen': 0.004,
+                     'latinise': 0.002, 'pictures': 0.001, 'pictureSearch': 0.002, 'voice': 0.03,
+                     'factcheck': 0.75, 'report': 1.0}
+
+
+def _label_means(labels, model_like=None, last=80):
+    table = prices()
+    q = "SELECT model, tin, tout, tin_audio, tout_audio, tout_image, usd FROM activity WHERE kind='ai' AND ok=1 AND label IN (%s)" % ','.join('?' * len(labels))
+    args = list(labels)
+    if model_like:
+        q += ' AND model LIKE ?'
+        args.append(model_like)
+    with _lock:
+        rows = [dict(r) for r in _con.execute(q + ' ORDER BY id DESC LIMIT ?', (*args, last)).fetchall()]
+    return (sum(_gemini_usd(table, r) for r in rows) / len(rows), len(rows)) if rows else (None, 0)
+
+
+def ai_estimates(voice_provider='gemini'):
+    """{action: {usd, seen}} — the mean cost of one press of each AI action, and how many calls the mean is from."""
+    out = {}
+    for k, labels in ESTIMATE_LABELS.items():
+        model = ('elevenlabs/%' if voice_provider == 'elevenlabs' else 'gemini%') if k == 'voice' else None
+        if k == 'description':
+            # One description = its own call plus one of each lookup.
+            parts = [_label_means([lb]) for lb in labels]
+            usd = sum(p[0] or 0 for p in parts) or None
+            seen = parts[0][1]
+        else:
+            usd, seen = _label_means(labels, model)
+        out[k] = {'usd': round(usd if usd is not None else ESTIMATE_FALLBACK[k], 4), 'seen': seen}
+    for kind, key in (('analyse', 'factcheck'), ('report', 'report')):
+        with _lock:
+            rows = _con.execute('SELECT usage FROM runs WHERE kind=? ORDER BY id DESC LIMIT 30', (kind,)).fetchall()
+        costs = [float(json.loads(r['usage'] or '{}').get('cost') or 0) for r in rows]
+        costs = [c for c in costs if c > 0]
+        out[key] = {'usd': round(sum(costs) / len(costs) if costs else ESTIMATE_FALLBACK[key], 4), 'seen': len(costs)}
+    return out
+
+
+# The ledger's labels are function names; the operator reads these.
+LABEL_NAMES = {
+    'transcribe part': 'Transcription', 'Transcribe the clip': 'Clip subtitles', 'Virality score': 'Virality score',
+    'image call': 'Thumbnail picture', 'Thumbnail picture': 'Thumbnail picture', 'draw picture': 'Thumbnail picture',
+    'Thumbnail prompt': 'Thumbnail prompt', 'spelled right': 'Thumbnail spelling check (retired)', 'who': 'Who is in the photo',
+    'fit once': 'Narration lengthened', 'fit words': 'Narration lengthened', 'Shorten the script': 'Narration shortened',
+    'latin ask': 'English words fixed', 'latinise': 'English words fixed', 'Translate the script': 'Translation',
+    'species in': 'Pictures found for the narration', 'picture search': 'Picture search', 'Voice-over (speech)': 'Voice-over (TTS)',
+    'propose dois': 'Study lookup', 'mentions': 'Sources named', 'mention links': 'Source links (Google search)',
+    'Titles': 'Titles', 'Description': 'Description', 'series titles': 'Series titles', 'skip ranges': 'Previews and ads found',
+    'idea keep': 'Clip ranges chosen', 'style spec': 'Thumbnail style', 'picking the worst points': 'Points picked',
+    'Comments on the original video': 'Comments read', 'Gemini': 'Other Gemini calls',
+}
+
+
+def cost_breakdown(vkey, pid=None):
+    """What one video actually cost, by purpose: every AI call booked to it and every Claude run on it. `pid`: also
+    how much of it was spent on that one draft (its render stages carry the plan id)."""
+    table = prices()
+    with _lock:
+        rows = [dict(r) for r in _con.execute("SELECT label, model, pid, tin, tout, tin_audio, tout_audio, tout_image, usd FROM activity "
+                                              "WHERE kind='ai' AND ok=1 AND vkey=?", (vkey,)).fetchall()]
+        runs = _con.execute('SELECT kind, usage FROM runs WHERE vkey=?', (vkey,)).fetchall()
+    by = {}
+    draft = 0.0
+    for r in rows:
+        usd = _gemini_usd(table, r)
+        engine = 'Claude' if r['model'].startswith('claude') else 'ElevenLabs' if r['model'].startswith('elevenlabs') else 'Gemini'
+        name = LABEL_NAMES.get(r['label'], r['label'])
+        b = by.setdefault((name, engine), {'what': name, 'engine': engine, 'calls': 0, 'usd': 0.0})
+        b['calls'] += 1
+        b['usd'] += usd
+        if pid is not None and r['pid'] == pid:
+            draft += usd
+    names = {'analyse': 'Claude fact-check', 'report': 'Claude report', 'ask': 'Claude answer'}
+    for r in runs:
+        c = float(json.loads(r['usage'] or '{}').get('cost') or 0)
+        if c <= 0:
+            continue
+        b = by.setdefault((names.get(r['kind'], r['kind']), 'Claude'), {'what': names.get(r['kind'], r['kind']), 'engine': 'Claude', 'calls': 0, 'usd': 0.0})
+        b['calls'] += 1
+        b['usd'] += c
+    items = sorted(({**b, 'usd': round(b['usd'], 4)} for b in by.values()), key=lambda b: -b['usd'])
+    engines = {}
+    for b in items:
+        engines[b['engine']] = round(engines.get(b['engine'], 0) + b['usd'], 4)
+    return {'total': round(sum(b['usd'] for b in items), 4), 'engines': engines, 'items': items,
+            **({'draft': round(draft, 4)} if pid is not None else {})}

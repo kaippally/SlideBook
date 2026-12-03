@@ -13,6 +13,8 @@ import { Missing, ThumbSet } from './ThumbSet';
 import { igError, instagramConnected, useInstagram, usePublish } from './PublishPanel';
 import { YoutubeSignIn, needsFacebookSignIn, needsSignIn } from './YoutubeSignIn';
 import { TakeRecorder } from './TakeRecorder';
+import { PointPreview, WelcomePoint } from './PointPreview';
+import { CostBox, Est } from './AiCost';
 
 // The upload WIZARD for a report short (BUG-2022 — Nishad, 2026-11-30: "always pose what the title has to be"):
 //   1 Title — three suggestions, editable, or typed; nothing goes further without one.
@@ -31,12 +33,31 @@ interface Wiz { package: Pkg; thumbs: Record<'9:16' | '16:9', Thumb>; video?: st
 const field = 'w-full bg-[#0d1117] border border-slate-700 rounded px-2 py-1.5 text-[12px] text-slate-100';
 const btn = 'px-2.5 py-1 rounded border text-[11px] disabled:opacity-40';
 const STEPS = ['Title', 'Thumbnails', 'Audio', 'Description', 'Render & upload'];
+
+// A render is minutes of CPU and fresh voice credits: a short that is already built asks first (BUG-2113).
+async function confirmRebuild(w: Wiz) {
+  if (!w.rendered) return true;
+  const name = [w.project && `P${w.project}`, w.sid && `S${w.sid}`].filter(Boolean).join(' · ') || 'This short';
+  const when = w.renderedAt ? new Date(w.renderedAt * 1000).toLocaleString() : 'earlier';
+  const why = [w.lookChanged && 'the look', w.mapChanged && 'the maps', w.plugChanged && 'the closing line', w.score?.stale && 'the progress report'].filter(Boolean);
+  const text = `${name} was already rendered ${when}. ` + (why.length ? `Changed since: ${why.join(', ')}.` : w.needsRender ? 'Its voices or pictures changed since.' : 'Nothing has changed since: rendering again makes the same video.')
+    + ' Rendering again remakes the voice-overs (voice credits) and the video (several minutes).';
+  return askConfirm('Already built', text, { label: 'Render again', danger: !w.needsRender });
+}
 const ASPECTS: Array<'9:16' | '16:9'> = ['9:16', '16:9'];
 
-export function UploadDialog({ videoId, planId, onClose }: { videoId: number; planId: number; runId: number; itemId: string; onClose: () => void }) {
+export const WIZARD_STEPS = STEPS;
+
+export function UploadDialog({ videoId, planId, onClose, inline, step: stepProp, onStep }: {
+  videoId: number; planId: number; runId: number; itemId: string; onClose: () => void;
+  /** The single window (2026-12-03): the wizard's steps are its tabs, so it draws inline and the window owns the step. */
+  inline?: boolean; step?: number; onStep?: (n: number) => void;
+}) {
   const base = `/api/videos/${videoId}/plans/${planId}`;
   // The step you were on stays across a reload (BUG-2084).
-  const [step, setStep] = useState(() => Math.min(4, Math.max(0, Number(getUiSetting(`videos:wizardStep:${planId}`)) || 0)));
+  const [ownStep, setOwnStep] = useState(() => Math.min(4, Math.max(0, Number(getUiSetting(`videos:wizardStep:${planId}`)) || 0)));
+  const step = inline && stepProp !== undefined ? stepProp : ownStep;
+  const setStep = (n: number) => { if (inline && onStep) onStep(n); else setOwnStep(n); };
   useEffect(() => { setUiSetting(`videos:wizardStep:${planId}`, String(step)); }, [step, planId]);
   const [wiz, setWiz] = useState<Wiz | null>(null);
   const [titles, setTitles] = useState<string[]>([]);
@@ -135,9 +156,13 @@ export function UploadDialog({ videoId, planId, onClose }: { videoId: number; pl
     const w = await attempt(api<Wiz>(`${base}/scorecard`, { method: 'PUT', json: { on } }), 'Progress report');
     if (w) setWiz(w);
   };
+  // "Keep this video's voice settings" (GAP-19): a Settings change otherwise re-voices every point at the next render.
+  const [keepSettings, setKeepSettings] = useState(false);
+  const [teaser, setTeaser] = useState<TeaserState | null>(null);
   const render = async () => {
+    if (!wiz || !await confirmRebuild(wiz)) return;
     setBusy('render');
-    const w = await attempt(api<Wiz>(`${base}/rerender`, { method: 'POST' }), 'Render');
+    const w = await attempt(api<Wiz>(`${base}/rerender`, { method: 'POST', json: { keepSettings } }), 'Render');
     setBusy('');
     if (w) setWiz(w);
   };
@@ -179,7 +204,8 @@ export function UploadDialog({ videoId, planId, onClose }: { videoId: number; pl
   // description changed since it went up. Both up and unchanged = no button at all.
   const ytOwed = toYt && (!yt.done || !!yt.pub.stale);
   // A Reel on its way (sending, uploading, processing, publishing) is not owed again until Instagram answers (BUG-2080).
-  const igOwed = toIg && !ig.done && !ig.busy;
+  // Instagram gets the TEASER only, never the full video (2026-12-03), and only once it was watched.
+  const igOwed = toIg && !ig.done && !ig.busy && !!teaser?.reviewed;
   const canSend = !!wiz && wiz.rendered && !wiz.needsRender && !wiz.busy && isReviewed;
   const canUpload = canSend && (ytOwed || igOwed);
   const redoYt = async () => {
@@ -207,23 +233,22 @@ export function UploadDialog({ videoId, planId, onClose }: { videoId: number; pl
   const blocked = busy !== '' || sending || (step === 4 && !canUpload);
   const hideAccept = step === 4 && !canUpload && !sending;
 
-  return (
-    <Dialog title={`Upload — ${[wiz?.project && `P${wiz.project}`, wiz?.sid && `S${wiz.sid}`].filter(Boolean).join(' · ')}${wiz?.project || wiz?.sid ? ' — ' : ''}${STEPS[step]}`} onClose={() => void close()} onAccept={blocked || hideAccept ? undefined : () => void next()} acceptLabel={nextLabel} width="w-[96vw] h-[92vh]"
-      actionsTop extra={<>
+  const extras = <>
         {/* Settings' "Voice — who reads the shorts", the same component, from inside the wizard (BUG-2090). */}
         <button onClick={() => setVoiceOpen(true)} className="px-3 py-1 rounded text-xs border border-slate-600 text-slate-200 hover:border-slate-400">🎙 Voice settings</button>
         {wiz?.busy && <button onClick={() => void abort()} title="Stop the render now; Render the video makes it again"
           className="px-3 py-1 rounded text-xs font-semibold border border-rose-500 bg-rose-700 text-white hover:bg-rose-600">■ Abort render · {wiz.state}</button>}
-      </>}>
+      </>;
+  const content = <>
       {voiceOpen && <Dialog title="Voice — who reads the shorts" onClose={() => setVoiceOpen(false)} width="w-[640px]"><VoiceSettings onSaved={() => void load()} /></Dialog>}
       {!wiz ? <p className="text-slate-500">Loading…</p> : (
         <div className="flex flex-col gap-3 text-[12px] min-h-0">
-          <ol className="flex gap-1 text-[10px] uppercase tracking-wider">
+          {!inline && <ol className="flex gap-1 text-[10px] uppercase tracking-wider">
             {STEPS.map((s, i) => (
               <li key={s} className={`px-2 py-0.5 rounded border ${i === step ? 'border-amber-500 text-amber-200' : i < step ? 'border-emerald-700 text-emerald-300 cursor-pointer' : 'border-slate-800 text-slate-500'}`}
                 onClick={() => { if (i < step) setStep(i); }}>{i + 1}. {s}</li>
             ))}
-          </ol>
+          </ol>}
 
           {step === 0 && (
             <section className="flex flex-col gap-2 max-w-[760px]">
@@ -232,6 +257,7 @@ export function UploadDialog({ videoId, planId, onClose }: { videoId: number; pl
                 <button className={`${btn} ml-auto border-fuchsia-600 text-fuchsia-100`} disabled={!!busy} onClick={() => void suggest()}>
                   {busy === 'titles' ? 'Gemini is writing…' : titles.length ? 'Three new titles' : 'Suggest three titles'}
                 </button>
+                <Est parts={[['titles', 1]]} />
               </div>
               {titles.map((t, i) => (
                 <label key={i} className={`flex items-start gap-2 rounded border p-1.5 ${t === title ? 'border-amber-500 bg-amber-950/20' : 'border-slate-800'}`}>
@@ -295,6 +321,7 @@ export function UploadDialog({ videoId, planId, onClose }: { videoId: number; pl
                 <button className={`${btn} ml-auto border-fuchsia-600 text-fuchsia-100`} disabled={!!busy} onClick={() => void describe()}>
                   {busy === 'desc' ? 'Gemini is writing…' : desc ? 'Write again' : 'Write the description'}
                 </button>
+                <Est parts={[['description', 1]]} note="The description, the study lookup, the named sources and their links." />
               </div>
               <textarea value={desc} onChange={e => { setDesc(e.target.value); setDirty(true); }} rows={16} className={`${field} font-mono text-[11px]`} placeholder="For the chosen title" />
               <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400">Hashtags</span>
@@ -319,6 +346,9 @@ export function UploadDialog({ videoId, planId, onClose }: { videoId: number; pl
                     ? <span className="text-slate-400 tabular-nums">({wiz.score.rows.map(r => `${r[1]} ${r[2]}`).join(' · ')})</span>
                     : <span className="text-slate-500">(no fact-check book for this video)</span>}
                 </label>
+                {/* What the render will do and cost, before anything is spent (GAP-18). */}
+                {!wiz.busy && <Preflight base={base} keep={keepSettings} onKeep={setKeepSettings} stamp={`${wiz.renderedAt ?? 0}|${wiz.state}`} />}
+                <CostBox videoId={videoId} planId={planId} />
                 {/* Only when a render is actually owed: a current render shows no button (Nishad, 2026-12-01). */}
                 {!wiz.busy && wiz.needsRender && <button className={`${btn} self-start border-fuchsia-600 text-fuchsia-100`} disabled={!!busy} onClick={() => void render()}
                   title="Makes the voice-overs with the current closing line and pronunciations, then renders the video">{busy === 'render' ? 'Queuing…' : '🎬 Render the video'}</button>}
@@ -326,7 +356,7 @@ export function UploadDialog({ videoId, planId, onClose }: { videoId: number; pl
                   <div className="flex items-start gap-3 mt-1">
                     <video key={reviewKey} src={`${wiz.video}?v=${wiz.renderedAt ?? 0}`} controls preload="metadata" className="h-[56vh] max-h-[640px] aspect-[9/16] bg-black rounded" />
                     <div className="flex flex-col gap-2 text-[12px] max-w-[420px]">
-                      <span className="text-slate-300">This is exactly what goes up: the video and the two pictures below. The upload button appears once you have passed all three.</span>
+                      <span className="text-slate-300">This is exactly what goes to YouTube: the full video and the landscape picture. The vertical picture is the teaser&apos;s cover. The upload button appears once you have passed them.</span>
                       {/* The set as it goes up (BUG-2061): the landscape (YouTube) over the vertical (the Reel's cover). */}
                       <div className="w-[220px]">
                         <ThumbSet
@@ -342,11 +372,13 @@ export function UploadDialog({ videoId, planId, onClose }: { videoId: number; pl
                   </div>
                 )}
               </div>
-              <span className="mt-1 text-[10px] font-bold uppercase tracking-wider text-slate-400">Channels</span>
+              <span className="mt-1 text-[10px] font-bold uppercase tracking-wider text-slate-400">Channels — the full video to YouTube, the teaser to Instagram and to YouTube Shorts</span>
               <label className="flex items-center gap-2"><input type="checkbox" checked={toYt} onChange={e => setToYt(e.target.checked)} disabled={yt.done && !yt.pub.stale} />
-                <span>YouTube — <b>Private</b> (always; you make it public on YouTube yourself) — with the landscape thumbnail</span></label>
+                <span>YouTube — the full video, <b>Private</b> (always; you make it public on YouTube yourself) — with the landscape thumbnail</span></label>
               <label className="flex items-center gap-2"><input type="checkbox" checked={toIg} onChange={e => setToIg(e.target.checked)} disabled={ig.done} />
-                <span>Instagram Reels — <b className="text-pink-300">Public the moment it is processed</b> — with the vertical thumbnail as its cover</span></label>
+                <span>Instagram Reels — <b>the teaser</b>, pointing to the full video — <b className="text-pink-300">Public the moment it is processed</b> — vertical cover
+                  {!teaser?.reviewed && <span className="text-amber-300"> · cut and watch the teaser below first</span>}</span></label>
+              {wiz.rendered && !wiz.needsRender && <TeaserBox base={base} youtubeDone={yt.done} onState={setTeaser} />}
               <div className="mt-1 flex flex-col gap-1 rounded border border-slate-800 p-2">
                 <span className={`text-[11px] ${yt.done ? 'text-emerald-300' : 'text-slate-300'}`}>▶ {ytLabel}{yt.pub.url && <> · <a href={yt.pub.url} target="_blank" rel="noreferrer" className="underline">{yt.pub.url}</a></>}
                   {(!yt.done || yt.pub.stale) && canSend && <button disabled={sending} onClick={() => void sendOnly('yt')} className="ml-2 px-2 py-0.5 rounded text-[10px] font-bold border border-red-500 text-red-100 hover:bg-red-500/15">{yt.done ? 'Update YouTube' : 'Upload to YouTube'}</button>}
@@ -375,6 +407,22 @@ export function UploadDialog({ videoId, planId, onClose }: { videoId: number; pl
         if (withTags) setTags(t => [...new Set([...t.split(/\s+/).filter(Boolean), ...v.tags.map(x => '#' + x.replace(/\s+/g, ''))])].join(' '));
         setDirty(true);
       }} />}
+</>;
+  if (inline) return (
+    <div className="flex flex-col h-full min-h-0 text-[12px]">
+      <div className="flex items-center gap-2 px-3 py-1.5 border-b border-slate-800">
+        <span className="text-[11px] text-slate-400">{[wiz?.project && `P${wiz.project}`, wiz?.sid && `S${wiz.sid}`].filter(Boolean).join(' · ')} · step {step + 1} of {STEPS.length} — {STEPS[step]}</span>
+        {extras}
+        <button disabled={blocked || hideAccept} onClick={() => void next()}
+          className="ml-auto px-3 py-1 rounded text-xs font-semibold border border-amber-500 bg-amber-600/30 text-amber-50 disabled:opacity-40">{nextLabel}</button>
+      </div>
+      <div className="flex-1 min-h-0 overflow-auto p-3">{content}</div>
+    </div>
+  );
+  return (
+        <Dialog title={`Upload — ${[wiz?.project && `P${wiz.project}`, wiz?.sid && `S${wiz.sid}`].filter(Boolean).join(' · ')}${wiz?.project || wiz?.sid ? ' — ' : ''}${STEPS[step]}`} onClose={() => void close()} onAccept={blocked || hideAccept ? undefined : () => void next()} acceptLabel={nextLabel} width="w-[96vw] h-[92vh]"
+      actionsTop extra={extras}>
+      {content}
     </Dialog>
   );
 }
@@ -382,13 +430,11 @@ export function UploadDialog({ videoId, planId, onClose }: { videoId: number; pl
 // The Audio step (Nishad, 2026-12-01): the report's corrections carried into the voice. Each point shows the report as
 // it stands next to what the voice reads now; ticked points are taken from the report again and the short is rendered
 // with new voices (translation, condensing and English letters redone from the corrected text).
-interface AudioPoint { itemId: string; reportHeading: string; reportText: string; heading: string; body: string; edited: boolean; state: 'report' | 'stale' | 'unknown' | 'current'; tone: string; picPrompt: string; pics: Array<{ url: string; title: string; mention: string; at: number | null }>; voice: string; dur?: number; countries?: string[]; map?: boolean }
-const STATE: Record<AudioPoint['state'], [string, string]> = {
-  stale: ['The report was corrected — the next remake rewrites this from the report', 'bg-amber-900/60 text-amber-200'],
-  unknown: ['Written before changes were tracked — may be out of date', 'bg-slate-800 text-slate-300'],
-  report: ['Read straight from the report', 'bg-emerald-900/50 text-emerald-200'],
-  current: ['Matches the report', 'bg-emerald-900/50 text-emerald-200'],
-};
+interface AudioPoint { itemId: string; reportHeading: string; reportText: string; heading: string; body: string; edited: boolean; state: 'report' | 'stale' | 'unknown' | 'current'; tone: string; picPrompt: string; pics: Array<{ url: string; title: string; mention: string; at: number | null }>; voice: string; dur?: number; countries?: string[]; map?: boolean; scene?: SceneBrief | null; autoTone?: string }
+// What the scene plan shows on a point (BUG-2117): one Gemini call over the whole script chose it.
+interface SceneBrief { scene: number; kind: SceneKind; suggested: string; value: number; intensity: number; look: string; reason: string; mention: string; edited: boolean; stale: boolean; url: string; clip: string; title: string; error: string }
+type SceneKind = 'picture' | 'incident' | 'study' | 'chart' | 'text';
+const SCENE_KINDS: Array<[SceneKind, string]> = [['text', 'Text scroll'], ['picture', 'Picture'], ['incident', 'Incident + headline'], ['study', 'Study paper cut'], ['chart', 'Animated chart']];
 
 function AudioStep({ base, wiz, onWiz }: { base: string; wiz: Wiz; onWiz: (w: Wiz) => void }) {
   const [pts, setPts] = useState<AudioPoint[] | null>(null);
@@ -398,9 +444,29 @@ function AudioStep({ base, wiz, onWiz }: { base: string; wiz: Wiz; onWiz: (w: Wi
   const [busy, setBusy] = useState(false);
   const [lang, setLang] = useState('');
   const [tones, setTones] = useState<{ list: string[]; def: string; works: boolean }>({ list: [], def: 'plain', works: true });
-  const load = () => api<{ points: AudioPoint[]; settings: typeof sets; lang: string; tones: string[]; defaultTone: string; toneWorks: boolean }>(`${base}/audio`).then(a => { setPts(a.points); setSets(a.settings); setLang(a.lang); setTones({ list: a.tones, def: a.defaultTone, works: a.toneWorks }); setTick(a.points.filter(p => p.state === 'unknown' && !p.edited).map(p => p.itemId)); }).catch(() => setPts([]));
+  const [welcome, setWelcome] = useState<{ heading: string; body: string } | null>(null);
+  type AudioState = { points: AudioPoint[]; settings: typeof sets; lang: string; tones: string[]; defaultTone: string; toneWorks: boolean; welcome?: { heading: string; body: string } };
+  const show = (a: AudioState) => { setPts(a.points); setWelcome(a.welcome ?? { heading: '', body: '' }); setSets(a.settings); setLang(a.lang); setTones({ list: a.tones, def: a.defaultTone, works: a.toneWorks }); setTick(a.points.filter(p => p.state === 'unknown' && !p.edited).map(p => p.itemId)); };
+  const load = () => api<AudioState>(`${base}/audio`).then(show).catch(() => setPts([]));
   useEffect(() => { if (!wiz.busy) void load(); }, [base, wiz.busy]); // eslint-disable-line react-hooks/exhaustive-deps
+  // The scene plan, made once on opening (BUG-2117): what each scene shows, from one look at the whole script.
+  const [planning, setPlanning] = useState('');
+  const planScenes = async (force: boolean) => {
+    setPlanning(force ? 'Planning the scenes again…' : 'Planning what each scene shows…');
+    const a = await attempt(api<AudioState>(`${base}/audio/scenes`, { method: 'POST', json: { force } }), 'Scene plan');
+    setPlanning('');
+    if (a) show(a);
+  };
+  const findVisuals = async () => {
+    setPlanning('Finding every visual — searching, checking each picture, drawing the charts and paper cuts…');
+    const a = await attempt(api<AudioState>(`${base}/audio/scenes/find`, { method: 'POST' }), 'Find the visuals');
+    setPlanning('');
+    if (a) show(a);
+  };
+  useEffect(() => { void planScenes(false); }, [base]); // eslint-disable-line react-hooks/exhaustive-deps
+  const visual = (pts ?? []).filter(p => p.scene && p.scene.kind !== 'text').length;
   const remake = async (refresh: boolean) => {
+    if (!await confirmRebuild(wiz)) return;
     setBusy(true);
     if (refresh && tick.length) await attempt(api(`${base}/audio/refresh`, { method: 'POST', json: { ids: tick, includeEdited: true } }), 'Take from the report');
     const w = await attempt(api<Wiz>(`${base}/rerender`, { method: 'POST' }), 'Render');
@@ -426,6 +492,7 @@ function AudioStep({ base, wiz, onWiz }: { base: string; wiz: Wiz; onWiz: (w: Wi
     <section className="flex-1 min-w-0 flex flex-col gap-2 max-w-[1200px]">
       <div className="flex items-center gap-2 flex-wrap">
         <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400">The voice-over — from the report as it stands now</span>
+        <PlayAll points={pts ?? []} />
         <label className="ml-auto flex items-center gap-1 text-[11px] text-slate-300"><input type="checkbox" disabled={!pts?.length} checked={!!pts?.length && tick.length === pts.length}
           onChange={e => setTick(e.target.checked ? (pts ?? []).map(p => p.itemId) : [])} />Select all points</label>
         <button className={`${btn} border-fuchsia-600 text-fuchsia-100`} disabled={busy || wiz.busy || !tick.length} onClick={() => void remake(true)}>
@@ -441,7 +508,7 @@ function AudioStep({ base, wiz, onWiz }: { base: string; wiz: Wiz; onWiz: (w: Wi
             <span key={x.key} className={x.changed ? 'text-amber-200' : 'text-slate-500'}>{x.label}: {x.changed ? <>{String(x.was)} → <b>{String(x.now)}</b></> : String(x.now)}</span>
           ))}
         </div>
-        <span className="text-[10px] text-slate-500">Also picked up: the closing line, your pronunciations, the species pictures and the thumbnails you chose.</span>
+        <span className="text-[10px] text-slate-500">Also picked up: the closing line, your pronunciations, the scene plan's visuals and the thumbnails you chose.</span>
       </div>
       <div className="rounded border border-slate-800 p-2 flex flex-col gap-1">
         <span className="text-[10px] uppercase tracking-wider text-slate-500">Closing line ({plugLang}) — said at the end of the last point of EVERY video, not just this one</span>
@@ -450,8 +517,16 @@ function AudioStep({ base, wiz, onWiz }: { base: string; wiz: Wiz; onWiz: (w: Wi
           <button className={`${btn} border-amber-600 text-amber-100`} disabled={!plug || !plugText.trim() || plugText.trim() === (plug?.[plugLang] ?? '').trim()} onClick={() => void savePlug()}>Save for all videos</button>
         </div>
       </div>
+      <div className="rounded border border-slate-800 p-2 flex items-center gap-2 flex-wrap text-[11px]">
+        <span className="text-[10px] uppercase tracking-wider text-slate-500">Scene plan</span>
+        <span className="text-slate-300">{visual} of {pts?.length ?? 0} scenes show a visual, the rest are text scroll. Each point&apos;s tone follows how harsh it is, unless you pick one.</span>
+        <button className={`${btn} ml-auto border-sky-700 text-sky-100`} disabled={!!planning || !pts?.length} onClick={() => void findVisuals()} title="Searches each picture, has Gemini check it shows what the scene means, looks up the studies and the figures, and draws the paper cuts and charts. The render does this too.">Find all visuals now</button>
+        <button className={`${btn} border-slate-700 text-slate-300`} disabled={!!planning} onClick={() => void planScenes(true)} title="One new look at the whole script: new visuals and new tones (your own changes to a scene are kept while its text is the same)">Plan again</button>
+        {planning && <span className="w-full text-sky-300">{planning}</span>}
+      </div>
       {wiz.busy && <span className="text-amber-300 text-[12px]">⏳ Remaking — {wiz.state}. The points refresh when it is done.</span>}
       {wiz.error && !wiz.busy && <span className="text-rose-300 text-[12px]">⚠️ {wiz.error}</span>}
+      {welcome && <WelcomePoint base={base} heading={welcome.heading} body={welcome.body} onSaved={() => void load()} />}
       {!pts ? <span className="text-slate-500">Loading…</span> : pts.map((p, n) => (
         <AudioPointCard key={p.itemId} p={p} n={n} base={base} lang={lang} tones={tones} ticked={tick.includes(p.itemId)}
           onTick={() => toggle(p.itemId)} onSaved={() => void load()} onSample={setCardSample} />
@@ -516,24 +591,20 @@ function AudioPointCard({ p, n, base, lang, tones, ticked, onTick, onSaved, onSa
     setBusy('');
     if (r) { lastSample.current = { words: r.words, nHeading: r.nHeading, tag: r.tag, color: r.color, map: r.map ?? null }; setVoice(r.url); window.setTimeout(() => void audioRef.current?.play(), 50); }
   };
-  const [label, cls] = STATE[p.state];
   return (
     <div className={`rounded border p-2 flex flex-col gap-1.5 ${ticked ? 'border-amber-600' : 'border-slate-800'}`}>
       <div className="flex items-center gap-2">
         <label className="flex items-center gap-1.5 text-[12px] text-slate-200"><input type="checkbox" checked={ticked} onChange={onTick} />Point {n + 1}</label>
-        <span className={`text-[10px] px-1.5 rounded ${cls}`}>{label}</span>
-        {p.edited && <span className="text-[10px] px-1.5 rounded bg-sky-900/50 text-sky-200">edited by hand{ticked ? ' — will be replaced' : ' — kept'}</span>}
         {voice && <audio ref={audioRef} src={voice} controls preload="none" className="ml-auto h-7 w-[320px]"
           onPlay={() => lastSample.current && onSample({ ...lastSample.current, audio: audioRef.current })} />}
       </div>
-      <div className="grid grid-cols-2 gap-3 text-[11px]">
-        <div className="flex flex-col gap-0.5"><span className="text-[10px] uppercase tracking-wider text-slate-500">The report now</span><span className="font-semibold text-slate-100">{p.reportHeading}</span><span className="text-slate-300 whitespace-pre-wrap">{p.reportText}</span></div>
+      <div className="text-[11px]">
         <div className="flex flex-col gap-1">
           <div className="flex items-center gap-2">
             <span className="text-[10px] uppercase tracking-wider text-slate-500">What the voice reads — edit it, sample it</span>
             <label className="ml-auto flex items-center gap-1 text-[11px] text-slate-400" title={tones.works ? 'How this point is said. Sample to hear it.' : 'The current voice model ignores tone (Settings → Voice → a v3/v4 ElevenLabs model uses it)'}>Tone
               <select value={p.tone} disabled={!!busy} onChange={e => void setTone(e.target.value)} className="bg-[#0d1117] border border-slate-700 rounded px-1 py-0.5 text-[11px] text-slate-100">
-                <option value="">Settings ({tones.def})</option>
+                <option value="">{p.autoTone ? `Auto by intensity (${p.autoTone})` : `Settings (${tones.def})`}</option>
                 {tones.list.map(t => <option key={t} value={t}>{t}</option>)}
               </select>
               {!tones.works && <span className="text-amber-300">ignored by this model</span>}
@@ -544,11 +615,14 @@ function AudioPointCard({ p, n, base, lang, tones, ticked, onTick, onSaved, onSa
           <div className="flex gap-1.5">
             <button className={`${btn} border-slate-700 text-slate-200`} disabled={!!busy || !dirty} onClick={() => void save()}>{busy === 'save' ? 'Saving…' : 'Save'}</button>
             <button className={`${btn} border-fuchsia-600 text-fuchsia-100`} disabled={!!busy} onClick={() => void sample()} title="Voices this point as the render will (ElevenLabs, billed when the text changed); the remake then reuses it">{busy === 'sample' ? 'Voicing…' : dirty ? '▶ Save & sample' : '▶ Sample'}</button>
+            <Est parts={[['voice', 1]]} note="Nothing when the text is unchanged: the voice file is reused." />
             <TakeRecorder base={base} itemId={p.itemId} n={n} dirty={dirty} save={save} />
+            <PointPreview base={base} itemId={p.itemId} n={n} dirty={dirty} save={save} />
             {dirty &&<span className="text-[10px] text-amber-300 self-center">not saved</span>}
           </div>
         </div>
       </div>
+      {p.scene && <SceneRow s={p.scene} base={base} itemId={p.itemId} onSaved={onSaved} />}
       {/* Countries named in the text: a map tour that zooms to each one as it is said (BUG-2090). */}
       {(p.countries?.length ?? 0) > 0 && (
         <label className="flex items-center gap-2 border-t border-slate-800 pt-1.5 text-[11px] text-slate-300">
@@ -563,6 +637,7 @@ function AudioPointCard({ p, n, base, lang, tones, ticked, onTick, onSaved, onSa
           <textarea value={prompt} onChange={e => setPrompt(e.target.value)} rows={1}
             placeholder="e.g. the NIDDK logo when he says NIDDK; a photo of Dr Esposito" className="flex-1 resize-y bg-[#0d1117] border border-slate-700 rounded px-2 py-1 text-[12px] text-slate-100" />
           <button className={`${btn} border-sky-700 text-sky-100`} disabled={searching || !prompt.trim()} onClick={() => void findPics()}>{searching ? 'Searching…' : 'Find pictures'}</button>
+          <Est parts={[['pictureSearch', 1]]} />
         </div>
         {p.pics.length > 0 && (
           <div className="flex gap-2 flex-wrap">
@@ -592,6 +667,170 @@ function AudioPointCard({ p, n, base, lang, tones, ticked, onTick, onSaved, onSa
           </div>
         ))}
       </div>
+    </div>
+  );
+}
+
+// The pre-flight (GAP-18): what the next render will redo and roughly what it costs, before anything is spent, and
+// "keep this video's voice settings" (GAP-19). Every video is at least ten minutes (2026-12-03), so its planned length
+// is shown against that floor.
+interface PreflightState {
+  plannedSec: number; floorSec: number; underFloor: boolean; voices: number; clipsToTranscribe: number; usd: number;
+  points: Array<{ itemId: string; translate: boolean; lengthen: boolean; latinise: boolean; voice: boolean; pictures: boolean }>;
+  keepSettings: boolean; voiceSettingsChanged: boolean; nothingChanged: boolean; blocking: string[];
+}
+const mmss = (s: number) => `${Math.floor(s / 60)}:${String(Math.round(s % 60)).padStart(2, '0')}`;
+
+function Preflight({ base, keep, onKeep, stamp }: { base: string; keep: boolean; onKeep: (v: boolean) => void; stamp: string }) {
+  const [pf, setPf] = useState<PreflightState | null>(null);
+  useEffect(() => {
+    let live = true;
+    void api<PreflightState>(`${base}/preflight?keepSettings=${keep ? 1 : 0}`).then(r => { if (live) setPf(r); }).catch(() => {});
+    return () => { live = false; };
+  }, [base, keep, stamp]);
+  if (!pf) return null;
+  const n = (k: 'lengthen' | 'translate' | 'latinise' | 'pictures') => pf.points.filter(p => p[k]).length;
+  return (
+    <div className="rounded border border-slate-800 bg-slate-900/40 p-2 flex flex-col gap-1 text-[11px]">
+      <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400">Before rendering</span>
+      <span className={pf.underFloor ? 'text-amber-300' : 'text-slate-300'}>
+        Planned length <b className="tabular-nums">{mmss(pf.plannedSec)}</b> · the floor is {mmss(pf.floorSec)}{pf.underFloor ? ' — it will run short' : ''}</span>
+      {pf.nothingChanged ? <span className="text-emerald-300">Nothing changed since the last render: no voice, no transcription, no new encode.</span> : (
+        <span className="text-slate-300">
+          Redone: {pf.voices} of {pf.points.length} voice-overs{n('lengthen') ? ` · ${n('lengthen')} lengthened by Gemini` : ''}{n('translate') ? ` · ${n('translate')} translated` : ''}
+          {n('latinise') ? ` · ${n('latinise')} English words fixed` : ''}{n('pictures') ? ` · pictures found for ${n('pictures')}` : ''}{pf.clipsToTranscribe ? ` · ${pf.clipsToTranscribe} clips transcribed` : ''}
+          {' · about '}<b className="tabular-nums">${pf.usd.toFixed(2)}</b></span>
+      )}
+      {(pf.voiceSettingsChanged || keep) && (
+        <label className="flex items-center gap-2 text-slate-300" title="Settings changed since this video was made. Keep its own voice, pace, tone and look instead of re-voicing every point.">
+          <input type="checkbox" checked={keep} onChange={e => onKeep(e.target.checked)} /> Keep this video&apos;s own voice settings
+        </label>
+      )}
+      {pf.blocking.map(b => <span key={b} className="text-rose-300">⛔ {b}</span>)}
+    </div>
+  );
+}
+
+// The teaser (2026-12-03): up to 3:00 cut from the reviewed render, ending on "Watch the full video on YouTube". It goes to
+// Instagram as a Reel and to YouTube as a Short (Private), both pointing to the full video. Never the full video there.
+export interface TeaserState {
+  url: string; length: number; at: number; current: boolean; reviewed: boolean; fullOnYouTube: string;
+  youtube: { state?: string; url?: string; error?: string; progress?: number };
+}
+
+function TeaserBox({ base, youtubeDone, onState }: { base: string; youtubeDone: boolean; onState: (t: TeaserState | null) => void }) {
+  const [t, setT] = useState<TeaserState | null>(null);
+  const [busy, setBusy] = useState<'' | 'cut' | 'review' | 'yt'>('');
+  const take = (x: TeaserState | null) => { setT(x); onState(x); };
+  const load = () => api<TeaserState>(`${base}/teaser`).then(take).catch(() => {});
+  useEffect(() => { void load(); }, [base, youtubeDone]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => {
+    if (!t?.youtube?.state || !['uploading', 'verifying'].includes(t.youtube.state)) return;
+    const id = window.setInterval(() => void load(), 5000);
+    return () => window.clearInterval(id);
+  }, [t?.youtube?.state]); // eslint-disable-line react-hooks/exhaustive-deps
+  const act = async (what: 'cut' | 'review' | 'yt') => {
+    setBusy(what);
+    const path = what === 'cut' ? `${base}/teaser` : what === 'review' ? `${base}/teaser/review` : `${base}/teaser/youtube`;
+    const r = await attempt(api<TeaserState>(path, { method: 'POST', json: what === 'review' ? { at: t?.at } : {} }),
+      what === 'cut' ? 'Cut the teaser' : what === 'review' ? 'Mark the teaser watched' : 'Upload the teaser Short');
+    setBusy('');
+    if (r) take(r);
+  };
+  const ytState = t?.youtube?.state;
+  return (
+    <div className="mt-1 rounded border border-slate-800 p-2 flex flex-col gap-1.5 text-[11px]">
+      <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400">The teaser — up to 3:00, to Instagram and YouTube Shorts</span>
+      <div className="flex items-start gap-3">
+        {t?.url ? <video key={`${t.url}@${t.at}`} src={`${t.url}?v=${t.at}`} controls preload="metadata" className="h-[40vh] max-h-[460px] aspect-[9/16] bg-black rounded" />
+          : <Missing aspect="9:16" text="No teaser yet" />}
+        <div className="flex flex-col gap-1.5 max-w-[380px]">
+          <span className="text-slate-400">The opening of the full video, then five seconds of “Watch the full video on YouTube”. It is cut from the newest render, so cut it again after a new render.</span>
+          <button className={`${btn} self-start border-fuchsia-600 text-fuchsia-100`} disabled={!!busy} onClick={() => void act('cut')}>
+            {busy === 'cut' ? 'Cutting…' : t?.url ? (t.current ? 'Cut it again' : 'Cut it from the new render') : '✂ Cut the teaser'}</button>
+          {t?.url && t.current && (t.reviewed ? <span className="text-emerald-300">✓ Watched — Instagram can take it.</span>
+            : <button className={`${btn} self-start border-emerald-600 text-emerald-100`} disabled={!!busy} onClick={() => void act('review')}>✓ I watched the teaser — looks right</button>)}
+          {t?.url && t.current && (ytState === 'done' && t.youtube.url
+            ? <span className="text-emerald-300">▶ Teaser Short on YouTube (Private): <a className="underline" href={t.youtube.url} target="_blank" rel="noreferrer">{t.youtube.url}</a></span>
+            : ytState && ['uploading', 'verifying'].includes(ytState) ? <span className="text-sky-300 animate-pulse">⏳ Uploading the teaser Short…</span>
+            : <button className={`${btn} self-start border-red-500 text-red-100`} disabled={!!busy || !t.fullOnYouTube} onClick={() => void act('yt')}
+                title={t.fullOnYouTube ? 'Private, with the full video’s link at the top of its description and #Shorts' : 'Upload the full video to YouTube first: the Short links to it'}>
+                {busy === 'yt' ? 'Sending…' : 'Upload the teaser as a YouTube Short (Private)'}</button>)}
+          {ytState === 'failed' && <span className="text-rose-300">{t?.youtube.error}</span>}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+
+// Every point's voice-over, one after the other (Nishad, 2026-12-03): the narration heard as the video will run it,
+// without a render. Points with no voice yet are skipped and named.
+function PlayAll({ points }: { points: Array<{ itemId: string; voice: string; heading: string }> }) {
+  const list = points.filter(p => p.voice);
+  const [at, setAt] = useState<number | null>(null);
+  const ref = useRef<HTMLAudioElement>(null);
+  useEffect(() => { setAt(null); }, [points.map(p => p.voice).join('|')]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => {
+    const a = ref.current;
+    if (!a || at === null) return;
+    a.src = list[at].voice;
+    void a.play().catch(() => setAt(null));
+  }, [at]); // eslint-disable-line react-hooks/exhaustive-deps
+  const next = () => setAt(n => (n !== null && n + 1 < list.length ? n + 1 : null));
+  const missing = points.length - list.length;
+  return (
+    <span className="flex items-center gap-2 text-[11px]">
+      <audio ref={ref} onEnded={next} onError={next} className="hidden" />
+      {at === null
+        ? <button className={`${btn} border-sky-600 text-sky-100`} disabled={!list.length} onClick={() => setAt(0)}
+            title="Every point's voice-over in order, as the video runs them">▶ Play all{list.length ? ` (${list.length})` : ''}</button>
+        : <>
+            <button className={`${btn} border-rose-600 text-rose-100`} onClick={() => { ref.current?.pause(); setAt(null); }}>■ Stop</button>
+            <span className="text-sky-200">Point {points.indexOf(list[at]) + 1} of {points.length}{list[at].heading ? ` — ${list[at].heading.slice(0, 50)}` : ''}</span>
+            <button className="text-slate-400 hover:text-slate-200" onClick={next} title="Skip to the next point">⏭</button>
+          </>}
+      {missing > 0 && at === null && <span className="text-slate-500">{missing} point{missing === 1 ? '' : 's'} not voiced yet</span>}
+    </span>
+  );
+}
+
+// The scene's visual in the plan (BUG-2117): its kind and what is looked for are changed here (found again at once);
+// why Gemini chose it and what was found are shown beside it.
+function SceneRow({ s, base, itemId, onSaved }: { s: SceneBrief; base: string; itemId: string; onSaved: () => void }) {
+  const [look, setLook] = useState(s.look);
+  const [busy, setBusy] = useState(false);
+  useEffect(() => setLook(s.look), [s.look]);
+  const save = async (kind: SceneKind, query?: string) => {
+    setBusy(true);
+    const r = await attempt(api(`${base}/audio/scenes`, { method: 'PUT', json: { itemId, kind, query } }), 'Scene');
+    setBusy(false);
+    if (r) onSaved();
+  };
+  const what = { picture: 'Search for', incident: 'Event', study: 'Study as cited', chart: 'Figures to chart', text: '' }[s.kind];
+  return (
+    <div className="flex flex-col gap-1 border-t border-slate-800 pt-1.5 text-[11px]">
+      <div className="flex items-center gap-2 flex-wrap">
+        <span className="text-[10px] uppercase tracking-wider text-slate-500">Scene {s.scene} shows</span>
+        <select value={s.kind} disabled={busy} onChange={e => void save(e.target.value as SceneKind)} className="bg-[#0d1117] border border-slate-700 rounded px-1 py-0.5 text-[11px] text-slate-100">
+          {SCENE_KINDS.map(([k, label]) => <option key={k} value={k}>{label}{k === s.suggested && k !== 'text' ? ' (suggested)' : ''}</option>)}
+        </select>
+        {s.kind !== 'text' && <>
+          <span className="text-slate-500">{what}</span>
+          <input value={look} onChange={e => setLook(e.target.value)} onKeyDown={e => { if (e.key === 'Enter') void save(s.kind, look); }}
+            className="flex-1 min-w-[200px] bg-[#0d1117] border border-slate-700 rounded px-2 py-0.5 text-[11px] text-slate-100" />
+          <button className={`${btn} border-sky-700 text-sky-100`} disabled={busy || look.trim() === s.look} onClick={() => void save(s.kind, look)}>{busy ? 'Finding…' : 'Find'}</button>
+        </>}
+        <span className="text-slate-500">value {s.value}/10 · intensity {s.intensity}/3{s.edited ? ' · changed by you' : ''}{s.stale ? ' · text changed since: planned again at the next render' : ''}</span>
+      </div>
+      {s.kind !== 'text' && <div className="flex items-center gap-2">
+        {s.url && <img src={s.url} alt="" className="h-16 w-10 object-cover rounded border border-slate-700" />}
+        {s.clip && <video src={s.clip} muted loop autoPlay playsInline className="h-16 w-10 object-cover rounded border border-slate-700 bg-black" />}
+        <span className="text-slate-400">{s.reason}{s.mention ? ` — at “${s.mention}”` : ''}</span>
+        {s.title && <span className="text-slate-200 truncate max-w-[320px]" title={s.title}>· {s.title}</span>}
+        {s.error && <span className="text-amber-300">· not found: {s.error}</span>}
+        {!s.url && !s.clip && !s.error && <span className="text-slate-500">· found at the next render, or press Find all visuals now</span>}
+      </div>}
     </div>
   );
 }

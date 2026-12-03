@@ -4,6 +4,7 @@ Telegram copy of a render. (The range Short builder that lived here was removed,
 import asyncio
 import json
 import logging
+import re
 import shutil
 import subprocess
 import threading
@@ -223,7 +224,50 @@ def _listing(lines, ends, lo=0, hi=None):
 MODERN_ML = ('\n\nMALAYALAM STYLE: modern, the way contemporary Malayalees actually talk and write today — never dictionary coinages, '
              'Sanskritised or textbook terms nobody says ("active ingredient" is not "സജീവ ഘടകം": say "ഔഷധഗുണമുള്ള രാസവസ്തു", or keep '
              'the English term in English letters). Between a stiff Malayalam word and the everyday English one Malayalees use in speech, '
-             'use the everyday English word.')
+             'use the everyday English word. An English word with a Malayalam suffix is joined with a hyphen, and after a word ending in a '
+             'vowel sound the suffix starts with യ, never വ: "Tokyo-യിൽ", "Germany-യിൽ", "Moscow-യിൽ" (വ only after a final u sound: '
+             '"Peru-വിൽ"). After an English word ending in n, the dative is "-ന്" and the genitive "-ന്റെ": "Nicotine-ന്", "Morphine-ന്റെ".')
+
+
+_KEY_END = re.compile(r'\s*:')
+_VALUE_END = re.compile(r'\s*(?:[}\]]|,\s*["{\[]|$)')
+
+
+_BARE_KEY = re.compile(r'(^\s*|\{\s*)([A-Za-z_]\w*)(\s*:)', re.M)
+
+
+def _quote_bare_keys(text):
+    """`{ heading: "…" }` → `{ "heading": "…" }`: Gemini sometimes drops the quotes round a key on its own line."""
+    return _BARE_KEY.sub(r'\1"\2"\3', text)
+
+
+def _escape_stray_quotes(text):
+    """Gemini leaves a quote inside a string unescaped when the text it rewrites quotes someone ("…" said the speaker)
+    (BUG-2105). Inside a string, a quote is the closing one only when the JSON structure a key or a value ends with
+    follows it; any other is escaped."""
+    out, in_str, is_key, i, prev, nest = [], False, False, 0, '', []
+    while i < len(text):
+        c = text[i]
+        if in_str and c == '\\':
+            out.append(text[i:i + 2])
+            i += 2
+            continue
+        if not in_str and c in '{[':
+            nest.append(c)
+        elif not in_str and c in '}]' and nest:
+            nest.pop()
+        if c == '"':
+            if not in_str:
+                in_str, is_key = True, prev in ('{', ',') and nest[-1:] == ['{']
+            elif (_KEY_END if is_key else _VALUE_END).match(text, i + 1):
+                in_str = False
+            else:
+                c = '\\"'
+        elif not in_str and not c.isspace():
+            prev = c
+        out.append(c)
+        i += 1
+    return ''.join(out)
 
 
 def _ask(prompt, temperature=0.4, images=()):
@@ -239,8 +283,13 @@ def _ask(prompt, temperature=0.4, images=()):
         r = client.models.generate_content(model=analysis.DEFAULT_MODEL, contents=contents,
                                            config={'temperature': temperature, 'response_mime_type': 'application/json',
                                                    'max_output_tokens': 65536})
+        text = analysis._strip(r.text or '')
         try:
-            return json.loads(analysis._strip(r.text or ''))
+            return json.loads(text)
+        except ValueError:
+            pass
+        try:
+            return json.loads(_escape_stray_quotes(_quote_bare_keys(text.replace("\\'", "'"))))
         except ValueError:
             reason = r.candidates[0].finish_reason if r.candidates else None
             log.info('unreadable Gemini reply (attempt %d, %s, %d chars)', attempt + 1, reason, len(r.text or ''))

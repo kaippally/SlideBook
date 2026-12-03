@@ -10,7 +10,8 @@
     "noEmit": true,
     "isolatedModules": true,
     "resolveJsonModule": true,
-    "types": ["vite/client"]
+    "types": ["vite/client"],
+    "paths": { "@sm/*": ["../../StudioMate/client/src/lib/*"] }
   },
   "include": ["src"]
 }

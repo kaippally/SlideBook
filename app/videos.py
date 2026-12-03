@@ -28,6 +28,17 @@ async def publish(video_id):
         await core.broadcast({'type': 'video', 'video': payload(v)})
 
 
+def url_hash(url):
+    """The address a deleted video is remembered by: SHA-256 of its normalised key (core.video_key)."""
+    import hashlib
+    return hashlib.sha256(core.video_key(url).encode('utf-8')).hexdigest()
+
+
+def forget_for_good(v):
+    """A video deleted from the library: Telegram never picks it up again (BUG-2120)."""
+    db.ignore_video(url_hash(v['url']), core.video_key(v['url']), v['url'], v.get('title') or '')
+
+
 async def ingest(url, origin, tg=None, sender=None):
     v, created = db.add_video(url, origin, tg)
     if not created and tg:

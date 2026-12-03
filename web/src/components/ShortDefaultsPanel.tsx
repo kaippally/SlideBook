@@ -4,6 +4,7 @@ import { useVideos } from '../lib/videos';
 import { Dialog, attempt, notify } from './Dialog';
 import { RenderQueue } from './RenderQueue';
 import { FramingDialog } from './FramingDialog';
+import { Est } from './AiCost';
 
 // The Reports tab's right panel: what every report short is made with (outro, background score, AI voice, look),
 // the selected point's script and voice-over, and the queue of report shorts being made.
@@ -179,8 +180,9 @@ export function ShortDefaultsPanel({ runId, itemId, lang, onLang, onPreview, onM
             <div className="flex flex-wrap gap-1">
               <button className={btn} disabled={!dirty} onClick={() => void saveScript()}>Save script</button>
               <button className={`${btn} border-sky-700 text-sky-200`} disabled={voicing} onClick={() => void playVoice()}>{voicing ? 'Making the voice…' : '▶ Play voice-over'}</button>
-              <button className={`${btn} border-fuchsia-600 text-fuchsia-100`} disabled={locked} onClick={() => void make(false)}>Make {lang === 'Malayalam' ? 'മലയാളം' : 'English'} short</button>
-              <button className={btn} disabled={locked} title="Render this point again with the current defaults and script" onClick={() => void make(true)}>Remake</button>
+              <Est parts={[['voice', 1]]} note="Nothing when the text is unchanged: the voice file is reused." />
+              <button className={`${btn} border-fuchsia-600 text-fuchsia-100`} disabled={locked} onClick={() => void make(false)}>Draft a {lang === 'Malayalam' ? 'മലയാളം' : 'English'} video</button>
+              <button className={btn} disabled={locked} title="Make this point's draft again — its render, if any, is deleted (asks first)" onClick={() => void make(true)}>Start over</button>
               <button className={btn} disabled={locked} title="Pick the face the 9:16 crop follows, instead of whoever is talking" onClick={() => setFraming(true)}>Who to follow…</button>
             </div>
             {framing && runId && <FramingDialog runId={runId} itemId={itemId} lang={lang} onClose={() => setFraming(false)} onMake={onMake} />}
@@ -189,13 +191,13 @@ export function ShortDefaultsPanel({ runId, itemId, lang, onLang, onPreview, onM
       </Section>
 
       {runId && tags.length > 0 && (
-        <Section title="Make many">
+        <Section title="Draft many">
           <div className="flex gap-1">
             <select value={tag} onChange={e => setTag(e.target.value)} className={field}>
               <option value="">Every timed point</option>
               {tags.map(t => <option key={t} value={t}>All {t}</option>)}
             </select>
-            <button className={`${btn} shrink-0 border-fuchsia-600 text-fuchsia-100`} disabled={locked} onClick={() => void makeAll()}>Make all</button>
+            <button className={`${btn} shrink-0 border-fuchsia-600 text-fuchsia-100`} disabled={locked} onClick={() => void makeAll()}>Draft every point</button>
           </div>
         </Section>
       )}
@@ -245,7 +247,7 @@ export function ShortDefaultsPanel({ runId, itemId, lang, onLang, onPreview, onM
           </Row>
           <Row label="Tone">
             <select value={d.tone || 'plain'} onChange={e => patch({ tone: e.target.value })} className={field} title="How ElevenLabs v3/v4 delivers the script (an audio tag it acts, not reads). Gemini ignores it.">
-              {['sarcastic', 'mocking', 'deadpan', 'angry', 'plain'].map(t => <option key={t} value={t}>{t}</option>)}
+              {['angry sarcastic', 'sarcastic', 'mocking', 'deadpan', 'angry', 'plain'].map(t => <option key={t} value={t}>{t}</option>)}
             </select>
           </Row>
           <Row label="Pace"><select value={d.pace} onChange={e => patch({ pace: e.target.value })} className={field}>{paces.map(v => <option key={v}>{v}</option>)}</select></Row>

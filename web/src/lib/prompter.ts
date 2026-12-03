@@ -1,3 +1,5 @@
+import { api } from './api';
+
 // The teleprompter's voice following (BUG-2098): the last few heard words are matched, loosely, against the script
 // near where the reader is, and the reader is placed after the best match. Forward is easy, a jump back (restarting
 // a sentence) needs more agreement, a far jump either way is never taken.
@@ -39,4 +41,11 @@ export function follow(script: string[], pos: number, heard: string[]): number |
     if (best === null || rank > bestScore) { best = e + 1; bestScore = rank; }
   }
   return best;
+}
+
+
+/** Opens the teleprompter for one point — in Edge, by the server, where it was last left (its voice following needs a
+ *  browser whose speech recognition works; BUG-2099). */
+export async function openPrompter(base: string, itemId: string, n: number) {
+  await api('/api/prompter/open', { method: 'POST', json: { base, item: itemId, n } });
 }

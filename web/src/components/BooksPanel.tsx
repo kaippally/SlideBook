@@ -1,6 +1,7 @@
 import { isCardKind } from '../lib/cardKinds';
 import { useEffect, useMemo, useState } from 'react';
 import { api, useJobs } from '../lib/api';
+import { projectHit, projectTag } from '../lib/project';
 import { CardFace } from './CardFace';
 import { DEFAULT_CARD_STYLE } from '../lib/cardStyle';
 import { Dialog, attempt, notify } from './Dialog';
@@ -99,7 +100,7 @@ export function BooksPanel({ books, viewId, liveId, stances, activeStance, onOpe
 
   const shown = useMemo(() => {
     const needle = q.trim().toLowerCase();
-    const list = books.filter(b => !needle || b.title.toLowerCase().includes(needle) || b.sourceTitle.toLowerCase().includes(needle));
+    const list = books.filter(b => !needle || b.title.toLowerCase().includes(needle) || b.sourceTitle.toLowerCase().includes(needle) || projectHit(needle, b.recordId));
     const dir = prefs.asc ? 1 : -1;
     list.sort((a, b) => dir * (prefs.sort === 'name' ? a.title.localeCompare(b.title) : prefs.sort === 'pages' ? a.pageCount - b.pageCount : a.createdAt - b.createdAt));
     return list;
@@ -129,7 +130,7 @@ export function BooksPanel({ books, viewId, liveId, stances, activeStance, onOpe
     if (listMode) {
       return (
         <div key={b.id} onClick={e => click(e, b)} className={`group relative grid grid-cols-[minmax(0,1fr)_3rem_3rem] gap-2 px-2 py-1 border-l-2 cursor-pointer text-[11px] ${picked ? 'border-amber-500 bg-amber-950/30' : live ? 'border-emerald-500 bg-emerald-950/30' : open ? 'border-sky-500 bg-sky-950/20' : 'border-transparent hover:bg-slate-900'}`}>
-          <span className="truncate text-slate-200" title={b.sourceTitle}>{b.title}</span>
+          <span className="truncate text-slate-200" title={b.sourceTitle}>{b.recordId ? <span className="mr-1 font-mono text-amber-200">{projectTag(b.recordId)}</span> : null}{b.title}</span>
           <span className="text-right tabular-nums text-slate-400">{b.pageCount}</span>
           <span className="text-right tabular-nums text-slate-500">{b.cards}</span>
           {actions}
@@ -141,7 +142,7 @@ export function BooksPanel({ books, viewId, liveId, stances, activeStance, onOpe
         <Cover b={b} w={prefs.size - 4} />
         <div className="px-1.5 py-1">
           <div className="text-[11px] text-slate-200 leading-tight line-clamp-2" title={b.title}>{b.title}</div>
-          <div className="text-[9px] text-slate-500 mt-0.5">{b.pageCount} pages · {b.cards} cards</div>
+          <div className="text-[9px] text-slate-500 mt-0.5">{b.recordId ? <span className="mr-1 font-mono text-amber-200">{projectTag(b.recordId)}</span> : null}{b.pageCount} pages · {b.cards} cards</div>
         </div>
         {live && <span className="absolute top-1 left-1 px-1.5 rounded bg-emerald-600 text-[9px] font-bold text-white">ON AIR</span>}
         {actions}

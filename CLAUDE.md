@@ -1,13 +1,15 @@
 # SlideBook — CLAUDE.md (router)
 
-SlideBook is Nishad's (he/him) standalone Windows app at `C:\KC_Assets\SlideBook`: a video link becomes a book of 3D fact-check and fallacy cards (OBS browser source `http://127.0.0.1:8780/output`), Claude-written reports, and vertical report shorts. Python 3.13 + aiohttp + pywebview backend in `app/`, React + Vite + Tailwind in `web/src`, SQLite in `data/`. It is driven from StudioMate's Telegram bot; StudioMate's PM2, file-lock and ObsApi rules do not apply here.
+SlideBook is Nishad's (he/him) standalone Windows app at `C:\KC_Assets\SlideBook`: a reaction-video workshop in ONE window (since 2026-12-03). A video link is analysed — transcribed and scored for virality, nothing else spent — then, on the operator's Debunk, fact-checked by Claude into one report in the video's language and drafted into videos of at least ten minutes (a series of episodes if asked), finished in the wizard tabs, uploaded Private to YouTube, with a ≤ 3:00 teaser to Instagram and YouTube Shorts. Slide books of 3D fact-check cards for OBS (`http://127.0.0.1:8780/output`) are made only on request, in the Slides tab. Python 3.13 + aiohttp + pywebview backend in `app/`, React + Vite + Tailwind in `web/src`, SQLite in `data/`. It is driven from StudioMate's Telegram bot; StudioMate's PM2, file-lock and ObsApi rules do not apply here.
 
 ## 1. Read first
 
-1. **The fix plan** — [docs/FIX_PLAN.md](docs/FIX_PLAN.md): the 2026-11-29 review, every known bug and gap as a numbered item (SB-01 …) with evidence, cause, fix and a check. Take one item, finish it, tick it there.
-2. **The design record** — StudioMate `data/docs/MODULES/SLIDEBOOK_PLAN.md` §11–§15: what was built, why, and what is deliberately not.
-3. **The manuals** — [README.md](README.md) (build, run, data), [HELP.md](HELP.md) (what the operator sees; also served to the Telegram Mini App).
-4. **The bot side** — StudioMate `data/docs/MODULES/TELEGRAM.md` §6.4–§7.4.3 for every event and route between the two apps.
+1. **The canonical TODO** — [docs/TODO.md](docs/TODO.md): what is open, in order, and what was built but never run. Read it before touching any code; tick what you finish, add what you find (StudioMate DIRECTIVE_PRINCIPLES §1).
+2. **The fix plan** — [docs/FIX_PLAN.md](docs/FIX_PLAN.md): the 2026-11-29 review, every known bug and gap as a numbered item (SB-01 …) with evidence, cause, fix and a check. Take one item, finish it, tick it there.
+3. **The gap review** — [docs/GAP_REVIEW.md](docs/GAP_REVIEW.md): the 2026-12-03 review of intent, workflow, screens, token use and duplication (GAP-01 …), each with an empty **Findings** slot for the agent who takes it. Its §9 holds Nishad's decisions of 2026-12-03 (one window with progressive tabs, ten-minute videos, Analyse → Virality → Debunk, no automatic slide books); implement them, never re-ask.
+4. **The design record** — StudioMate `data/docs/MODULES/SLIDEBOOK_PLAN.md` §11–§15: what was built, why, and what is deliberately not.
+5. **The manuals** — [README.md](README.md) (build, run, data), [HELP.md](HELP.md) (what the operator sees; also served to the Telegram Mini App).
+6. **The bot side** — StudioMate `data/docs/MODULES/TELEGRAM.md` §6.4–§7.4.3 for every event and route between the two apps.
 
 ## 2. Hard rules
 
@@ -18,4 +20,5 @@ SlideBook is Nishad's (he/him) standalone Windows app at `C:\KC_Assets\SlideBook
 5. **UI:** Tailwind for static styles; dialogs through `components/Dialog.tsx` (`Dialog`, `askConfirm`, `notify`); Esc closes, Enter accepts; no `alert()`/`confirm()`.
 6. **AI:** nothing but the script goes to the voice provider (Gemini TTS or ElevenLabs — `tts.provider()`, never a second code path elsewhere); Malayalam text keeps English terms in English letters and never adds a bracketed meaning; report shorts upload to YouTube as Private only.
 7. **Nothing a panel shows may disappear when the UI is reorganised.** A dialog may EDIT what a panel shows; it never hides it. When a form moves into a dialog, the panel keeps every piece of information read-only (2026-11-30, BUG-2010: the Upload rewrite hid the titles, the description, the thumbnail prompt and the studies). Before marking a UI change done, open the page in Playwright and click every link and button the change touched — a popup window is not a WebView2 window (links need `lib/open.ts`). The pure-function tests in `tests\` run on every build; a change to a tag, a filter or a text block gets a case there first.
-8. **Dev:** `.venv\Scripts\python.exe app\server.py` (API on :8780), `cd web; npm run dev` (:5280). Typecheck `npx tsc --noEmit`; compile `python -m compileall -q app`.
+8. **No AI on what Telegram drops in.** A link that arrives with no action chosen (group posts, menu-less links) goes into the library only (`/api/analyse` with `libraryOnly`): no transcript, no virality, no AI. A deleted video is remembered by URL hash (`ignored_videos`) and never picked up again. AI runs only on a button: Analyse, Debunk, Transcribe (Nishad, 2026-12-03, BUG-2120).
+9. **Dev:** `.venv\Scripts\python.exe app\server.py` (API on :8780), `cd web; npm run dev` (:5280). Typecheck `npx tsc --noEmit`; compile `python -m compileall -q app`.

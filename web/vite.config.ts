@@ -2,8 +2,13 @@ import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
 import { resolve } from 'path';
 
+// StudioMate's text-style renderer (the Thumbnail Maker's looks) is imported, never copied (StudioMate rule 7):
+// the wizard's thumbnail text wears exactly the styles saved there. One fabric for both trees.
+const STUDIOMATE_LIB = resolve(__dirname, '../../StudioMate/client/src/lib');
+
 export default defineConfig({
   plugins: [react()],
+  resolve: { alias: { '@sm': STUDIOMATE_LIB }, dedupe: ['fabric'] },
   build: {
     outDir: 'dist',
     emptyOutDir: true,
@@ -20,6 +25,7 @@ export default defineConfig({
   },
   server: {
     port: 5280,
+    fs: { allow: [resolve(__dirname, '..'), STUDIOMATE_LIB] },
     proxy: {
       '/api': 'http://127.0.0.1:8780',
       '/media': 'http://127.0.0.1:8780',

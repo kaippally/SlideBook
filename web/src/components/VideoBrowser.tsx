@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { api, subscribe, useJobs } from '../lib/api';
+import { api, subscribe } from '../lib/api';
 import type { Transcript, VideoItem } from '../lib/types';
 import { getUiSetting, setUiSetting } from '../lib/uiSettings';
 import { NoticeHost, askConfirm, attempt, notify } from './Dialog';
@@ -11,6 +11,21 @@ import { AssetsPanel } from './AssetsPanel';
 import { openWindow } from '../lib/windows';
 import { useVideos } from '../lib/videos';
 import { MadeEditor, MadeList, useMade } from './MadeVideos';
+import { AnalyseBox, DebunkTab, TranscriptTab, ViralityTab, usePipeline } from './PipelineTabs';
+import { UploadDialog, WIZARD_STEPS } from './UploadDialog';
+import { SettingsDialog } from './SettingsDialog';
+import { App } from '../App';
+import { CostBox } from './AiCost';
+
+// The single window (Nishad, 2026-12-03): one window whose tabs follow the work — Video → Transcript → Virality → Debunk
+// → the wizard's five steps → Made — with the slide-book editor as an optional Slides tab. A tab opens once the one
+// before it has produced its output. The library on the left picks the video every pipeline tab works on.
+type Tab = 'video' | 'transcript' | 'virality' | 'debunk' | 'w0' | 'w1' | 'w2' | 'w3' | 'w4' | 'made' | 'slides';
+const TABS: Tab[] = ['video', 'transcript', 'virality', 'debunk', 'w0', 'w1', 'w2', 'w3', 'w4', 'made', 'slides'];
+const TAB_LABEL: Record<Tab, string> = {
+  video: 'Video', transcript: 'Transcript', virality: 'Virality', debunk: 'Debunk',
+  w0: WIZARD_STEPS[0], w1: WIZARD_STEPS[1], w2: WIZARD_STEPS[2], w3: WIZARD_STEPS[3], w4: WIZARD_STEPS[4], made: 'Made', slides: 'Slides',
+};
 
 const fmt = (t: number) => {
   const s = Math.max(0, t);
@@ -160,7 +175,6 @@ const sentBy = (v: VideoItem) => (v.senders || []).map(s => s.name || (s.usernam
 
 export function VideoBrowser() {
   const videos = useVideos();
-  const jobs = useJobs();
   const [selId, setSelId] = useState<number | null>(() => Number(getUiSetting('videos:selected')) || null);
   const [query, setQuery] = useState('');
   const [link, setLink] = useState('');
@@ -168,8 +182,17 @@ export function VideoBrowser() {
   const [time, setTime] = useState(0);
   const [playRange, setPlayRange] = useState(false);
   const [paused, setPaused] = useState(true);
-  const [leftTab, setLeftTab] = useState<'videos' | 'shorts' | 'made'>(() => { const t = getUiSetting('videos:leftTab'); return t === 'shorts' || t === 'made' ? t : 'videos'; });
-  const madeMode = leftTab === 'made';
+  const [tab, setTabRaw] = useState<Tab>(() => (TABS.includes(getUiSetting('ws:tab') as Tab) ? getUiSetting('ws:tab') as Tab : 'video'));
+  const setTab = (t: Tab) => { setTabRaw(t); setUiSetting('ws:tab', t); };
+  useEffect(() => {
+    const on = (e: Event) => { const t = (e as CustomEvent).detail; if (TABS.includes(t)) setTab(t); };
+    window.addEventListener('sb-tab', on);
+    return () => window.removeEventListener('sb-tab', on);
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  // In the Made tab: the shorts as they render ('shorts') or the lasting record of everything made ('made').
+  const [leftTab, setLeftTab] = useState<'videos' | 'shorts' | 'made'>(() => (getUiSetting('videos:leftTab') === 'made' ? 'made' : 'shorts'));
+  const madeMode = tab === 'made' && leftTab === 'made';
   const made = useMade();
   const [madeId, setMadeId] = useState<number | null>(() => Number(getUiSetting('videos:made')) || null);
   useEffect(() => { setUiSetting('videos:made', madeId ? String(madeId) : ''); }, [madeId]);
@@ -177,18 +200,21 @@ export function VideoBrowser() {
   // The short you had open, kept across a reload (BUG-2084).
   const [shortPid, setShortPid] = useState<number | null>(() => Number(getUiSetting('videos:short')) || null);
   useEffect(() => { setUiSetting('videos:short', shortPid ? String(shortPid) : ''); }, [shortPid]);
-  const shortsMode = leftTab === 'shorts';
+  const shortsMode = tab === 'made' && leftTab !== 'made';
   const shelf = useMemo(() => shelfItems(videos), [videos]);
   const shortItem = useMemo(() => shelf.find(x => x.plan.id === shortPid) ?? null, [shelf, shortPid]);
   // The canvas always plays the latest render, even while a new one is being made; the log is a tab on the right.
   const shortUrl = shortItem?.render ? `${shortItem.render.url}?v=${shortItem.render.at}` : null;
   const shortBusy = !!shortItem && inQueue(shortItem.plan);
-  const [rightTab, setRightTab] = useState<'details' | 'log' | 'assets'>('log');
-  // Only a new pick chooses the tab: a render starting must not leave Details, or the open Upload wizard unmounts.
+  // The tab is the operator's choice and stays across picks and reloads; picking a short never changes it.
+  const [rightTab, setRightTabRaw] = useState<'details' | 'log' | 'assets'>(() => {
+    const t = getUiSetting('videos:rightTab');
+    return t === 'details' || t === 'assets' ? t : 'log';
+  });
+  const setRightTab = (t: 'details' | 'log' | 'assets') => { setRightTabRaw(t); setUiSetting('videos:rightTab', t); };
   useEffect(() => {
-    // A wizard that was open on this short when the page reloaded opens again, so Details is the tab.
-    const wizard = !!shortItem && getUiSetting('videos:wizard') === String(shortItem.plan.id);
-    setRightTab(wizard && shortItem?.render ? 'details' : !shortItem || shortBusy || !shortItem.render ? 'log' : 'details');
+    // The one exception: a wizard that was open on this short when the page reloaded lives in Details, so it opens there.
+    if (shortItem?.render && getUiSetting('videos:wizard') === String(shortItem.plan.id)) setRightTabRaw('details');
   }, [shortItem?.plan.id]); // eslint-disable-line react-hooks/exhaustive-deps
   const shortTitles = useMemo(() => Object.fromEntries(videos.flatMap(v => (v.plans || []).filter(p => p.report)
     .map(p => [`${v.id}:${p.id}`, `${p.report?.sid ? `S${p.report.sid} · ` : ''}${p.report?.package?.title || p.title}`]))), [videos]);
@@ -199,15 +225,28 @@ export function VideoBrowser() {
   const vref = useRef<HTMLVideoElement>(null);
 
   const sel = videos.find(v => v.id === selId) ?? null;
+  const { p, reload: reloadPipeline } = usePipeline(sel?.id ?? null);
+  const [draftId, setDraftId] = useState<number | null>(() => Number(getUiSetting('ws:draft')) || null);
+  useEffect(() => { setUiSetting('ws:draft', draftId ? String(draftId) : ''); }, [draftId]);
+  const draft = p?.drafts.find(d => d.planId === draftId) ?? p?.drafts[0] ?? null;
+  const openDraft = (planId: number, videoId?: number) => { if (videoId) setSelId(videoId); setDraftId(planId); setTab('w0'); };
+  const isWizard = tab.startsWith('w');
+  const open: Record<Tab, boolean> = {
+    video: !!sel, transcript: !!sel, virality: !!p?.record, debunk: !!p?.record,
+    w0: !!draft, w1: !!draft, w2: !!draft, w3: !!draft, w4: !!draft, made: true, slides: true,
+  };
+  const done: Partial<Record<Tab, boolean>> = { video: sel?.status === 'ready', transcript: !!p?.record, virality: !!p?.virality, debunk: !!p?.reports.length };
+  // A time clicked in the Transcript or Virality tab plays here: the player picks it up when it loads.
+  const seekTo = (t: number) => { setTime(t); setTab('video'); };
   const tr = useTranscript(sel?.id ?? null, sel?.transcriptState);
   const duration = sel?.duration || vref.current?.duration || 0;
   useEffect(() => { if (selId) setUiSetting('videos:selected', String(selId)); }, [selId]);
   useEffect(() => { setRange([0, sel?.duration || 0]); setTime(0); setPlayRange(false); }, [selId, sel?.duration]);
   useEffect(() => { setPaused(true); }, [selId]);
-  useEffect(() => { setUiSetting('videos:leftTab', leftTab); if (leftTab === 'videos') setShortPid(null); }, [leftTab]);
+  useEffect(() => { setUiSetting('videos:leftTab', leftTab); }, [leftTab]);
   // A short previewed from the Reports tab: waiting here when this window was just opened for it, or sent live when it was open.
   useEffect(() => {
-    const play = (url: string) => { setLeftTab('shorts'); pendingPlay.current = url; setPlayTick(t => t + 1); };
+    const play = (url: string) => { setTab('made'); setLeftTab('shorts'); pendingPlay.current = url; setPlayTick(t => t + 1); };
     const waiting = getUiSetting('videos:play');
     if (waiting) { setUiSetting('videos:play', ''); play(waiting); }
     return subscribe(msg => { if (msg.type === 'videosPlay') { setUiSetting('videos:play', ''); play(msg.url); } });
@@ -222,10 +261,6 @@ export function VideoBrowser() {
     const q = query.trim().toLowerCase();
     return q ? videos.filter(v => `${v.title} ${v.uploader} ${v.url} ${sentBy(v)}`.toLowerCase().includes(q)) : videos;
   }, [videos, query]);
-  // The newest one-click debunk of this video: the fact-check job, then the report and the draft it goes on to.
-  const debunkJob = jobs.find(j => sel && j.url === sel.url && j.options?.debunk) ?? null;
-  const debunking = !!debunkJob && (['awaiting', 'pending', 'running', 'held'].includes(debunkJob.status) || !!debunkJob.options?.chaining);
-
   const seek = useCallback((t: number) => { if (vref.current) vref.current.currentTime = t; setTime(t); }, []);
   const [start, end] = range;
   const setIn = () => setRange([Math.min(time, end - 1), end]);
@@ -234,6 +269,7 @@ export function VideoBrowser() {
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if (tab !== 'video') return;
       const t = e.target as HTMLElement;
       if (['INPUT', 'TEXTAREA', 'SELECT', 'BUTTON', 'VIDEO'].includes(t.tagName)) return;
       const v = vref.current;
@@ -272,14 +308,6 @@ export function VideoBrowser() {
     const v = await attempt(api<VideoItem & { existing?: { warning: string } }>('/api/videos', { method: 'POST', json: { url } }), 'Add video');
     if (v) { setLink(''); setSelId(v.id); if (v.existing) notify(v.existing.warning); }
   };
-  // One-click debunk of the whole video (BUG-2058): the same chain as Telegram's — fact-check, the Malayalam report,
-  // the worst points picked — ending in a DRAFT short on the Shorts tab, which only the upload wizard renders.
-  const debunk = async () => {
-    if (!sel) return;
-    const r = await attempt(api(`/api/videos/${sel.id}/debunk`, { method: 'POST', json: {} }), 'One-click debunk');
-    if (r) notify('Debunk started: fact-check, then the Malayalam report, then a draft short on the Shorts tab.');
-  };
-
   const ready = sel?.status === 'ready';
   const btn = 'px-3 py-1.5 rounded text-xs font-semibold border disabled:opacity-40 disabled:cursor-not-allowed';
 
@@ -294,27 +322,25 @@ export function VideoBrowser() {
     onLoadedMetadata: e => { if (!sel?.duration) setRange([0, e.currentTarget.duration]); if (time) e.currentTarget.currentTime = time; },
   };
 
+  const tabBtn = (t: Tab) => {
+    const n = ['video', 'transcript', 'virality', 'debunk'].indexOf(t);
+    const w = t.startsWith('w') ? Number(t[1]) : -1;
+    const why = !open[t] ? (t === 'virality' || t === 'debunk' ? 'Analyse the video first' : t.startsWith('w') ? 'Debunk first: the wizard works on a draft' : 'Pick a video') : '';
+    return (
+      <button key={t} disabled={!open[t]} title={why} onClick={() => setTab(t)}
+        className={`px-2.5 py-1.5 text-[12px] font-semibold whitespace-nowrap border-b-2 disabled:opacity-30 disabled:cursor-not-allowed ${tab === t ? 'text-amber-200 border-amber-400' : 'text-slate-400 border-transparent hover:text-slate-200'}`}>
+        {n >= 0 ? `${n + 1} ` : w >= 0 ? `${w + 5} ` : ''}{TAB_LABEL[t]}{done[t] ? <span className="ml-1 text-slate-300">✓</span> : null}
+      </button>
+    );
+  };
+  const showLib = tab !== 'made' && tab !== 'slides';
+
   return (
     <div className="h-screen grid bg-[#0b0e13] text-slate-200"
-      style={shortsMode
-        ? { gridTemplateColumns: `${libW}px auto minmax(0,1fr) 440px`, gridTemplateRows: 'minmax(0,1fr)' }
-        : madeMode ? { gridTemplateColumns: `${libW}px auto minmax(0,1fr)`, gridTemplateRows: 'minmax(0,1fr)' }
-        : { gridTemplateColumns: `${libW}px auto minmax(0,1fr)`, gridTemplateRows: `minmax(0,1fr) auto ${bottomH}px` }}>
-      {/* Library */}
+      style={{ gridTemplateColumns: showLib ? `${libW}px auto minmax(0,1fr)` : 'minmax(0,1fr)', gridTemplateRows: 'minmax(0,1fr)' }}>
+      {showLib && <>
+      {/* Library: the video every pipeline tab works on */}
       <aside className="flex flex-col min-h-0 border-r border-slate-800">
-        <div className="flex border-b border-slate-800 text-[12px]">
-          {(['videos', 'shorts', 'made'] as const).map(t => (
-            <button key={t} onClick={() => setLeftTab(t)}
-              className={`flex-1 py-1.5 font-semibold ${leftTab === t ? 'text-amber-300 border-b-2 border-amber-400' : 'text-slate-400 hover:text-slate-200'}`}>
-              {t === 'videos' ? 'Videos' : t === 'shorts' ? 'Shorts' : 'Made videos'}
-            </button>
-          ))}
-        </div>
-        {madeMode ? (
-          <MadeList groups={made.groups} current={madeId} onPick={setMadeId} />
-        ) : leftTab === 'shorts' ? (
-          <ShortsShelf videos={videos} current={shortItem?.plan.id ?? null} onPlay={i => setShortPid(i?.plan.id ?? null)} />
-        ) : <>
         <div className="p-2 flex gap-1 border-b border-slate-800">
           <input value={link} onChange={e => setLink(e.target.value)} onKeyDown={e => { if (e.key === 'Enter') void add(); }}
             placeholder="Paste a video link" className="flex-1 min-w-0 bg-[#0d1117] border border-slate-700 rounded px-2 py-1 text-[12px]" />
@@ -352,61 +378,45 @@ export function VideoBrowser() {
           ))}
           {!videos.length && <div className="col-span-2 p-3 text-[11px] text-slate-500">No videos yet. Links sent to the Telegram bot land here.</div>}
         </div>
-        </>}
       </aside>
       <Splitter dir="col" size={libW} onSize={setLibW} onReset={resetLibW} />
+      </>}
 
-      {/* Canvas */}
-      <main className="min-h-0 min-w-0 flex flex-col bg-black">
-        <div className="px-3 py-1.5 border-b border-slate-800 text-[12px] flex items-center gap-2 min-w-0">
-          <span className="truncate">
-            {madeMode ? <span className="text-slate-500">Every video SlideBook made. Change a thumbnail, title, series or episode here, then send it to YouTube.</span>
-              : shortsMode ? (shortItem ? <><span className="font-semibold">{shortItem.plan.report?.package?.title || shortItem.plan.title}</span><span className="text-slate-500"> · {shortItem.video.title}</span></> : <span className="text-slate-500">Pick a short</span>)
-              : sel ? <><span className="font-semibold">{sel.title || sel.url}</span>{sel.uploader && <span className="text-slate-500"> · {sel.uploader}</span>}{sentBy(sel) && <span className="text-sky-300/80"> · sent by {sentBy(sel)}</span>}</> : <span className="text-slate-500">Pick a video</span>}
-          </span>
-        </div>
-        <div className="flex-1 min-h-0 relative grid place-items-center">
-          {madeMode ? <MadeEditor groups={made.groups} id={madeId} onChanged={made.reload} />
-          : shortsMode ? (shortUrl ? <>
-            <video key={shortUrl} src={shortUrl} controls preload="metadata" className="absolute inset-0 w-full h-full object-contain" />
-            {shortBusy && <span className="absolute top-2 left-2 px-2 py-0.5 rounded bg-sky-950/90 text-[11px] text-sky-200 animate-pulse">Previous render: a new one is being made, see the Log tab</span>}
-          </> : shortItem ? (
-            <div className="flex flex-col items-center gap-2 text-sm text-slate-400">
-              {shortItem.plan.report?.thumb && <img src={shortItem.plan.report.thumb} alt="" className="max-h-[60vh] rounded opacity-70" />}
-              <span>{shortBusy ? 'Not rendered yet: progress is in the Log tab on the right' : 'No render yet'}</span>
-            </div>
-          ) : <span className="text-slate-500 text-sm">Pick a short on the left. The log for every short is on the right.</span>
-          ) : ready && sel ? (
+      <div className="min-h-0 min-w-0 flex flex-col">
+        {/* The tabs follow the work; a tab opens once the one before it has produced its output. */}
+        <nav className="flex items-center border-b border-slate-800 bg-[#0b0d10] overflow-x-auto">
+          {TABS.slice(0, 4).map(t => tabBtn(t))}
+          <span className="mx-1 text-slate-700">|</span>
+          {TABS.slice(4, 9).map(t => tabBtn(t))}
+          <span className="mx-1 text-slate-700">|</span>
+          {TABS.slice(9).map(t => tabBtn(t))}
+          <div className="ml-auto flex items-center gap-1.5 px-2">
+            {isWizard && p && p.drafts.length > 1 && (
+              <select value={draft?.planId ?? ''} onChange={e => setDraftId(Number(e.target.value))} title="Which draft of this video the wizard works on"
+                className="max-w-[260px] bg-[#0d1117] border border-slate-700 rounded px-1 py-0.5 text-[11px]">
+                {p.drafts.map(d => <option key={d.planId} value={d.planId}>{d.series ? `Ep ${d.series.n}/${d.series.of} · ` : ''}{d.sid ? `S${d.sid} · ` : ''}{d.title || 'Draft'}</option>)}
+              </select>
+            )}
+            <button onClick={() => openWindow('/help', 'SlideBook Help', 900, 900)} className="px-2 py-0.5 rounded border border-slate-700 text-[11px] text-slate-300 hover:border-slate-500" title="Help — the same guide the Telegram app shows">? Help</button>
+            <button onClick={() => setSettingsOpen(true)} className="px-2 py-0.5 rounded border border-slate-700 text-[11px] text-slate-300 hover:border-slate-500" title="Settings">⚙</button>
+          </div>
+        </nav>
+
+        <div className="flex-1 min-h-0 relative">
+          {tab === 'video' && (
+            <div className="absolute inset-0 grid" style={{ gridTemplateRows: `minmax(0,1fr) auto ${bottomH}px` }}>
+              <main className="min-h-0 min-w-0 flex flex-col bg-black">
+                <div className="px-3 py-1.5 border-b border-slate-800 text-[12px] flex items-center gap-2 min-w-0">
+                  <span className="truncate">{sel ? <><span className="font-semibold">{sel.title || sel.url}</span>{sel.uploader && <span className="text-slate-500"> · {sel.uploader}</span>}{sentBy(sel) && <span className="text-sky-300/80"> · sent by {sentBy(sel)}</span>}</> : <span className="text-slate-500">Pick a video on the left, or paste a link</span>}</span>
+                </div>
+                <div className="flex-1 min-h-0 relative grid place-items-center">
+                  {ready && sel ? (
             <video ref={vref} key={sel.id} src={sel.video} controls className="absolute inset-0 w-full h-full object-contain" {...videoProps} />
-          ) : sel ? <div className="text-slate-500 text-sm">{sel.status === 'failed' ? sel.error : sel.step || 'Downloading…'}</div> : null}
-        </div>
-      </main>
-
-      {shortsMode && (
-        <aside className="min-h-0 flex flex-col border-l border-slate-800 bg-[#0b0d12]">
-          <div className="flex border-b border-slate-800 text-[12px]">
-            {(['details', 'log', 'assets'] as const).map(t => (
-              <button key={t} onClick={() => setRightTab(t)}
-                className={`flex-1 py-1.5 font-semibold ${rightTab === t ? 'text-amber-300 border-b-2 border-amber-400' : 'text-slate-400 hover:text-slate-200'}`}>
-                {t === 'details' ? 'Details' : t === 'assets' ? 'Assets' : <>Log{shortBusy && <span className="ml-1 text-sky-300 animate-pulse">●</span>}</>}
-              </button>
-            ))}
-          </div>
-          <div className="flex-1 min-h-0 relative overflow-auto">
-            {rightTab === 'assets' ? (shortItem ? <AssetsPanel key={shortItem.video.id} videoId={shortItem.video.id} /> : <p className="p-3 text-[11px] text-slate-500">Pick a short to see its video's assets.</p>)
-              : rightTab === 'log' ? <ShortsActivity item={shortItem} titles={shortTitles} compact />
-              : shortItem?.render ? <PackageWizard key={shortItem.plan.id} videoId={shortItem.video.id} planId={shortItem.plan.id} runId={shortItem.plan.report!.runId} itemId={shortItem.plan.report!.itemId} />
-              : shortItem && isDraft(shortItem.plan) ? <p className="p-3 text-[11px] text-slate-500">A draft: nothing is voiced, drawn or rendered yet. Run the Wizard in the Telegram app (title → thumbnails → description → render), or press Debunk on the card.</p>
-              : <p className="p-3 text-[11px] text-slate-500">The title and description appear here once the short is rendered.</p>}
-          </div>
-        </aside>
-      )}
-
-      {!shortsMode && !madeMode && <div className="col-span-full"><Splitter dir="row" size={bottomH} onSize={setBottomH} onReset={resetBottomH} sign={-1} /></div>}
-
-      {/* Control */}
-      {!shortsMode && !madeMode && (
-      <section className="col-span-full min-h-0 overflow-auto border-t border-slate-800 bg-[#11151c] px-3 py-2 flex flex-col gap-2">
+                  ) : sel ? <div className="text-slate-500 text-sm">{sel.status === 'failed' ? sel.error : sel.step || 'Downloading…'}</div> : null}
+                </div>
+              </main>
+              <Splitter dir="row" size={bottomH} onSize={setBottomH} onReset={resetBottomH} sign={-1} />
+              <section className="min-h-0 overflow-auto border-t border-slate-800 bg-[#11151c] px-3 py-2 flex flex-col gap-2">
         <Timeline duration={duration} start={start} end={end} time={time} onRange={(s, e) => setRange([s, e])} onSeek={seek} onPlayRange={playSel} />
         <div className="flex items-center gap-2 text-[11px]">
           <button onClick={() => { const v = vref.current; if (v) { if (v.paused) void v.play(); else v.pause(); } }} disabled={!ready}
@@ -423,18 +433,103 @@ export function VideoBrowser() {
           <span className="ml-auto tabular-nums text-slate-400">{fmt(time)} / {fmt(duration)}</span>
           <button onClick={() => openWindow('/help', 'SlideBook Help', 900, 900)} className="px-2 py-1 rounded border border-slate-700" title="Help — the same guide the Telegram app shows">? Help</button>
         </div>
-        <div className="flex items-center gap-2">
-          <button disabled={!ready || debunking} onClick={() => void debunk()} className={`${btn} border-blue-500 bg-blue-600 hover:bg-blue-500 text-white`}
-            title="The whole video: fact-check, the Malayalam report, the worst points picked — a draft short on the Shorts tab for the upload wizard">🎯 One-click debunk</button>
-          {debunkJob && <span className={`text-[11px] truncate ${debunkJob.status === 'failed' ? 'text-rose-300' : debunking ? 'text-sky-300 animate-pulse' : 'text-slate-400'}`} title={debunkJob.error}>
-            {debunkJob.status === 'failed' ? debunkJob.error || 'Failed' : debunkJob.step || debunkJob.status}</span>}
-          {sel?.busy && <span className="text-[11px] text-sky-300 animate-pulse">{sel.busy}…</span>}
+        <div className="flex items-center gap-2 text-[11px]">
+          {p?.job && <span className="text-sky-300 animate-pulse truncate">⟳ {p.job.step || p.job.status}</span>}
+          {!p?.record && !p?.job && ready && <button onClick={() => setTab('transcript')} className={`${btn} border-sky-500 bg-sky-700/40 text-sky-50`}>🔎 Analyse — the transcript and a virality score</button>}
+          {p?.record && <button onClick={() => setTab(p.virality ? (p.reports.length ? 'debunk' : 'virality') : 'transcript')} className={`${btn} border-slate-600 text-slate-200`}>
+            Next: {p.virality ? (p.reports.length ? 'Debunk' : `Virality ${p.virality.score}/100`) : 'Transcript'} →</button>}
+          {sel?.busy && <span className="text-sky-300 animate-pulse">{sel.busy}…</span>}
         </div>
         {ready && sel && tr && tr.lines.length > 0 && end - start < duration - 0.5 && (
           <RangeSubs tr={tr} start={start} end={end} time={time} title={sel.title} onSeek={seek} />
         )}
-      </section>)}
+              </section>
+            </div>
+          )}
 
+          {(tab === 'transcript' || tab === 'virality' || tab === 'debunk') && (
+            <div className="absolute inset-0 flex flex-col">
+              {!sel ? <p className="m-auto text-slate-500 text-sm">Pick a video on the left.</p>
+                : !p ? <p className="m-auto text-slate-500 text-sm">Loading…</p>
+                : !p.record ? <AnalyseBox url={sel.url} p={p} duration={sel.duration} onDone={() => void reloadPipeline()} />
+                : tab === 'transcript' ? <TranscriptTab p={p} onSeek={seekTo} onChanged={() => void reloadPipeline()} />
+                : tab === 'virality' ? <ViralityTab p={p} onSeek={seekTo} onChanged={() => void reloadPipeline()} />
+                : <DebunkTab p={p} onOpenDraft={planId => openDraft(planId)} onPreview={url => { setTab('made'); setLeftTab('shorts'); pendingPlay.current = url; setPlayTick(t => t + 1); }} />}
+            </div>
+          )}
+
+          {isWizard && sel && draft && (
+            <div className="absolute inset-0">
+              <UploadDialog key={`${sel.id}:${draft.planId}`} inline step={Number(tab[1])} onStep={n => setTab(`w${n}` as Tab)}
+                videoId={sel.id} planId={draft.planId} runId={draft.runId} itemId={draft.itemId} onClose={() => setTab('debunk')} />
+            </div>
+          )}
+
+          {tab === 'made' && (
+            <div className="absolute inset-0 flex flex-col">
+              <div className="flex items-center gap-2 px-3 py-1 border-b border-slate-800 text-[12px]">
+                {(['shorts', 'made'] as const).map(t => (
+                  <button key={t} onClick={() => setLeftTab(t)} className={`px-2 py-0.5 rounded ${leftTab === t || (t === 'shorts' && leftTab === 'videos') ? 'bg-amber-500/20 text-amber-100' : 'text-slate-400 hover:text-slate-200'}`}>
+                    {t === 'shorts' ? 'Videos and series — as they render' : 'Made videos — the lasting record'}</button>
+                ))}
+                {shortItem && !madeMode && <button onClick={() => openDraft(shortItem.plan.id, shortItem.video.id)} className="ml-auto px-2 py-0.5 rounded border border-amber-600 text-[11px] text-amber-100">Open in the wizard</button>}
+              </div>
+              <div className="flex-1 min-h-0 grid" style={{ gridTemplateColumns: madeMode ? `${libW}px auto minmax(0,1fr)` : `${libW}px auto minmax(0,1fr) 440px` }}>
+                <aside className="flex flex-col min-h-0 border-r border-slate-800">
+                  {madeMode ? <MadeList groups={made.groups} current={madeId} onPick={setMadeId} />
+                    : <ShortsShelf videos={videos} current={shortItem?.plan.id ?? null} onPlay={i => setShortPid(i?.plan.id ?? null)} onOpen={i => openDraft(i.plan.id, i.video.id)} />}
+                </aside>
+                <Splitter dir="col" size={libW} onSize={setLibW} onReset={resetLibW} />
+                <main className="min-h-0 min-w-0 flex flex-col bg-black">
+                  <div className="px-3 py-1.5 border-b border-slate-800 text-[12px] flex items-center gap-2 min-w-0">
+                    <span className="truncate">{madeMode ? <span className="text-slate-500">Every video SlideBook made. Change a thumbnail, title, series or episode here, then send it to YouTube.</span>
+                      : shortItem ? <><span className="font-semibold">{shortItem.plan.report?.package?.title || shortItem.plan.title}</span><span className="text-slate-500"> · {shortItem.video.title}</span></> : <span className="text-slate-500">Pick a video on the left</span>}</span>
+                  </div>
+                  <div className="flex-1 min-h-0 relative grid place-items-center">
+                    {madeMode ? <MadeEditor groups={made.groups} id={madeId} onChanged={made.reload} /> : <>
+          {(shortUrl ? <>
+            <video key={shortUrl} src={shortUrl} controls preload="metadata" className="absolute inset-0 w-full h-full object-contain" />
+            {shortBusy && <span className="absolute top-2 left-2 px-2 py-0.5 rounded bg-sky-950/90 text-[11px] text-sky-200 animate-pulse">Previous render: a new one is being made, see the Log tab</span>}
+          </> : shortItem ? (
+            <div className="flex flex-col items-center gap-2 text-sm text-slate-400">
+              {shortItem.plan.report?.thumb && <img src={shortItem.plan.report.thumb} alt="" className="max-h-[60vh] rounded opacity-70" />}
+              <span>{shortBusy ? 'Not rendered yet: progress is in the Log tab on the right' : 'No render yet'}</span>
+            </div>
+          ) : <span className="text-slate-500 text-sm">Pick a short on the left. The log for every short is on the right.</span>
+          )}
+                    </>}
+                  </div>
+                </main>
+                {shortsMode && (
+        <aside className="min-h-0 flex flex-col border-l border-slate-800 bg-[#0b0d12]">
+          <div className="flex border-b border-slate-800 text-[12px]">
+            {(['details', 'log', 'assets'] as const).map(t => (
+              <button key={t} onClick={() => setRightTab(t)}
+                className={`flex-1 py-1.5 font-semibold ${rightTab === t ? 'text-amber-300 border-b-2 border-amber-400' : 'text-slate-400 hover:text-slate-200'}`}>
+                {t === 'details' ? 'Details' : t === 'assets' ? 'Assets' : <>Log{shortBusy && <span className="ml-1 text-sky-300 animate-pulse">●</span>}</>}
+              </button>
+            ))}
+          </div>
+          <div className="flex-1 min-h-0 relative overflow-auto">
+            {shortItem && rightTab === 'details' && <div className="p-2"><CostBox videoId={shortItem.video.id} planId={shortItem.plan.id} compact /></div>}
+            {rightTab === 'assets' ? (shortItem ? <AssetsPanel key={shortItem.video.id} videoId={shortItem.video.id} /> : <p className="p-3 text-[11px] text-slate-500">Pick a short to see its video's assets.</p>)
+              : rightTab === 'log' ? <ShortsActivity item={shortItem} titles={shortTitles} compact />
+              : shortItem?.render ? <PackageWizard key={shortItem.plan.id} videoId={shortItem.video.id} planId={shortItem.plan.id} runId={shortItem.plan.report!.runId} itemId={shortItem.plan.report!.itemId} />
+              : shortItem && isDraft(shortItem.plan) ? <p className="p-3 text-[11px] text-slate-500">A draft: nothing is voiced, drawn or rendered yet. <b>Open in the wizard</b> (above) takes it through title → thumbnails → audio → description → render.</p>
+              : <p className="p-3 text-[11px] text-slate-500">The title and description appear here once the short is rendered.</p>}
+          </div>
+        </aside>
+      )}
+
+              </div>
+            </div>
+          )}
+
+          {tab === 'slides' && <div className="absolute inset-0"><App /></div>}
+        </div>
+      </div>
+
+      {settingsOpen && <SettingsDialog onClose={() => setSettingsOpen(false)} onSaved={() => {}} />}
       <NoticeHost />
     </div>
   );

@@ -188,6 +188,8 @@ export interface ReportShortInfo {
   package?: { titles?: string[]; title?: string; description?: string; hashtags?: string[] };
   publish?: { state?: string; videoId?: string };
   instagram?: { state?: string; permalink?: string };
+  /** An episode of a series: one title and thumbnail design for the set, Ep n of `of` (2026-12-03). */
+  series?: { id: string; n: number; of: number; title?: string } | null;
 }
 
 export interface ShortPlan {

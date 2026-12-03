@@ -176,10 +176,12 @@ def sync_all():
             db.save_made(m['id'], m, deleted_at=time.time())
 
 
+YT_SHORT_MAX = 180.0   # a video already on YouTube at 3:00 or less IS a Short there (made before every video ran 10 min)
+
+
 def _yt_aspect(m):
     """The shape YouTube shows: the vertical picture for a Short (up to 3:00), the landscape one for a longer video."""
-    rs = _rs()
-    short = 0 < float(m.get('length') or 0) <= rs.YT_SHORT_MAX
+    short = 0 < float(m.get('length') or 0) <= YT_SHORT_MAX
     th = m.get('thumbs') or {}
     first, other = ('9:16', '16:9') if short else ('16:9', '9:16')
     return first if (th.get(first) or {}).get('url') else other

@@ -59,9 +59,12 @@ def cli_path():
     return str(found[0])
 
 
-def run(system, prompt, model, schema=None, effort=None, timeout=900, tools=()):
+def run(system, prompt, model, schema=None, effort=None, timeout=900, tools=(), book=None):
     """One headless Claude turn: no tools (unless `tools` names some, e.g. WebSearch), no project settings, no saved session. Returns
-    {text, data, usage, cost, model}; `data` is the parsed structured output when a schema is given."""
+    {text, data, usage, cost, model}; `data` is the parsed structured output when a schema is given. `book` ({label, vkey|vid|run})
+    puts the call on the activity ledger for /cost — every call that does not become a priced run must pass it (GAP-08)."""
+    if book:
+        return _booked(book, lambda: run(system, prompt, model, schema, effort, timeout, tools))
     work = DATA / 'claude'
     work.mkdir(parents=True, exist_ok=True)
     sys_file = work / 'system.txt'
@@ -94,6 +97,23 @@ def run(system, prompt, model, schema=None, effort=None, timeout=900, tools=()):
     return {'text': out.get('result') or '', 'data': data, 'cost': out.get('total_cost_usd') or 0,
             'model': ','.join((out.get('modelUsage') or {}).keys()) or model,
             'usage': {k: usage.get(k, 0) for k in ('input_tokens', 'output_tokens', 'cache_read_input_tokens', 'cache_creation_input_tokens')}}
+
+
+def _booked(book, call):
+    import time as _t
+    import db
+    b = dict(book)
+    label = b.pop('label', 'Claude')
+    t0 = _t.time()
+    try:
+        r = call()
+    except Exception as e:
+        db.log_activity('ai', label, model='claude', ok=False, error=str(e), ms=(_t.time() - t0) * 1000, **b)
+        raise
+    u = r.get('usage') or {}
+    db.log_activity('ai', label, model=f'claude:{r["model"]}', tin=u.get('input_tokens', 0), tout=u.get('output_tokens', 0),
+                    usd=r.get('cost') or 0, ms=(_t.time() - t0) * 1000, **b)
+    return r
 
 
 # ── the record as text ────────────────────────────────────────────────────────
@@ -216,7 +236,16 @@ Rules:
         parts += ["OPERATOR'S BRIEF FOR THIS ANALYSIS:", brief]
     r = run(system, '\n\n'.join(parts), ANALYSE_MODEL, schema=ANALYSIS_SCHEMA, effort='high')
     d = r['data']
-    res = {
+    res = shape(d, examine)
+    res.update(language=language, model=r['model'], usage=r['usage'], cost=r['cost'], raw=json.dumps(d, ensure_ascii=False))
+    return res
+
+
+def shape(d, examine):
+    """Claude's analysis answer (`d`, as stored in an analyse run's result) in the shape the card builder takes. Used
+    when the analysis is made and again when a slide book is made later from a stored run (GAP-26)."""
+    examine = [e for e in examine if e in EXAMINE_TEXT] or ['claims', 'fallacies']
+    return {
         'claims': [{**c, 'timestampMs': _ms(c['t']), 'durationMs': max(3000, _ms(c.get('tEnd') or c['t']) - _ms(c['t'])) or 5000}
                    for c in d.get('claims') or []] if 'claims' in examine else [],
         'fallacies': [{**f, 'timestampMs': _ms(f['t']), 'durationMs': max(3000, _ms(f.get('tEnd') or f['t']) - _ms(f['t'])) or 5000}
@@ -228,8 +257,6 @@ Rules:
         'moderation': d.get('moderation') if 'moderation' in examine else None,
         'speakers': d.get('speakers') or [],
     }
-    res.update(language=language, model=r['model'], usage=r['usage'], cost=r['cost'], raw=json.dumps(d, ensure_ascii=False))
-    return res
 
 
 # ── reports: what the operator reads on a phone ───────────────────────────────

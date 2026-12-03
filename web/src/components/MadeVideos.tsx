@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { api } from '../lib/api';
+import { projectHit, projectTag } from '../lib/project';
 import { openExternal } from '../lib/open';
 import { pickImage } from '../lib/pickImage';
 import { attempt, notify } from './Dialog';
@@ -11,7 +12,7 @@ type Aspect = '9:16' | '16:9';
 interface MadeThumb { url: string; base: string; text: string; baked: boolean }
 interface MadeSeries { id: string; title: string; n: number; of: number }
 export interface MadeVideo {
-  id: number; runId: number; sid?: number; title: string; lang: string; live: boolean; madeAt: number; length: number; points: number;
+  id: number; runId: number; sid?: number; recordId?: number | null; title: string; lang: string; live: boolean; madeAt: number; length: number; points: number;
   reportTitle: string; sourceUrl: string; sourceTitle: string; series: MadeSeries | null;
   thumbs: Partial<Record<Aspect, MadeThumb>>;
   youtube?: { videoId: string; url: string; privacy: string; changed: boolean; titleChanged: boolean; thumbChanged: boolean; sentTitle: string } | null;
@@ -32,14 +33,14 @@ export function MadeList({ groups, current, onPick }: { groups: MadeGroup[] | nu
   const [query, setQuery] = useState('');
   const q = query.trim().toLowerCase();
   const shown = useMemo(() => (groups ?? []).map(g => ({
-    ...g, videos: q ? g.videos.filter(v => [v.title, v.series?.title, g.reportTitle, g.sourceTitle].some(x => (x || '').toLowerCase().includes(q))) : g.videos,
+    ...g, videos: q ? g.videos.filter(v => projectHit(q, v.recordId) || [v.title, v.series?.title, g.reportTitle, g.sourceTitle].some(x => (x || '').toLowerCase().includes(q))) : g.videos,
   })).filter(g => g.videos.length), [groups, q]);
   const total = (groups ?? []).reduce((n, g) => n + g.count, 0);
   const count = shown.reduce((n, g) => n + g.videos.length, 0);
   return <>
     <div className="px-2 py-1.5 flex items-center gap-2 border-b border-slate-800">
       <div className="relative flex-1">
-        <input value={query} onChange={e => setQuery(e.target.value)} placeholder="Search" className="w-full bg-[#0d1117] border border-slate-700 rounded px-2 py-1 text-[12px]" />
+        <input value={query} onChange={e => setQuery(e.target.value)} placeholder="Search or P#" className="w-full bg-[#0d1117] border border-slate-700 rounded px-2 py-1 text-[12px]" />
         {query && <button onClick={() => setQuery('')} className="absolute right-1.5 top-1 text-slate-500 hover:text-slate-200 text-[12px]">✕</button>}
       </div>
       <span className="text-[11px] text-slate-500 tabular-nums">{q ? `${count}/${total}` : total}</span>
@@ -63,6 +64,7 @@ export function MadeList({ groups, current, onPick }: { groups: MadeGroup[] | nu
                 <span className="line-clamp-2 text-slate-200">{label(v)}</span>
                 {v.series && <span className="text-sky-300/80 truncate">{v.series.title || 'Series'} · Ep {v.series.n}{v.series.of ? `/${v.series.of}` : ''}</span>}
                 <span className="flex gap-1.5 text-[10px] text-slate-500">
+                  {v.recordId ? <span className="font-mono text-amber-200">{projectTag(v.recordId)}</span> : null}
                   {v.sid ? <span>S{v.sid}</span> : null}
                   {v.youtube && <span className={v.youtube.changed ? 'text-amber-300' : 'text-slate-400'}>YouTube{v.youtube.changed ? ' · changed' : ''}</span>}
                   {v.instagram && <span>Instagram</span>}

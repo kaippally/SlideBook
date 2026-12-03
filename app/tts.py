@@ -26,7 +26,7 @@ ELEVEN_MALAYALAM = ('eleven_v4', 'eleven_v4_turbo', 'eleven_v3')
 # How the narrator delivers the script. ElevenLabs v3/v4 take an audio tag at the head of the text and ACT it instead of
 # reading it (Gemini read such cues aloud, BUG-1986, so Gemini never gets one). The tag is stripped from the alignment
 # before the words are timed. 'sarcastic' is Nishad's default (2026-11-30: "I am really not this decent or polite").
-TONES = {'plain': '', 'sarcastic': '[sarcastic]', 'mocking': '[mocking]', 'deadpan': '[deadpan]', 'angry': '[angry]'}
+TONES = {'plain': '', 'sarcastic': '[sarcastic]', 'mocking': '[mocking]', 'deadpan': '[deadpan]', 'angry': '[angry]', 'angry sarcastic': '[angry] [sarcastic]'}
 ELEVEN_TAGS = ('eleven_v4', 'eleven_v4_turbo', 'eleven_v3', 'eleven_v3_conversational')
 VOICES = ['Charon', 'Kore', 'Orus', 'Fenrir', 'Puck', 'Zephyr', 'Aoede', 'Leda', 'Iapetus', 'Algenib', 'Schedar', 'Gacrux',
           'Alnilam', 'Sadaltager', 'Rasalgethi', 'Enceladus', 'Umbriel', 'Despina', 'Achird', 'Sulafat']
@@ -372,12 +372,37 @@ def pronounce(text, lang='Malayalam'):
     return _PRON_RE.sub(lambda m: PRONOUNCE[m.group().lower()] if not _ML_SCRIPT.search(PRONOUNCE[m.group().lower()]) else m.group(), text)
 
 
+# An English word with a Malayalam suffix joined by a hyphen: "Tokyo-യിൽ", "Nicotine-ന്" (Nishad, 2026-12-02, BUG-2107).
+_EN_SUFFIX = re.compile(r'^([^A-Za-z]*)([A-Za-z][A-Za-z\']*)-([ഀ-ൿ]\S*)$')
+
+
+def ml_suffix_written(word):
+    """Tokyo-വിൽ → Tokyo-യിൽ: after an English word that ends in a vowel sound the suffix joins with യ (ടോക്കിയോയിൽ,
+    ജർമ്മനിയിൽ, മോസ്കോയിൽ); വ only after a final u sound (Peru-വിൽ, Hindu-വിന്). A silent final e is a consonant ending, untouched."""
+    m = _EN_SUFFIX.match(word)
+    if not m or not m.group(3).startswith('വ'):
+        return word
+    en = m.group(2).lower()
+    if en.endswith(('u', 'oo', 'ew')) or not en.endswith(('a', 'i', 'o', 'y', 'ee', 'ow')):
+        return word
+    return f'{m.group(1)}{m.group(2)}-യ{m.group(3)[1:]}'
+
+
+def ml_suffix_spoken(word):
+    """Nicotine-ന് is shown as written but said നിക്കോട്ടിനിന്: an English word ending in n takes the suffix as -ഇന്
+    (-ഇന്റെ), so the voice says the n once and then "inu" — never "nicotine-nu"."""
+    m = _EN_SUFFIX.match(word)
+    if m and re.search(r'ne?$', m.group(2), re.I) and m.group(3).startswith('ന്'):
+        return f'{m.group(1)}{m.group(2)}-ഇ{m.group(3)}'
+    return word
+
+
 def malayalam_spoken(text):
     """What a Malayalam voice-over says, word by word: → (spoken text, the shown words, how many spoken words each shown
     word became). The card shows the script's own words (digits, English in English) and lights each one while its
     spoken form is read; regroup() turns the voice's word times into times for the shown words."""
-    shown = re.sub(r'(\d)\s+[–—-]\s+(?=\d)', r'\1–', text).split()   # "3300 - 1900" is one range
-    said = [pronounce(malayalam_numbers(w)) for w in shown]
+    shown = [ml_suffix_written(w) for w in re.sub(r'(\d)\s+[–—-]\s+(?=\d)', r'\1–', text).split()]   # "3300 - 1900" is one range
+    said = [pronounce(malayalam_numbers(ml_suffix_spoken(w))) for w in shown]
     # The channel's two-word name as one: "Kaipps" + "Cafe" shown, കൈപ്പ്സ് കഫെ said (PRIME DIRECTIVE, 2026-12-01).
     for i in range(len(said) - 1):
         a, b = shown[i].strip('"“”\'()').lower(), shown[i + 1].strip('"“”\'()').lower()

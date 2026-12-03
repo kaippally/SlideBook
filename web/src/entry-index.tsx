@@ -1,5 +1,7 @@
 import { createRoot } from 'react-dom/client';
 import './index.css';
-import { App } from './App';
+import { VideoBrowser } from './components/VideoBrowser';
 
-createRoot(document.getElementById('root')!).render(<App />);
+// One window (2026-12-03): the video editor opens first; the slide-book editor is its Slides tab.
+document.body.classList.add('app-body');
+createRoot(document.getElementById('root')!).render(<VideoBrowser />);

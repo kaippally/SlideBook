@@ -124,11 +124,9 @@ SlideBook has no bot of its own. Links arrive through **StudioMate's bot** (@Kai
 
 The bot POSTs the link and the answers to `/api/analyse` (`origin: studiomate-bot`, with a `notify` address). Each step is reported as `Step i of N — <stage>: <detail> · P%` (`core.Stages`: a fixed plan per job kind — link, transcribe-only, re-analyse — with weighted stages; transcription advances per one-minute part, Claude's stage by elapsed time against an estimate of 60 s + 2.1 s per minute of video, capped at 95%). `app/relay.py` posts each step back to the bot's event server (at most one edit per 20 s within a stage) (`http://127.0.0.1:5001/event`, overridable with `STUDIOMATE_BOT_EVENT_URL`), and the bot edits one status message. When the book is ready, that message gets **▶ Put on air**. `/sb next`, `/sb prev` and `/sb live` step the book on air. The StudioMate side is described in its `data/docs/MODULES/TELEGRAM.md` §7.4.2.
 
-#### 4.5.1 Fallback bot
+#### 4.5.1 No fallback bot
 
-`app/bot.py` checks StudioMate's bot every 20 s on `GET :5001/health`. If nothing answers, the bot is **down**. If it answers `api: false`, it is **not logged in**. In either case SlideBook starts its own bot, if one is set up. While no bot of its own is set up, or its token is refused, the app opens a **Telegram bot** dialog that asks for a bot token (from @BotFather) and the one Telegram user id allowed to use it. *Cancel* (Esc) hides the dialog until the status changes. The dialog can also be opened from Settings → *SlideBook's own bot…*.
-
-The own bot takes links (each becomes a `telegram`-origin job, and its reply message is edited with each step and ends with **▶ Put on air**), plus `/next`, `/prev` and `/live`. It answers only the saved user id, and tells anyone else their id. The bot polls only while StudioMate's bot is unavailable, and stands down when it comes back, so the two never poll at the same time, even with the same token. A token Telegram refuses is not retried until a new one is saved. Network failures are retried on every check. The token and user id are stored in the `settings` table as `botToken` and `botUserId`.
+Removed 2026-12-03 (FIX_PLAN SB-17, GAP-23): StudioMate's bot is the only front door. While it is down, links wait in its queue; SlideBook has no bot, no token and no Telegram dialog of its own.
 
 #### 4.5.1a What a video cost
 

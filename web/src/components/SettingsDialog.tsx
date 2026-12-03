@@ -3,7 +3,6 @@ import { VoiceSettings } from './VoiceSettings';
 import { createPortal } from 'react-dom';
 import { api } from '../lib/api';
 import { attempt, notify } from './Dialog';
-import { botSummary, type BotStatus } from './BotDialog';
 
 interface Stance { id: string; name: string; standing: string }
 interface Critique { stances: Stance[]; activeId: string; ridicule: number; temperature: number; maxResults: number; language: string; customInstruction: string }
@@ -20,7 +19,7 @@ const PRICE_LABEL: Record<PriceKey, string> = { in: 'Text in', in_audio: 'Audio 
 
 const LANGS = ['', 'English', 'Malayalam', 'Hindi', 'Tamil', 'Arabic', 'Urdu'];
 
-export function SettingsDialog({ onClose, onSaved, bot, onBot }: { onClose: () => void; onSaved: (s: Settings) => void; bot: BotStatus | null; onBot: () => void }) {
+export function SettingsDialog({ onClose, onSaved }: { onClose: () => void; onSaved: (s: Settings) => void }) {
   const [s, setS] = useState<Settings | null>(null);
   const [gemini, setGemini] = useState('');
   // Nishad's own voice rules (BUG-2035): the closing line per language, and pronunciation rows (written → said).
@@ -90,9 +89,7 @@ export function SettingsDialog({ onClose, onSaved, bot, onBot }: { onClose: () =
               {/* The same component the upload wizard opens (BUG-2090); it saves with its own button. */}
               <VoiceSettings />
               <h3 className="mt-2 text-[11px] font-bold uppercase tracking-wider text-slate-400">Telegram</h3>
-              <p className="text-slate-400">Links arrive through StudioMate&apos;s bot: <b>Analyse and send to SlideBook</b> on its link menu, for anyone with the <b>SlideBook</b> grant. Step the book on air with <b>/sb next</b> and <b>/sb prev</b>.</p>
-              <p className="text-slate-400">{botSummary(bot)}</p>
-              <button onClick={onBot} className="self-start px-2 py-1 rounded border border-slate-700 text-[11px]">SlideBook&apos;s own bot…</button>
+              <p className="text-slate-400">Links arrive through StudioMate&apos;s bot: <b>Analyse</b> (transcript and virality) or <b>Debunk now</b> on its link menu, for anyone with the <b>SlideBook</b> grant. Step the book on air with <b>/sb next</b> and <b>/sb prev</b>. When StudioMate&apos;s bot is down, links wait there; SlideBook has no bot of its own.</p>
             </section>
             <section className="flex flex-col gap-2">
               <h3 className="text-[11px] font-bold uppercase tracking-wider text-slate-400">Critique</h3>

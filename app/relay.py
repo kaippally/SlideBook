@@ -43,7 +43,11 @@ async def on_broadcast(msg):
              'jobId': job['id'], 'status': job['status'], 'step': job['step'], 'error': job.get('error') or '',
              'url': job['url'], 'bookId': job.get('book_id'),
              'transcribeOnly': bool(job['options'].get('transcribeOnly')), 'madeRecord': job['options'].get('madeRecord'),
-             'debunk': job['options'].get('debunk') or False}
+             'debunk': bool(job['options'].get('debunk')), 'book': bool(job['options'].get('book'))}
+    # Analyse → Virality → Debunk (2026-12-03): the score after an analysis, the drafts after a debunk.
+    o = job['options']
+    if job['status'] == 'done':
+        event.update({k: o[k] for k in ('recordId', 'virality', 'drafts', 'reportRun', 'analysisRun', 'series') if o.get(k)})
     if job['status'] == 'done' and job.get('book_id'):
         import db
         b = db.get_book(job['book_id'])
