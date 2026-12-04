@@ -1,0 +1,170 @@
+<!doctype html>
+<html><head><meta charset="utf-8">
+<!-- SlideBook's scene cards (BUG-2163): one page, three kinds — chart, paper (a study), news (an incident). Every frame is a
+     pure function of time: setup(kind, data) once, then renderAt(t). The render captures it frame by frame with Playwright;
+     the Audio step plays the same page live, driven by the voice sample's clock. 1080x1920, transparent background. -->
+<style>
+@font-face { font-family: ML; font-weight: 700; src: url('/api/titles/fonts/NotoSansMalayalam-Bold.ttf'); }
+@font-face { font-family: ML; font-weight: 600; src: url('/api/titles/fonts/NotoSansMalayalam-SemiBold.ttf'); }
+@font-face { font-family: ML; font-weight: 500; src: url('/api/titles/fonts/NotoSansMalayalam-Medium.ttf'); }
+@font-face { font-family: ML; font-weight: 400; src: url('/api/titles/fonts/NotoSansMalayalam-Regular.ttf'); }
+html, body { margin: 0; width: 1080px; height: 1920px; background: transparent; overflow: hidden; font-family: ML, sans-serif; }
+#stage { position: absolute; inset: 0; transform-origin: 0 0; }
+#dim { position: absolute; inset: 0; background: #000; opacity: 0; }
+.k { position: absolute; display: none; }
+/* chart */
+#chart { left: 50px; top: 310px; width: 980px; height: 1180px; border-radius: 36px; background: rgb(18,22,30); box-sizing: border-box; padding: 50px; color: #fff; }
+#chart .title { font-weight: 700; font-size: 50px; line-height: 1.3; }
+#chart .unit { font-weight: 500; font-size: 28px; color: #a0aab9; margin-top: 8px; }
+#plot { position: absolute; left: 70px; right: 70px; top: 300px; bottom: 200px; border-bottom: 3px solid #5a6473; }
+.bar { position: absolute; bottom: 0; border-radius: 10px 10px 0 0; }
+.val { position: absolute; font-weight: 700; font-size: 40px; transform: translateX(-50%); white-space: nowrap; }
+.lab { position: absolute; top: calc(100% + 14px); font-weight: 500; font-size: 26px; color: #c8cdd7; text-align: center; line-height: 1.2; padding: 0 4px; box-sizing: border-box; }
+#line { position: absolute; inset: 0; overflow: visible; }
+#chart .src { position: absolute; left: 50px; right: 50px; bottom: 50px; font-size: 24px; color: #969eaa; }
+/* paper */
+#paper { left: 90px; top: 300px; width: 900px; transform-origin: 50% 50%; }
+#sheet { position: relative; background: #f0e6ce; padding: 64px; box-sizing: border-box; color: #1c1814; box-shadow: 0 30px 60px rgba(0,0,0,.5);
+         background-image: radial-gradient(rgba(110,86,50,.18) 1px, transparent 1px); background-size: 7px 7px; }
+#sheet .tag { font-weight: 600; font-size: 28px; color: #b22222; letter-spacing: .08em; }
+#sheet .title { font-weight: 700; font-size: 54px; line-height: 1.26; margin-top: 18px; }
+#sheet hr { border: 0; border-top: 2px solid #78644a; margin: 26px 0 20px; }
+#sheet .meta { font-weight: 500; font-size: 32px; line-height: 1.4; color: #463a2c; }
+#sheet .text { font-weight: 400; font-size: 34px; line-height: 1.5; color: #2a241c; margin-top: 22px; padding-left: 22px; border-left: 6px solid #b22222; }
+#sheet .text:empty { display: none; }
+#curl { position: absolute; left: -6px; right: -6px; height: 26px; background: linear-gradient(#96897a, #f0e6ce 50%, #96897a); }
+/* datamap */
+#datamap { left: 40px; top: 470px; width: 1000px; border-radius: 30px; background: rgb(14,18,26); box-sizing: border-box; padding: 40px 0 34px; color: #fff; }
+#datamap .title { font-weight: 700; font-size: 48px; line-height: 1.28; padding: 0 44px; }
+#datamap .total { font-weight: 700; font-size: 34px; color: rgb(255,210,31); padding: 6px 44px 18px; }
+#dmap { position: relative; width: 1000px; height: 394px; }
+#dmap img, #dmap svg { position: absolute; inset: 0; width: 1000px; height: 394px; }
+#datamap .src { font-size: 22px; color: #8d96a3; padding: 18px 44px 0; }
+#dlist { display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px 18px; padding: 18px 44px 0; font-size: 25px; }
+#dlist div { display: flex; justify-content: space-between; color: #c8cdd7; opacity: 0; }
+#dlist b { color: rgb(255,210,31); font-weight: 700; padding-left: 10px; }
+/* news */
+#news { inset: 0; }
+#photo { position: absolute; inset: 0; background-size: cover; background-position: center; }
+#shade { position: absolute; inset: 0; background: linear-gradient(transparent 50%, rgba(0,0,0,.78)); }
+#ncard { position: absolute; left: 70px; right: 70px; bottom: 330px; background: rgba(255,255,255,.96); border-radius: 22px; padding: 40px 50px 40px 64px; box-sizing: border-box; }
+#ncard::before { content: ''; position: absolute; left: 0; top: 0; bottom: 0; width: 14px; background: #c81e28; border-radius: 22px 0 0 22px; }
+#ncard .out { font-weight: 700; font-size: 30px; color: #c81e28; letter-spacing: .04em; }
+#ncard .head { font-weight: 700; font-size: 50px; line-height: 1.28; color: #141418; margin-top: 14px; }
+</style></head>
+<body><div id="stage">
+<div id="dim"></div>
+<div id="chart" class="k"><div class="title"></div><div class="unit"></div><div id="plot"><svg id="line"></svg></div><div class="src"></div></div>
+<div id="paper" class="k"><div id="sheet"><div class="tag">STUDY</div><div class="title"></div><div class="text"></div><hr><div class="meta"></div></div><div id="curl"></div></div>
+<div id="datamap" class="k"><div class="title"></div><div class="total"></div><div id="dmap"><img src="/cards/world.svg" alt=""><svg id="dover" viewBox="0 0 1000 394"></svg></div><div id="dlist"></div><div class="src"></div></div>
+<div id="news" class="k"><div id="photo"></div><div id="shade"></div><div id="ncard"><div class="out"></div><div class="head"></div></div></div>
+</div>
+<script>
+const $ = s => document.querySelector(s);
+const ease = x => { x = Math.max(0, Math.min(1, x)); return 1 - (1 - x) ** 3; };
+const BLUE = 'rgb(96,165,250)', GOLD = 'rgb(255,210,31)';
+let K = '', D = {}, bars = [], hi = 0, vmax = 1;
+// The page draws at 1080x1920; a smaller frame (the Audio step's preview) scales the whole stage to fit.
+function fit() { const s = Math.min(innerWidth / 1080, innerHeight / 1920); $('#stage').style.transform = `scale(${s})`; document.body.style.width = innerWidth + 'px'; document.body.style.height = innerHeight + 'px'; }
+addEventListener('resize', () => { if (window.__fit) fit(); });
+const fmt = v => (Math.round(v * 10) / 10).toLocaleString('en') + (D.suffix || '');
+
+window.setup = async (kind, data, scaled) => {
+  K = kind; D = data || {}; window.__fit = !!scaled; if (scaled) fit();
+  document.querySelectorAll('.k').forEach(e => e.style.display = 'none');
+  const el = $('#' + (kind === 'study' ? 'paper' : kind === 'incident' ? 'news' : kind === 'datamap' ? 'datamap' : 'chart'));
+  el.style.display = 'block';
+  if (kind === 'chart') {
+    $('#chart .title').textContent = D.title || ''; $('#chart .unit').textContent = D.unit || '';
+    $('#chart .src').textContent = D.source ? 'Source: ' + D.source : '';
+    const plot = $('#plot'); plot.querySelectorAll('.bar,.val,.lab').forEach(e => e.remove());
+    const vals = D.values || [], n = vals.length || 1; vmax = Math.max(...vals, 0) * 1.12 || 1;
+    hi = D.kind === 'line' ? n - 1 : vals.indexOf(Math.max(...vals));
+    bars = vals.map((v, i) => {
+      const slot = 100 / n, col = i === hi ? GOLD : BLUE;
+      const bar = document.createElement('div'); bar.className = 'bar';
+      Object.assign(bar.style, { left: `${slot * (i + 0.19)}%`, width: `${slot * 0.62}%`, background: col, display: D.kind === 'line' ? 'none' : 'block' });
+      const val = document.createElement('div'); val.className = 'val'; Object.assign(val.style, { left: `${slot * (i + 0.5)}%`, color: col });
+      const lab = document.createElement('div'); lab.className = 'lab'; lab.textContent = (D.labels || [])[i] || '';
+      Object.assign(lab.style, { left: `${slot * i}%`, width: `${slot}%`, fontSize: `${n > 6 ? 21 : n > 4 ? 24 : 26}px` });
+      plot.append(bar, val, lab);
+      return { v, bar, val, x: slot * (i + 0.5) };
+    });
+  } else if (kind === 'datamap') {
+    // A data map (BUG-2169): the places lit up on the world map, a dot sized by each one's count, the biggest labelled.
+    $('#datamap .title').textContent = D.title || '';
+    $('#datamap .src').textContent = D.source ? 'Source: ' + D.source : '';
+    const pl = D.places || [], top = Math.max(1, ...pl.map(p => p.count || 1)), plain = false;
+    // Every place with its count, ranked, under the map (Nishad, 2026-12-04): the map shows where, the list how many.
+    $('#dlist').innerHTML = D.list ? pl.map((p, i) => `<div id="l${i}"><span>${p.name}</span><b>${p.count || ''}</b></div>`).join('') : '';
+    const big = new Set(pl.slice().sort((a, b) => (b.count || 0) - (a.count || 0)).slice(0, 6).map(p => p.name));
+    $('#dover').innerHTML = pl.map((p, i) =>
+      `<path id="f${i}" d="${p.d || ''}" fill="rgba(96,165,250,.55)" stroke="rgb(96,165,250)" stroke-width="0.8" opacity="0"/>`).join('') +
+      pl.map((p, i) => `<circle id="c${i}" cx="${p.x}" cy="${p.y}" r="0" fill="rgb(255,210,31)" stroke="#000" stroke-width="1" data-r="${plain ? 6 : (3 + 13 * Math.sqrt((p.count || 1) / top)).toFixed(1)}"/>` +
+        (!plain && big.has(p.name) && p.count ? `<text id="t${i}" x="${p.x}" y="${p.y - 16}" font-size="17" font-weight="700" fill="#fff" stroke="#000" stroke-width="3" paint-order="stroke" text-anchor="middle" opacity="0">${p.name} ${p.count}</text>` : '')).join('');
+  } else if (kind === 'study') {
+    // A study, or a law (BUG-2165): a constitution article or a section of an Act, headed by where it is from and quoting
+    // its own words.
+    $('#sheet .tag').textContent = D.tag || 'STUDY';
+    $('#sheet .title').textContent = D.title || '';
+    $('#sheet .text').textContent = D.text ? '“' + D.text + '”' : '';
+    $('#sheet .meta').textContent = [D.authors, D.journal, D.year].filter(Boolean).join(' · ');
+  } else {
+    $('#photo').style.backgroundImage = D.photo ? `url("${D.photo}")` : 'none';
+    $('#ncard .out').textContent = [D.outlet, D.date].filter(Boolean).join(' · ').toUpperCase();
+    $('#ncard .head').textContent = D.headline || '';
+  }
+  await document.fonts.ready;
+  if (D.photo) await new Promise(ok => { const im = new Image(); im.onload = im.onerror = ok; im.src = D.photo; });
+  return true;
+};
+
+window.renderAt = t => {
+  if (K === 'chart') {
+    $('#dim').style.opacity = 150 / 255 * ease(t / 0.4);
+    $('#chart').style.opacity = 235 / 255 * ease(t / 0.5);
+    const ph = $('#plot').clientHeight, pw = $('#plot').clientWidth, pts = [];
+    bars.forEach((b, i) => {
+      const g = ease((t - 0.6 - i * 0.25) / 1.1), h = ph * (b.v / vmax) * g;
+      b.bar.style.height = `${h}px`;
+      const below = D.kind === 'line' && i > 0 && b.v < bars[i - 1].v;
+      b.val.style.bottom = below ? `${h - 62}px` : `${h + 12}px`;
+      b.val.style.visibility = g > 0.05 ? 'visible' : 'hidden';
+      b.val.textContent = fmt(b.v * g);
+      if (g > 0) pts.push([pw * b.x / 100, ph - h, i]);
+    });
+    if (D.kind === 'line') {
+      const path = pts.map((p, j) => (j ? 'L' : 'M') + p[0].toFixed(1) + ' ' + p[1].toFixed(1)).join(' ');
+      $('#line').innerHTML = (pts.length > 1 ? `<path d="${path}" fill="none" stroke="${BLUE}" stroke-width="7" stroke-linejoin="round"/>` : '') +
+        pts.map(p => `<circle cx="${p[0]}" cy="${p[1]}" r="${p[2] === hi ? 15 : 11}" fill="${p[2] === hi ? GOLD : BLUE}"/>`).join('');
+    }
+  } else if (K === 'datamap') {
+    $('#dim').style.opacity = 170 / 255 * ease(t / 0.4);
+    $('#datamap').style.opacity = ease(t / 0.5);
+    const pl = D.places || [], span = Math.min(3.2, 0.06 * pl.length + 1);
+    let lit = 0, sum = 0;
+    pl.forEach((p, i) => {
+      const g = ease((t - 0.7 - span * i / Math.max(1, pl.length)) / 0.5);
+      const f = document.getElementById('f' + i), c = document.getElementById('c' + i), tx = document.getElementById('t' + i);
+      if (f) f.setAttribute('opacity', g);
+      if (c) c.setAttribute('r', (+c.dataset.r * g).toFixed(2));
+      if (tx) tx.setAttribute('opacity', ease((t - 0.9 - span * i / Math.max(1, pl.length)) / 0.4));
+      const li = document.getElementById('l' + i); if (li) li.style.opacity = g;
+      if (g > 0.5) { lit++; sum += p.count || 0; }
+    });
+    // countsOff (Nishad, 2026-12-04): only the places — no counts that could contradict the narration.
+    $('#datamap .total').textContent = `${lit} ${D.unit || 'places'}` + (sum && !D.countsOff ? ` · ${sum.toLocaleString('en')} ${D.countUnit || ''}`.trimEnd() : '');
+  } else if (K === 'study') {
+    $('#dim').style.opacity = 160 / 255 * ease(t / 0.4);
+    const p = ease((t - 0.3) / 1.9), sh = $('#sheet'), H = sh.offsetHeight;
+    sh.style.clipPath = `inset(0 0 ${(1 - p) * 100}% 0)`;
+    const c = $('#curl'); c.style.top = `${H * p - 13}px`; c.style.display = p < 0.999 ? 'block' : 'none';
+    $('#paper').style.transform = `translateY(${6 * Math.sin(t * 1.6)}px) rotate(${-1.6 * p}deg)`;
+  } else if (K === 'incident') {
+    $('#dim').style.opacity = 0;
+    $('#news').style.opacity = ease(t / 0.4);
+    $('#ncard').style.transform = `translateY(${40 * (1 - ease((t - 0.2) / 0.6))}px)`;
+    $('#ncard').style.opacity = ease((t - 0.2) / 0.6);
+  }
+};
+</script></body></html>

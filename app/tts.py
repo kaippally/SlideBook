@@ -10,6 +10,7 @@ import json
 import os
 import re
 import subprocess
+import threading
 import time
 import wave
 
@@ -356,8 +357,28 @@ def _user_sub(text, lang):
     rows = user_pronounce(lang)
     if not rows:
         return text
-    rx = re.compile('|'.join(rf'(?<![\wഀ-ൿ]){re.escape(k)}(?![\wഀ-ൿ])' for k in sorted(rows, key=len, reverse=True)), re.I)
-    return rx.sub(lambda m: rows[m.group().lower()], text)
+    # A slash or digit next to an entry is part of something else: "9/11" is the attacks, "9/11/2001" and "29/11" are dates.
+    rx = re.compile('(' + '|'.join(rf'(?<![\w/ഀ-ൿ]){re.escape(k)}(?![\w/ഀ-ൿ])' for k in sorted(rows, key=len, reverse=True)) + r')(?:-([ഀ-ൿ]+))?', re.I)
+    return rx.sub(lambda m: _ml_join(rows[m.group(1).lower()], m.group(2) or ''), text)
+
+
+_ML_SIGN = {'അ': '', 'ആ': 'ാ', 'ഇ': 'ി', 'ഈ': 'ീ', 'ഉ': 'ു', 'ഊ': 'ൂ', 'എ': 'െ', 'ഏ': 'േ', 'ഒ': 'ൊ', 'ഓ': 'ോ'}
+
+
+def _ml_join(word, suf):
+    """A Malayalam case ending joined onto a replacement word: ഇലവൻ + ന്റെ = ഇലവന്റെ, + ൽ = ഇലവനിൽ, + ഉം = ഇലവനും."""
+    if not suf:
+        return word
+    if word.endswith('ൻ'):
+        if suf[0] == 'ന':
+            return word[:-1] + suf
+        if suf[0] == 'ൽ':
+            return word[:-1] + 'നിൽ' + suf[1:]
+        if suf[0] in _ML_SIGN:
+            return word[:-1] + 'ന' + _ML_SIGN[suf[0]] + suf[1:]
+    if word.endswith('്'):
+        return _with_suffix(word, suf)
+    return word + suf
 
 
 _ML_SCRIPT = re.compile('[ഀ-ൿ]')
@@ -404,7 +425,8 @@ def malayalam_spoken(text):
     word became). The card shows the script's own words (digits, English in English) and lights each one while its
     spoken form is read; regroup() turns the voice's word times into times for the shown words."""
     shown = [ml_suffix_written(w) for w in re.sub(r'(\d)\s+[–—-]\s+(?=\d)', r'\1–', text).split()]   # "3300 - 1900" is one range
-    said = [pronounce(malayalam_numbers(ml_suffix_spoken(w))) for w in shown]
+    # Nishad's table goes first, before numbers become words: "9/11" must reach it as typed (BUG-2160).
+    said = [pronounce(malayalam_numbers(ml_suffix_spoken(_user_sub(w, 'Malayalam')))) for w in shown]
     # The channel's two-word name as one: "Kaipps" + "Cafe" shown, കൈപ്പ്സ് കഫെ said (PRIME DIRECTIVE, 2026-12-01).
     for i in range(len(said) - 1):
         a, b = shown[i].strip('"“”\'()').lower(), shown[i + 1].strip('"“”\'()').lower()
@@ -520,6 +542,23 @@ def _paced(raw, f, pace):
         raw.replace(f)
 
 
+_DRY = threading.local()
+
+
+class Uncached(Exception):
+    """A dry run met a voice that is not made yet (BUG-2164: "already voiced?" must never call a provider)."""
+
+
+def dry():
+    return getattr(_DRY, 'on', False)
+
+
+def _dry_hit(f):
+    if not f.exists():
+        raise Uncached(f.name)
+    return {'url': f'/media/voice/{f.name}', 'dur': 0, 'words': []}
+
+
 def speak(text, voice='Charon', pace='normal', style='', tone='', via=None, take=0):
     """→ {url, dur, words}: the voice-over of `text`, made once and kept under media/voice. `style` goes in front as
     one bracketed line; it is not part of the words timed for captions. Nothing passes one now (BUG-1986). `tone` is
@@ -537,6 +576,8 @@ def speak(text, voice='Charon', pace='normal', style='', tone='', via=None, take
     # `take`: another reading of the same words (a title voiced wrong, BUG-2143), under its own name so nothing cached
     # from the old take (the joined file, the card) is reused.
     f = VOICE_DIR / f'{_key(said + (f"#take{take}" if take else ""), voice, pace)}.wav'
+    if dry():
+        return _dry_hit(f)
     if not f.exists():
         from google.genai import types
         client = analysis.gemini_client()
@@ -588,7 +629,7 @@ def _log_eleven(model, ctx, t0, chars=0, error=''):
                     ms=(time.time() - t0) * 1000, vkey=getattr(paths._ctx, 'vkey', '') or '', **ctx)
 
 
-def _speak_eleven(text, voice, pace, tone=''):
+def _speak_eleven(text, voice, pace, tone='', take=0):
     """ElevenLabs reads `text` with the account's voice `voice` (an id, or a name from the list); the character times
     it returns are kept beside the audio (.json) so a replay needs no call. Billed per character: one activity row
     with tin = characters, priced by the `elevenlabs` line of Settings → AI prices."""
@@ -616,8 +657,10 @@ def _speak_eleven(text, voice, pace, tone=''):
     VOICE_DIR.mkdir(parents=True, exist_ok=True)
     tag = TONES.get(tone or '', '') if model in ELEVEN_TAGS else ''
     sent = f'{tag} {text}' if tag else text
-    f = VOICE_DIR / f'{_key(sent, v["id"], pace, model)}.mp3'
+    f = VOICE_DIR / f'{_key(sent + (f"#take{take}" if take else ""), v["id"], pace, model)}.mp3'
     align = f.with_suffix('.json')
+    if dry():
+        return _dry_hit(f)
     if not f.exists():
         label, ctx = analysis._caller()
         t0 = time.time()

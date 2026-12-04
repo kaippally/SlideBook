@@ -667,7 +667,43 @@ def _final(vid, pid, iid):
     srt, subbed = _file(vid, pid, iid, '.srt'), _file(vid, pid, iid, '.subs.mp4')
     srt.write_text(_srt(groups), encoding='utf-8')
     _burn(edit, groups, subbed)
-    _set(vid, pid, iid, said=' '.join(w for _, _, w in words), srt=_url(srt), subbed=_url(subbed), approved=[[a, b] for a, b, _ in segs], state='done', error='')
+    # An approved take is meant to be played: it is used unless the operator unticked it before (BUG-2156: S76's welcome
+    # was approved and subtitled, never ticked, and left out of the render).
+    use = _take(vid, pid, iid).get('use')
+    _set(vid, pid, iid, said=' '.join(w for _, _, w in words), srt=_url(srt), subbed=_url(subbed), approved=[[a, b] for a, b, _ in segs],
+         state='done', error='', use=True if use is None else use)
+
+
+def reburn(vid, pid, iid):
+    """The approved take's subtitles burned again from its saved captions (the .srt) — no AI call — after a change to how
+    they are laid out (BUG-2168). Each caption's time is shared out over its words by letters."""
+    edit, srt, subbed = _file(vid, pid, iid, '.edit.mp4'), _file(vid, pid, iid, '.srt'), _file(vid, pid, iid, '.subs.mp4')
+    if not (edit.is_file() and srt.is_file()):
+        raise TakeError('This take has no approved edit to subtitle.')
+    groups = []
+    for block in srt.read_text(encoding='utf-8').strip().split('\n\n'):
+        lines = block.strip().split('\n')
+        if len(lines) < 3 or '-->' not in lines[1]:
+            continue
+        a, b = (_srt_secs(x.strip()) for x in lines[1].split('-->'))
+        ws = ' '.join(lines[2:]).split()
+        total = sum(len(x) for x in ws) or 1
+        at, g = a, []
+        for x in ws:
+            d = (b - a) * len(x) / total
+            g.append((round(at, 3), round(at + d, 3), x))
+            at += d
+        if g:
+            groups.append(g)
+    tmp = subbed.with_name(subbed.stem + '.new.mp4')
+    _burn(edit, groups, tmp)
+    tmp.replace(subbed)
+    return state(vid, pid)
+
+
+def _srt_secs(s):
+    h, m, rest = s.replace(',', '.').split(':')
+    return int(h) * 3600 + int(m) * 60 + float(rest)
 
 
 def edit_words(segs):
@@ -725,23 +761,30 @@ def _srt(groups):
 
 
 def _burn(video, groups, out):
+    """The take's subtitles in EXACTLY the clip subtitles' look and layout (Nishad, 2026-12-04, BUG-2168): the same
+    builder, report_shorts.seg_ass — its font, size, height, highlight, its width-measured lines, two lines at a time —
+    so a camera take and a clip can never look different. The caption groups are joined into one running text."""
     import report_shorts as rs
-    w, h = shorts._dims(video)
     opts = rs.defaults()
-    size = round(int(opts['subSize']) * min(w, h) / 1080)
-    y = float(opts['subY'])
-    rows = rs._ass_head([rs._style('Sub', rs.SUB_FONT, size, rs.C(opts['highlight']), rs.C('#FFFFFF'), rs.C('#000000'), '&H80000000',
-                                   1, max(3, round(size * 0.08)), 1)], (w, h))
-    pos = f'{{\\pos({w // 2},{int(y * h)})}}'
-    for g in groups:
-        body = ' '.join(f'{{\\k{max(1, round((b - a) * 100))}}}{shorts._esc(x)}' for a, b, x in g)
-        rows.append(f'Dialogue: 0,{shorts._ass_time(g[0][0])},{shorts._ass_time(g[-1][1])},Sub,,0,0,0,,{pos}{body}')
+    # Captions that run on without a pause are one passage, so the builder can fill two lines from it (single-word captions
+    # came out one word at a time).
+    words = [w for g in groups for w in g]
+    passages, cur = [], []
+    for w in words:
+        if cur and w[0] - cur[-1][1] > 0.6:
+            passages.append(cur)
+            cur = []
+        cur.append(w)
+    if cur:
+        passages.append(cur)
+    lines = [{'t': p[0][0], 'd': p[-1][1] - p[0][0], 'text': ' '.join(x for _, _, x in p)} for p in passages]
+    dur = analysis._media_seconds(video) or (lines[-1]['t'] + lines[-1]['d'] if lines else 0)
     work = shorts.fresh_work(f'take-{out.stem[:40]}')
     try:
         f = shorts._font_file(rs.SUB_FONT)
         if f:
             shutil.copy2(f, work / f.name)
-        (work / 'subs.ass').write_text('\n'.join(rows) + '\n', encoding='utf-8')
+        rs.seg_ass(work / 'subs.ass', lines, 0.0, dur, opts)
         _ff(['-i', str(video), '-vf', 'ass=filename=subs.ass:fontsdir=.:shaping=complex', *venc(20),
              '-pix_fmt', 'yuv420p', '-c:a', 'copy', '-movflags', '+faststart', str(out)],
             'The subtitles could not be burned in', cwd=str(work))

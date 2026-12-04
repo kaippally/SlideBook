@@ -12,7 +12,20 @@ interface Sound { file: string; name: string; url: string }
 /** A point's sample as it plays: its words with their times, its verdict and colour, and the audio element (BUG-2071). */
 export interface CardSample { words: { w: string; s: number; e: number }[]; nHeading: number; tag: string; color: string; audio: HTMLAudioElement | null;
   /** The map tour (WebM preview) on the voice's clock, when the point's map is on (BUG-2091). */
-  map?: { url: string; from: number; to: number } | null }
+  map?: { url: string; from: number; to: number } | null;
+  /** The pictures, charts and study papers on the voice's clock (BUG-2163): played live, nothing rendered. */
+  visuals?: Visual[] }
+export type Visual = { type: 'picture'; url: string; from: number; to: number } | { type: 'card'; kind: string; data: unknown; from: number; to: number };
+
+/** One scene card (chart / study paper) drawn by the same HTML page the render captures, at the voice's moment. */
+function LiveCard({ kind, data, t }: { kind: string; data: unknown; t: number }) {
+  const ref = useRef<HTMLIFrameElement>(null);
+  const [ready, setReady] = useState(false);
+  const win = () => ref.current?.contentWindow as (Window & { setup?: (k: string, d: unknown, s: boolean) => Promise<unknown>; renderAt?: (t: number) => void }) | null | undefined;
+  useEffect(() => { if (ready) win()?.renderAt?.(Math.max(0, t)); }, [t, ready]);
+  return <iframe ref={ref} src="/cards/card.html" title="card" className="absolute inset-0 w-full h-full border-0 pointer-events-none"
+    onLoad={() => void win()?.setup?.(kind, data, true)?.then(() => setReady(true))} />;
+}
 const BODY_FONT = 'NotoSansMalayalam_Condensed-Regular';
 interface Group { key: string; label: string; color: string; default: string }
 
@@ -53,7 +66,14 @@ export function CardLook({ lang, picture, sample: playing, first }: { lang: stri
     raf = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(raf);
   }, [playing]);
-  useEffect(() => { bodyRef.current?.querySelector<HTMLElement>('[data-now]')?.scrollIntoView({ block: 'center' }); }, [Math.floor(t * 4)]);
+  // Only the card's own text box scrolls to keep the spoken word centred: scrollIntoView also scrolled every panel
+  // around it, so the whole Audio step jumped four times a second while a sample played (Nishad, 2026-12-04, BUG-2162).
+  useEffect(() => {
+    const box = bodyRef.current, now = box?.querySelector<HTMLElement>('[data-now]');
+    if (!box || !now) return;
+    const top = now.getBoundingClientRect().top - box.getBoundingClientRect().top + box.scrollTop;
+    box.scrollTop = top - box.clientHeight / 2 + now.offsetHeight / 2;
+  }, [Math.floor(t * 4)]);
   const [look, setLook] = useState<Look | null>(null);
   const [groups, setGroups] = useState<Group[]>([]);
   const [pick, setPick] = useState('FALLACY');
@@ -127,6 +147,10 @@ export function CardLook({ lang, picture, sample: playing, first }: { lang: stri
           <video ref={mapRef} key={playing.map.url} src={playing.map.url} muted playsInline preload="auto"
             className="absolute inset-0 w-full h-full object-cover" />
         )}
+        {/* The pictures, charts and papers at their moments, over the card and the map, as the render lays them (BUG-2163). */}
+        {playing?.visuals && (on || t > 0) && playing.visuals.filter(v => t >= v.from && t < v.to).map(v => v.type === 'picture'
+          ? <img key={`p${v.from}`} src={v.url} alt="" className="absolute inset-0 w-full h-full object-cover" />
+          : <LiveCard key={`c${v.from}`} kind={v.kind} data={v.data} t={t - v.from} />)}
         {g && !(playing && (on || t > 0)) && (
           <div className="absolute inset-x-0 flex flex-col items-center gap-2 px-3 text-center" style={{ top: 250 * K - badge / 2 }}>
             <span className="text-white font-bold uppercase leading-none"

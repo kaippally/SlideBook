@@ -43,7 +43,7 @@ SM_OUTROS = STUDIOMATE / 'data' / 'uploads' / 'outros'
 shorts.LABELS.update({'voice': 'Making the voice-over', 'subtitles': 'Transcribing the clip', 'framing': 'Finding the speaker', 'reportrender': 'Rendering the report short'})
 
 DEFAULTS = {'outro': 'violet', 'music': 'evening', 'musicGain': -20, 'duck': True, 'musicUnderOutro': False,
-            'voice': 'Charon', 'voiceMl': '', 'titleVoice': 'Charon', 'pace': 'normal', 'tone': 'mocking', 'padBefore': 2.0, 'padAfter': 2.0,
+            'voice': 'Charon', 'voiceMl': '', 'titleVoice': 'Charon', 'titleEngine': 'gemini', 'pace': 'normal', 'tone': 'mocking', 'padBefore': 2.0, 'padAfter': 2.0,
             'subSize': 62, 'subY': 0.75, 'highlight': '#FFD21F', 'badgeSize': 40, 'scoreDing': 'ding.mp3', 'scoreDingDb': 0.0, 'cardHead': 70, 'cardBody': 56, 'track': True, 'fullRes': True, 'watermark': True,
             'stripMusic': True}
 
@@ -165,6 +165,26 @@ def remove_asset(kind, aid):
 TIME_RE = re.compile(r'(?:\b(?:at|around|from|by|in)\s+)?[\[(]?\b\d{1,2}:\d{2}(?::\d{2})?\b(?:\s*[–-]\s*\d{1,2}:\d{2}(?::\d{2})?)?(?:-[^\s,.;:)\]]*)?[\])]?\s*:?', re.I)
 
 
+_BRACKET_TIME = re.compile(r'[\[(]\s*\d{1,2}:\d{2}(?::\d{2})?(?:\s*[–-]\s*\d{1,2}:\d{2}(?::\d{2})?)?\s*[\])]')
+_BARE_TIME = re.compile(r'(?<![\d:])(\d{1,2}):(\d{2})(?::(\d{2}))?(?![\d:])(?:-([ഀ-ൿ]+))?')
+
+
+def _say_times(s, lang):
+    """A timestamp inside a sentence said as words, not deleted (Nishad, 2026-12-04, BUG-2154: "00:03:17 മുതൽ 00:15:43 വരെ
+    ഒരേ ചോദ്യം" lost both times and read "മുതൽ വരെ ഒരേ ചോദ്യം"). Malayalam: "3-ാം മിനിറ്റ് മുതൽ", "19-ാം മിനിറ്റിൽ" (the voice
+    reads the ordinal as a word); English: "minute 3". A time in brackets is a citation and is still dropped by _clean."""
+    s = _BRACKET_TIME.sub(' ', str(s or ''))
+
+    def one(m):
+        a, b, c, suf = m.groups()
+        h, mi = (int(a), int(b)) if c is not None else (0, int(a))
+        if lang == 'Malayalam':
+            word = (f'{h} മണിക്കൂർ ' if h else '') + f'{mi}-ാം മിനിറ്റ്'
+            return tts._with_suffix(word, suf) if suf else word
+        return (f'hour {h}, ' if h else '') + f'minute {mi}'
+    return _BARE_TIME.sub(one, s)
+
+
 def _clean(s):
     s = TIME_RE.sub(' ', str(s or ''))
     s = re.sub(r'\(\s*\)|\[\s*\]', '', s)
@@ -239,7 +259,7 @@ def script(run_id, iid, lang=None, make=False):
     have = _scripts(run_id).get(_key(run, iid, lang))
     if have and (have.get('edited') or not have.get('src') or have['src'] == _src_hash(it)):
         return _bare({**have, 'lang': lang})
-    base = {'heading': _clean(it.get('headline')), 'body': _clean(it.get('text')), 'edited': False}
+    base = {'heading': _clean(_say_times(it.get('headline'), native(run))), 'body': _clean(_say_times(it.get('text'), native(run))), 'edited': False}
     if lang == native(run):
         return _bare({**base, 'lang': lang})
     if not make:
@@ -261,6 +281,9 @@ def _bare(sc):
 # Every Indian script but Malayalam (Devanagari … Kannada, U+0900–U+0CFF): Gemini sometimes writes a word of Malayalam
 # text in Tamil or another neighbour (P50, 2026-12-04: "இல்லாத" for ഇല്ലാത്ത).
 FOREIGN_SCRIPT = re.compile(r'\S*[ऀ-೿]\S*')
+# Subtitles are strictly Malayalam and English (Nishad, 2026-12-04): any letter outside the Malayalam block and Latin —
+# Tamil, Devanagari, Arabic, anything — marks a line to be heard again.
+NOT_ML_EN = re.compile(r'[^ഀ-ൿ -ɏ -⁯₹\s]')
 
 
 def malayalam_only(*texts):
@@ -332,7 +355,9 @@ def _latin_ask(sc):
         'ONLY those words in correct English spelling, in English letters, keeping any Malayalam ending joined with a hyphen '
         '(ജീനോമിൽ → genome-ൽ). Remove any bracket that only gives the meaning of an English term in Malayalam: '
         '"chronology (കാലക്രമം)" → "chronology", "Steppe ancestry (സ്റ്റെപ്പി വംശപരമ്പര)" → "Steppe ancestry". Keep every other '
-        'Malayalam word, and keep brackets holding citations or timestamps. Do not touch numbers or punctuation. Respond ONLY with JSON '
+        'Malayalam word, and keep brackets holding citations or timestamps. The names of Malayali people and of places in Kerala '
+        'are Malayalam words: keep them in Malayalam letters (മൈത്രേയൻ, never Maitreyan) (Nishad, 2026-12-04, BUG-2152). '
+        'Do not touch numbers or punctuation. Respond ONLY with JSON '
         '{"heading":"...","body":"..."}.\n\nHeading: ' + sc['heading'] + '\n\nBody: ' + sc['body'], 0.0)
 
 
@@ -471,6 +496,63 @@ def spoken(sc):
     return ' '.join(x for x in (h, sc['body'].strip()) if x)
 
 
+def untagged(words):
+    """The indexes of the timed words that are spoken text: everything inside [brackets] — an instruction to the voice
+    engine such as [sarcastic] or [very angry], one word or several — is left out of what the screen shows; a word
+    joined to a tag ("[pause]അല്ല") keeps its own letters (BUG-2158)."""
+    out, inside = [], False
+    for i, w in enumerate(words):
+        seen = []
+        for ch in str(w.get('w') or ''):
+            if ch == '[':
+                inside = True
+            elif ch == ']':
+                inside = False
+            elif not inside:
+                seen.append(ch)
+        vis = ''.join(seen).strip()
+        if vis:
+            if vis != w.get('w'):
+                words[i] = {**w, 'w': vis}
+            out.append(i)
+    return out
+
+
+_LATIN, _MAL = re.compile(r'[A-Za-z]'), re.compile(r'[ഀ-ൿ]')
+
+
+def _ml_lead(said, shown, counts):
+    """A Malayalam title that opens with English words has those words SAID in Malayalam letters (ഉത്തരേന്ത്യ for "North
+    India"): the voice takes its accent from the first words and read the whole title as American English (Nishad,
+    2026-12-04, P23). The card still shows them as written. One small Gemini answer per opening, kept for good."""
+    words, per, i = said.split(), [], 0
+    for c in counts:
+        per.append(' '.join(words[i:i + c]))
+        i += c
+    k = 0
+    while k < len(per) and _LATIN.search(per[k]) and not _MAL.search(per[k]):
+        k += 1
+    if not k:
+        return said, counts
+    lead = per[:k]
+    key = 'mlLead:' + ' '.join(lead)
+    got = db.get_setting(key)
+    if not (isinstance(got, list) and len(got) == k):
+        if tts.dry():
+            raise tts.Uncached('title opening not respelled yet')
+        raw = shorts._ask('Respell each of these English words in Malayalam script exactly as a Malayali newsreader would SAY it in a '
+                          'Malayalam sentence (a place or common word may take its Malayalam name, e.g. North India → ഉത്തരേന്ത്യ split '
+                          'across the words). Return JSON {"words": [...]} with exactly one entry per input word, in order, Malayalam '
+                          f'letters only, punctuation kept: {json.dumps(lead, ensure_ascii=False)}', temperature=0.1)
+        got = [str(x).strip() for x in (raw.get('words') or [])] if isinstance(raw, dict) else []
+        if len(got) != k or not all(got) or any(_LATIN.search(x) for x in got):
+            log.info('title opening %r not respelled: %r', lead, got)
+            return said, counts
+        db.set_setting(key, got)
+    per[:k] = got
+    return ' '.join(per), [max(1, len(x.split())) for x in per]
+
+
 def narrate(text, lang, opts, title=False):
     """→ {url, dur, words}: `text` read by the AI voice, one timed word per word of `text`. A Malayalam script is read
     by `voiceMl` when one is set and the provider has it (Nishad's own Malayalam clone, 2026-11-30), else by `voice`.
@@ -478,9 +560,20 @@ def narrate(text, lang, opts, title=False):
     2026-12-03: titles in the generic Charon, the body in his ElevenLabs voice; Gemini reads any tone cue aloud)."""
     if title:
         said, shown, counts = (tts.malayalam_spoken if lang == 'Malayalam' else tts.english_spoken)(text)
-        tv = next((v for v in tts.VOICES if v.lower() == str(opts.get('titleVoice') or '').lower()), DEFAULTS['titleVoice'])
-        v = tts.speak(said, tv, opts.get('pace'), via='gemini', take=int(opts.get('titleTake') or 0))
-        return {**v, 'words': tts.regroup(v['words'], shown, counts)}
+        if lang == 'Malayalam':
+            said, counts = _ml_lead(said, shown, counts)
+        take = int(opts.get('titleTake') or 0)
+        # The operator picks the titles' engine and voice in the Audio step (Nishad, 2026-12-04); ElevenLabs reads it
+        # with no tone, so the cue is never heard on a title.
+        if opts.get('titleEngine') == 'elevenlabs' and tts.eleven_key():
+            v = tts._speak_eleven(said, opts.get('titleVoice'), opts.get('pace'), take=take)
+        else:
+            tv = next((v for v in tts.VOICES if v.lower() == str(opts.get('titleVoice') or '').lower()), DEFAULTS['titleVoice'])
+            v = tts.speak(said, tv, opts.get('pace'), via='gemini', take=take)
+        if tts.dry():
+            return v
+        ws = tts.regroup(v['words'], shown, counts)
+        return {**v, 'words': [ws[i] for i in untagged(ws)]}
     # The plan's stored voice, resolved against the provider's list; a name the provider does not know (a Gemini name
     # on a plan made before ElevenLabs, BUG-2032) gives way to the CURRENT defaults — never to a random voice.
     cur = defaults()
@@ -490,7 +583,10 @@ def narrate(text, lang, opts, title=False):
     # Cafe"); the card still shows the script's digits, English and handle.
     said, shown, counts = (tts.malayalam_spoken if lang == 'Malayalam' else tts.english_spoken)(text)
     v = tts.speak(said, voice, opts.get('pace'), tone=opts.get('tone'))
-    return {**v, 'words': tts.regroup(v['words'], shown, counts)}
+    if tts.dry():
+        return v
+    ws = tts.regroup(v['words'], shown, counts)
+    return {**v, 'words': [ws[i] for i in untagged(ws)]}
 
 
 def voice(run_id, iid, opts=None, lang=None, closing=False, plug=False, words=None, others=()):
@@ -500,8 +596,12 @@ def voice(run_id, iid, opts=None, lang=None, closing=False, plug=False, words=No
     point ends by saying the studies it quotes are in the description (shown on the card too). `plug`: it then asks
     for the like, share and subscribe (PLUG — Nishad's standing closing line, 2026-11-30)."""
     opts = opts or defaults()
-    sc = script(run_id, iid, lang, make=True)
+    sc = script(run_id, iid, lang, make=not tts.dry())
     words = words or MIN_POINT_WORDS
+    if tts.dry() and (not sc or (not sc.get('edited') and sc.get('fit') != words and len(sc['body'].split()) > 1.1 * words)
+                      or (sc['lang'] == 'Malayalam' and sc.get('latin') != 2)
+                      or (not sc.get('host') and HOST_RE.search(f"{sc['heading']} {sc['body']}"))):
+        raise tts.Uncached('script not final')
     # `fit`: already rewritten for this length — Gemini often stops short of it, and a refit every pass re-voiced the
     # whole short each time (P47, 2026-12-03).
     if not sc.get('edited') and sc.get('fit') != words and len(sc['body'].split()) > 1.1 * words:
@@ -528,6 +628,8 @@ def voice(run_id, iid, opts=None, lang=None, closing=False, plug=False, words=No
     if not head:
         return {**body, 'heading': sc['heading'], 'body': sc['body'], 'lang': sc['lang'], 'nHeading': 0}
     title = narrate(head, sc['lang'], opts, title=True)
+    if tts.dry():
+        return {'url': title['url']}
     return {**body, **tts.join([title, body]), 'heading': sc['heading'], 'body': sc['body'], 'lang': sc['lang'],
             'nHeading': len(title['words'])}
 
@@ -1712,11 +1814,10 @@ def teaser_plan(p, r, rr):
     for gi, g in enumerate(groups):
         if g.get('insert'):
             continue
-        vo = voices[k] if k < len(voices) else {}
-        k += 1
+        vo = _voice_of(r, g['itemId'])
         start = float(chapters[off + gi][0])
         clips = sum(sg['range'][1] - sg['range'][0] for sg in g['segments'])
-        titled = is_contradiction(g.get('tag')) and len(g['segments']) > 1
+        titled = False   # no silent title break between a contradiction's clips (Nishad, 2026-12-04)
         said = ' '.join(str(ln.get('text') or '') for sg in g['segments'] for ln in lines if sg['range'][0] - 0.5 <= float(ln.get('t') or 0) < sg['range'][1])
         pts.append({'id': g['itemId'], 'start': start, 'clipEnd': start + clips, 'card': start + clips + (TITLE_HOLD if titled else 0),
                     'said': said, 'vo': vo, 'sentences': [x.strip() for x in re.split(r'(?<=[.!?])\s+', vo.get('body') or '') if len(x.split()) >= 4]})
@@ -2062,8 +2163,10 @@ def _countries_in(text):
 
 
 def map_on(r, iid):
-    """A point's map tour is ON unless the operator switched it off (Nishad, 2026-12-02: rich with maps)."""
-    return bool((r.get('maps') or {}).get(iid, True))
+    """A point's map tour is OFF unless the operator switches it on (Nishad, 2026-12-04, BUG-2169: a zoom to every named
+    country told the viewer nothing; a map must carry information — see the data map card). A point switched on or off
+    by hand keeps that."""
+    return bool((r.get('maps') or {}).get(iid, False))
 
 
 def set_point_map(vid, pid, iid, on):
@@ -2282,8 +2385,18 @@ def _clip_lines(v, pid, rng):
         clip = work / 'clip.m4a'
         paths_run([tool('ffmpeg'), '-y', '-v', 'error', '-ss', f'{rng[0]:.3f}', '-t', f'{rng[1] - rng[0]:.3f}', '-i', str(videos._file(v)),
                         '-vn', '-ac', '1', '-c:a', 'aac', '-b:a', '96k', str(clip)], check=True, capture_output=True, creationflags=NO_WINDOW)
-        tr = analysis.gemini_transcribe(clip)
-        return [{'t': round(float(l['t']) + rng[0], 3), 'd': l.get('d'), 'text': l['text']} for l in tr.get('lines') or [] if l.get('text')], ''
+        lang = (shorts.get_plan(v, pid).get('report') or {}).get('lang') or (shorts.get_plan(v, pid).get('report') or {}).get('language')
+        tr = analysis.gemini_transcribe(clip, language=lang)
+        lines = [{'t': round(float(l['t']) + rng[0], 3), 'd': l.get('d'), 'text': l['text']} for l in tr.get('lines') or [] if l.get('text')]
+        # A word still written in Tamil or another Indian script is put into Malayalam before it can be burned in (BUG-2151).
+        if lang == 'Malayalam' and any(NOT_ML_EN.search(l['text']) for l in lines):
+            for l, t in zip(lines, malayalam_only(*[l['text'] for l in lines])):
+                l['text'] = t
+            # Still not Malayalam/English after the repair: heard once more before it can be burned in.
+            if any(NOT_ML_EN.search(l['text']) for l in lines):
+                again = analysis.gemini_transcribe(clip, language=lang)
+                lines = [{'t': round(float(l['t']) + rng[0], 3), 'd': l.get('d'), 'text': l['text']} for l in again.get('lines') or [] if l.get('text')] or lines
+        return lines, ''
     except Exception as e:
         log.info('clip transcript failed for video %s short %s: %s', v['id'], pid, e)
         return [], str(e)[:300]
@@ -2296,17 +2409,62 @@ def _stage_subs(v, pid, progress, only=None):
     listen to just these seconds does not. Falls back to the record's lines if Gemini fails."""
     p = shorts.get_plan(v, pid)
     out = [x for x in p.get('clipSubsList') or [] if x.get('range') not in only] if only is not None else []
-    for sg in _segs(p):
+    # The clips as they are played: a merged clip (BUG-2153) is transcribed as one, then cut tight.
+    for sg in [sg for g in _groups(p) if not g.get('insert') for sg in g['segments']]:
         if only is not None and sg['range'] not in only:
             continue
         have = _cached(p.get('clipSubsList'), sg['range'])
-        if have:
+        # A kept transcript with a line in Tamil or another script (made before the language was given, BUG-2151) is
+        # never reused: the clip is heard again in its own language.
+        if have and any(NOT_ML_EN.search(l.get('text') or '') for l in have.get('lines') or []):
+            have = None
+        if have and (not sg.get('merged') or 'keep' in have):
             out.append(have)
             continue
-        progress('Transcribing the clip for its subtitles')
-        lines, err = _clip_lines(v, pid, sg['range'])
-        out.append({'range': sg['range'], 'lines': lines, 'error': err})
+        if have:
+            lines, err = have.get('lines') or [], have.get('error') or ''
+        else:
+            progress('Transcribing the clip for its subtitles')
+            lines, err = _clip_lines(v, pid, sg['range'])
+        row = {'range': sg['range'], 'lines': lines, 'error': err}
+        if sg.get('merged') and lines:
+            progress('Cutting the merged clip tight (fillers and pauses out)')
+            row['keep'] = _tight_keep(lines, sg['range'])
+        out.append(row)
     shorts.save_plan(v['id'], pid, clipSubsList=out)
+
+
+TIGHT_PAD, TIGHT_GAP = 0.12, 0.3
+
+
+def _tight_keep(lines, rng):
+    """The stretches of a merged clip worth keeping (Nishad, 2026-12-04: "edit it tight, remove fillers"): every caption
+    line but those Gemini calls a filler, a false start said again, or an aside; the pauses between lines cut down to
+    TIGHT_GAP. → [[start, end], …] in the source's seconds, or [] to play the clip whole."""
+    try:
+        got = shorts._ask('These are the caption lines of one clip of a speaker, in order. List the numbers of the lines to CUT: '
+                          'fillers (um, uh, ah, hesitation words), false starts the speaker then says again, and asides not meant for '
+                          'the audience. Keep everything with meaning. Respond ONLY with JSON {"cut":[<line numbers>]}.\n\n'
+                          + '\n'.join(f'{i}: {l.get("text") or ""}' for i, l in enumerate(lines)), 0.0)
+        cut = {int(x) for x in (got.get('cut') or []) if str(x).lstrip('-').isdigit()}
+    except Exception as e:
+        log.info('tight cut failed, the clip plays whole: %s', e)
+        return []
+    spans = []
+    for i, l in enumerate(lines):
+        if i in cut:
+            continue
+        t = float(l.get('t') or 0)
+        end = t + float(l['d']) if l.get('d') else (float(lines[i + 1]['t']) if i + 1 < len(lines) else rng[1])
+        a, b = max(rng[0], t - TIGHT_PAD), min(rng[1], end + TIGHT_PAD)
+        if b - a < 0.2:
+            continue
+        if spans and a - spans[-1][1] <= TIGHT_GAP:
+            spans[-1][1] = max(spans[-1][1], b)
+        else:
+            spans.append([round(a, 3), round(b, 3)])
+    kept = sum(b - a for a, b in spans)
+    return spans if spans and kept < (rng[1] - rng[0]) - 0.5 else []
 
 
 async def work(vid, pid):
@@ -3617,18 +3775,21 @@ def _phrases(text, t0, t1, size, most=4, width=920):
     ws = text.split()
     if not ws or t1 <= t0:
         return []
-    groups, cur = [], []
+    lines, cur = [], []
     for w in ws:
         if cur and (len(cur) >= most or (face and face.getlength(' '.join(cur + [w])) > width)):
-            groups.append(cur)
+            lines.append(cur)
             cur = []
         cur.append(w)
-    groups.append(cur)
+    lines.append(cur)
+    # Two lines on screen at a time (Nishad, 2026-12-04): each subtitle is a pair of lines; `brk` is where the second starts.
+    groups = [(lines[i] + (lines[i + 1] if i + 1 < len(lines) else []), len(lines[i]) if i + 1 < len(lines) else 0)
+              for i in range(0, len(lines), 2)]
     total = sum(len(w) + 1 for w in ws)
     out, t = [], t0
-    for g in groups:
+    for g, brk in groups:
         d = (t1 - t0) * sum(len(w) + 1 for w in g) / total
-        out.append((t, t + d, g))
+        out.append((t, t + d, g, brk))
         t += d
     return out
 
@@ -3651,9 +3812,10 @@ def seg_ass(path, rec_lines, start, end, opts, stamp=''):
         a, b = max(t0, start), min(t1, end)
         if b - a < 0.2:
             continue
-        for p0, p1, words in _phrases(l['text'], a - start, b - start, size):
+        for p0, p1, words, brk in _phrases(l['text'], a - start, b - start, size):
             n = sum(len(w) + 1 for w in words)
-            body = ' '.join(f'{{\\k{max(1, round((p1 - p0) * 100 * (len(w) + 1) / n))}}}{shorts._esc(w)}' for w in words)
+            body = ''.join(('\\N' if brk and j == brk else (' ' if j else '')) + f'{{\\k{max(1, round((p1 - p0) * 100 * (len(w) + 1) / n))}}}{shorts._esc(w)}'
+                           for j, w in enumerate(words))
             rows.append(f'Dialogue: 0,{shorts._ass_time(p0)},{shorts._ass_time(p1)},Sub,,0,0,0,,{pos}{body}')
     path.write_text('\n'.join(rows) + '\n', encoding='utf-8')
 
@@ -3705,11 +3867,15 @@ def short_tag(v, r):
 def card_ass(path, vo, tag, speaker, dur, opts, source=''):
     """The analysis: verdict badge, the headline in bold and the body in condensed type, every word lit as the voice
     reaches it, the body scrolling smoothly to keep the spoken line in view."""
-    words = [w['w'] for w in vo['words']]
+    # Instructions to the voice engine in [brackets] are acted, never shown (BUG-2158); a voice made before the filter
+    # still carries them in its timed words.
+    keep = untagged(vo['words'])
+    nh = sum(1 for i in keep if i < vo.get('nHeading', 0))
+    vw_ = [vo['words'][i] for i in keep]
+    words = [w['w'] for w in vw_]
     # The headline and narration sizes are settings now (`cardHead`, `cardBody`, the Audio step's sliders, BUG-2082).
     hs, bs = int(opts.get('cardHead') or 70), int(opts.get('cardBody') or 56)
-    times = [(w['s'] + LEAD, w['e'] + LEAD) for w in vo['words']]
-    nh = vo.get('nHeading', 0)
+    times = [(w['s'] + LEAD, w['e'] + LEAD) for w in vw_]
     hl = C(opts['highlight'])
     accent = report_html._color(tag).lstrip('#')
     acc = C('#' + accent)
@@ -3729,7 +3895,10 @@ def card_ass(path, vo, tag, speaker, dur, opts, source=''):
         rows.append(f'Dialogue: 2,0:00:00.00,{end},Badge,,0,0,0,,{{\\pos({W // 2},{y})\\fad(250,0)}}{shorts._esc(tag.upper())}')
         y += int(opts.get('badgeSize') or 40) + 40
     if speaker:
-        rows.append(f'Dialogue: 2,0:00:00.00,{end},Who,,0,0,0,,{{\\pos({W // 2},{y})\\fad(250,0)}}{shorts._esc(speaker)}')
+        # The name as the channel writes it (usage dictionary: Maitreyan -> മൈത്രേയൻ, BUG-2152); the plan keeps the name the
+        # face framing knows the speaker by.
+        import usage
+        rows.append(f'Dialogue: 2,0:00:00.00,{end},Who,,0,0,0,,{{\\pos({W // 2},{y})\\fad(250,0)}}{shorts._esc(usage.apply(speaker))}')
         y += 60
     head_lh, body_lh, width = round(hs * 88 / 70), round(bs * 80 / 56), 930
     cols = (C('#FFFFFF'), hl, C('#FFFFFF'))
@@ -3807,9 +3976,60 @@ FADE = 0.45         # every part fades in from and out to black
 
 
 def _groups(p):
-    """The short's points in play order, each with its clips: [{itemId, tag, speaker, segments}]."""
+    """The short's points in play order, each with its clips: [{itemId, tag, speaker, segments}]. Points whose clips
+    overlap are played as one merged clip followed by each point's explanation (BUG-2153)."""
     r = p['report']
-    return p.get('groups') or [{'itemId': r['itemId'], 'tag': r.get('tag') or '', 'speaker': r.get('speaker') or '', 'segments': _segs(p)}]
+    gs = p.get('groups')
+    if gs:
+        return gs if p.get('book') else _merge_overlaps(gs)
+    return [{'itemId': r['itemId'], 'tag': r.get('tag') or '', 'speaker': r.get('speaker') or '', 'segments': _segs(p)}]
+
+
+def _merge_overlaps(groups):
+    """Nishad, 2026-12-04: one moment of the video is played ONCE. Points whose clips overlap (00:05-00:10 and 00:06-00:12)
+    form a cluster: the first of them plays the union of the cluster's clips (00:05-00:12, cut tight in the subtitles
+    stage), and the others follow it at once with their own explanations and no clip of their own. A later point of a
+    cluster moves up next to the first. Inserted videos keep the short exactly as laid out."""
+    if any(g.get('insert') for g in groups):
+        return groups
+    n = len(groups)
+    parent = list(range(n))
+
+    def find(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+    for a in range(n):
+        for b in range(a + 1, n):
+            if any(x['range'][0] < y['range'][1] and y['range'][0] < x['range'][1] for x in groups[a]['segments'] for y in groups[b]['segments']):
+                parent[find(b)] = find(a)
+    out, done = [], set()
+    for i in range(n):
+        c = find(i)
+        if c in done:
+            continue
+        done.add(c)
+        members = [j for j in range(n) if find(j) == c]
+        if len(members) == 1:
+            out.append(groups[i])
+            continue
+        merged = []
+        for a, b in sorted(list(sg['range']) for j in members for sg in groups[j]['segments']):
+            if merged and a <= merged[-1][1]:
+                merged[-1][1] = max(merged[-1][1], b)
+            else:
+                merged.append([a, b])
+        out.append({**groups[members[0]], 'segments': [{'range': [round(a, 3), round(b, 3)], 'at': a, 'merged': True} for a, b in merged]})
+        out += [{**groups[j], 'segments': []} for j in members[1:]]
+    return out
+
+
+def _voice_of(r, iid):
+    """A point's voice-over by its id: the voices are kept in the report's point order, the play order can differ."""
+    ids = r.get('itemIds') or [r['itemId']]
+    vs = r.get('voices') or []
+    return vs[ids.index(iid)] if iid in ids and ids.index(iid) < len(vs) else {}
 
 
 PREVIEW_W, PREVIEW_H = 540, 960
@@ -3838,9 +4058,9 @@ def render(v, pid, progress, preview=None):
     else:
         if len(said) != len(points):
             raise ReportShortError('The voice-over is missing.')
-        # Each point's voice-over, lined up with the groups (an inserted video has none).
-        it_said = iter(said)
-        voices = [None if g.get('insert') else next(it_said) for g in groups]
+        # Each point's voice-over, by its point id: merged clips can change the play order (BUG-2153).
+        vmap = dict(zip(r.get('itemIds') or [r['itemId']], said))
+        voices = [None if g.get('insert') else vmap.get(g.get('itemId')) for g in groups]
     skip = lambda g: bool(preview) and (bool(g.get('insert')) or g.get('itemId') != preview['itemId'])
     voice_fs = [MEDIA / vo['url'][len('/media/'):] if vo else None for vo in voices]
     for g in groups:
@@ -3867,6 +4087,14 @@ def render(v, pid, progress, preview=None):
         hit = _cached(p.get('clipSubsList'), sg['range']) or (p.get('clipSubs') if single else None) or {}
         return hit.get('lines') or rec.get('lines') or []
 
+    def keep_of(sg):
+        """A merged clip's tight cut (BUG-2153): the stretches kept, in the source's seconds; [] = the clip whole."""
+        return (_cached(p.get('clipSubsList'), sg['range']) or {}).get('keep') or [] if sg.get('merged') else []
+
+    def seg_len(sg):
+        k = keep_of(sg)
+        return sum(b - a for a, b in k) if k else sg['range'][1] - sg['range'][0]
+
     outro = asset('outros', opts.get('outro'))
     music = asset('music', opts.get('music'))
     cards = [LEAD + vo['dur'] + TAIL if vo else 0.0 for vo in voices]
@@ -3880,7 +4108,7 @@ def render(v, pid, progress, preview=None):
     sv_f = MEDIA / sv['url'][len('/media/'):] if sv else None
     sv = sv if sv_f and sv_f.exists() else None
     sdur = LEAD + sv['dur'] + TAIL if sv else 0.0
-    titled = [not g.get('insert') and len(g['segments']) > 1 and is_contradiction(g['tag']) for g in groups]
+    titled = [False for _ in groups]   # no silent title break between a contradiction's clips (Nishad, 2026-12-04)
     # A short source, or points whose clips are the same seconds over again: the clip plays ONCE (the span of every
     # point's moments), then every point's narration back to back (Nishad, 2026-11-30, BUG-2010). Repeating the same
     # ten seconds before each card wasted the viewer's time.
@@ -3897,7 +4125,7 @@ def render(v, pid, progress, preview=None):
         lengths[0] += union[1] - union[0]
     else:
         lengths = [float(g['dur']) if g.get('insert') else
-                   sum(sg['range'][1] - sg['range'][0] for sg in g['segments']) + (TITLE_HOLD if titled[gi] else 0) + cards[gi]
+                   sum(seg_len(sg) for sg in g['segments']) + (TITLE_HOLD if titled[gi] else 0) + cards[gi]
                    for gi, g in enumerate(groups)]
     odur = _seconds(outro) if outro else 0.0
     main = wdur + sum(lengths) + sdur
@@ -4080,13 +4308,18 @@ def render(v, pid, progress, preview=None):
             segs = g['segments']
         for si, sg in enumerate(segs):
             s0, s1 = sg['range']
-            sd = s1 - s0
+            keep = keep_of(sg)
+            sd = seg_len(sg)
+            # The tight cut of a merged clip: hard cuts AFTER the face crop and the subtitles, which follow the source's clock.
+            sel = '+'.join(f'between(t,{a - s0:.3f},{b - s0:.3f})' for a, b in keep)
+            vcut = f"select='{sel}',setpts=N/FRAME_RATE/TB," if keep else ''
+            acut = f"aselect='{sel}',asetpts=N/SR/TB," if keep else ''
             graph = (f"[0:v]crop=w={cw}:h={ch}:x='{facetrack.crop_x_expr(path_of(sg), vw, cw)}':y={cy},scale={W}:{H},setsar=1,fps=30,"
-                     f"format=yuv420p,ass=filename=seg{gi}_{si}.ass:fontsdir=.:shaping=complex,"
+                     f"format=yuv420p,ass=filename=seg{gi}_{si}.ass:fontsdir=.:shaping=complex,{vcut}"
                      f"fade=t=in:d={FADE:.3f},fade=t=out:st={max(0.0, sd - FADE):.3f}:d={FADE:.3f}[vc];"
-                     f'[0:a]{norm},afade=t=in:d=0.12,afade=t=out:st={max(0.0, sd - 0.35):.3f}:d=0.35[ac]')
-            clip_in = clip_input(s0, sd)
-            parts_of.append(module('clip', {'src': _stat(src), 'range': [s0, s1], 'ass': ass(f'seg{gi}_{si}.ass'), 'blur': blur, 'strip': strip},
+                     f'[0:a]{acut}{norm},afade=t=in:d=0.12,afade=t=out:st={max(0.0, sd - 0.35):.3f}:d=0.35[ac]')
+            clip_in = clip_input(s0, s1 - s0)
+            parts_of.append(module('clip', {'src': _stat(src), 'range': [s0, s1], **({'keep': keep} if keep else {}), 'ass': ass(f'seg{gi}_{si}.ass'), 'blur': blur, 'strip': strip},
                                    clip_in, graph))
             if titled[gi] and si == 0:
                 graph = (f'color=c=black:s={W}x{H}:r=30:d={TITLE_HOLD:.3f},format=yuv420p,ass=filename=title{gi}.ass:fontsdir=.:shaping=complex[vc];'
@@ -4107,16 +4340,24 @@ def render(v, pid, progress, preview=None):
         # shifted to its moment and filling the whole vertical screen OVER the text, under the fade. A tall picture is
         # cropped to fill; a wide one sits whole across the middle over a blurred, screen-filling copy of itself.
         pics = [x for x in (voices[gi].get('pics') or []) if shorts.pic_path(x['url']) and x['to'] > x['from']]
-        # The map tour (BUG-2090) fills the screen while it plays: a picture in its time gives way.
+        # The map tour (BUG-2090) is drawn FIRST and the pictures and charts over it (Nishad, 2026-12-04, BUG-2159: four
+        # pictures placed during a map, one shown — they used to give way to it).
         mp = voices[gi].get('map') if voices[gi] else None
         mp_f = _media(mp['url']) if mp else None
         mp = mp if mp_f and mp_f.exists() else None
         # The scene plan's study paper cut or chart (BUG-2117): a full-frame clip with its own alpha, over the text.
         clips = [x for x in (voices[gi].get('clips') or []) if _media(x['url']) and _media(x['url']).exists() and x['to'] > x['from']]
-        if mp:
-            pics = [x for x in pics if x['to'] <= mp['from'] or x['from'] >= mp['to']]
-            clips = [x for x in clips if x['to'] <= mp['from'] or x['from'] >= mp['to']]
+        # A picture ends where the next begins, so two never sit on top of each other.
+        pics = sorted(pics, key=lambda x: x['from'])
+        pics = [{**x, 'to': min(x['to'], pics[j + 1]['from'])} if j + 1 < len(pics) else x for j, x in enumerate(pics)]
+        pics = [x for x in pics if x['to'] - x['from'] >= 0.8]
         pic_in, pic_g, cur, cred_in = [], [], 'c0', []
+        if mp:
+            k = 2 + len(pics) + len(clips)
+            mscale = f'scale={W}:-2,' if preview else ''
+            pic_g.append(f'[{k}:v]{mscale}format=rgba,fade=t=in:st=0:d=0.25:alpha=1,setpts=PTS-STARTPTS+{mp["from"]:.3f}/TB[mp]')
+            pic_g.append(f'[{cur}][mp]overlay=x=(W-w)/2:y=(H-h)/2:eof_action=pass:format=auto[cm]')
+            cur = 'cm'
         for j, x in enumerate(pics):
             d = x['to'] - x['from']
             pic_in += ['-loop', '1', '-framerate', '30', '-t', f'{d:.3f}', '-i', str(shorts.pic_path(x['url']))]
@@ -4156,12 +4397,7 @@ def render(v, pid, progress, preview=None):
             pic_g.append(f'[{cur}][q{j}]overlay=x=0:y=0:eof_action=pass:format=auto[d{j}]')
             cur = f'd{j}'
         if mp:
-            k = 2 + len(pics) + len(clips)
-            pic_in += ['-i', str(mp_f)]
-            mscale = f'scale={W}:-2,' if preview else ''
-            pic_g.append(f'[{k}:v]{mscale}format=rgba,fade=t=in:st=0:d=0.25:alpha=1,setpts=PTS-STARTPTS+{mp["from"]:.3f}/TB[mp]')
-            pic_g.append(f'[{cur}][mp]overlay=x=(W-w)/2:y=(H-h)/2:eof_action=pass:format=auto[cm]')
-            cur = 'cm'
+            pic_in += ['-i', str(mp_f)]   # its input sits after the pictures and clips; the graph overlays it first
         for cf, d in cred_in:
             pic_in += ['-loop', '1', '-framerate', '30', '-t', f'{d:.3f}', '-i', str(cf)]
         graph = (f'[0:v]crop={cw}:{ch}:{left}:{cy},scale={W}:{H},setsar=1,gblur=sigma=30,eq=brightness=-0.30:saturation=0.7,fps=30,'
@@ -4795,8 +5031,7 @@ def _context(p):
         if g.get('insert'):
             rows.append(f'- An inserted video: {g.get("name") or ""}')
             continue
-        vo = voices[k] if k < len(voices) else {}
-        k += 1
+        vo = _voice_of(r, g['itemId'])
         try:
             sc = script(r['runId'], g['itemId'], lang)
         except analysis.AnalysisError:
@@ -5145,6 +5380,8 @@ def audio_state(vid, pid):
                     'pics': [{**x, 'at': (lambda t: t[0] if t else None)(place_pic(vo, x['mention'])) if vo else None}
                              for x in (r.get('addPics') or {}).get(iid) or []], 'dur': vo.get('dur'), 'voiceHeading': vo.get('heading') or '',
                     'voiceBody': vo.get('body') or '',
+                    # A voice already made for the text and tone as they stand (Sample is free), or not (BUG-2164).
+                    'voiceReady': _voice_ready(vid, pid, p, r, iid, sc),
                     # The countries the text names (the map toggle shows only then), and whether the map is on (BUG-2090).
                     'countries': [c['name'] for c in _countries_in(' '.join(x for x in (sc.get('heading'), sc.get('body')) if x))],
                     'map': map_on(r, iid),
@@ -5164,7 +5401,7 @@ def audio_state(vid, pid):
 
 
 LOOK_KEYS = ('subSize', 'subY', 'highlight', 'badgeSize', 'cardHead', 'cardBody', 'scoreDing', 'scoreDingDb')
-SETTING_LABELS = {'voice': 'Voice (English)', 'voiceMl': 'Voice (Malayalam)', 'pace': 'Pace', 'tone': 'Tone',
+SETTING_LABELS = {'voice': 'Voice (English)', 'voiceMl': 'Voice (Malayalam)', 'titleVoice': 'Title voice', 'pace': 'Pace', 'tone': 'Tone',
                   'music': 'Background score', 'musicGain': 'Score level (dB)', 'duck': 'Score dips under the voice',
                   'outro': 'Outro', 'subSize': 'Subtitle size', 'highlight': 'Subtitle highlight', 'watermark': 'Watermark'}
 
@@ -5175,10 +5412,40 @@ def settings_diff(r):
     names = {x['id']: x['name'] for kind in ('outros', 'music') for x in assets().get(kind) or []}
     # A voice by its name, never its ElevenLabs id (BUG-2085).
     vnames = {x['id']: x['name'].strip() for x in tts.voices()}
-    show = lambda k, v: (names.get(v, v) if k in ('music', 'outro') else vnames.get(v, v) if k in ('voice', 'voiceMl') and v
+    show = lambda k, v: (names.get(v, v) if k in ('music', 'outro') else vnames.get(v, v) if k in ('voice', 'voiceMl', 'titleVoice') and v
                          else ('—' if v in ('', None) else v))
     return [{'key': k, 'label': lab, 'was': show(k, was.get(k)), 'now': show(k, now.get(k)), 'changed': was.get(k) != now.get(k)}
             for k, lab in SETTING_LABELS.items()]
+
+
+def _voice_key(r, iid, sc):
+    """What a point's voice is made from, as far as the operator can change it here: its words, its tone, the voice."""
+    o = voice_opts(r, iid)
+    return hashlib.sha1('|'.join(str(x) for x in (sc.get('heading'), sc.get('body'), o.get('tone'), o.get('voice'), o.get('voiceMl'),
+                                                  o.get('pace'), o.get('titleTake'), o.get('titleVoice'), o.get('titleEngine'))).encode('utf-8')).hexdigest()[:16]
+
+
+def _voice_ready(vid, pid, p, r, iid, sc):
+    """True when every file the point's voice needs is already made for its text, tone and take as they stand — the
+    render's own voice or a sample. Asked of the files themselves with nothing generated (BUG-2164: a point with its
+    own tone or a title take was reported unvoiced, and its Play re-billed a voice that existed)."""
+    if (r.get('sampled') or {}).get(iid) == _voice_key(r, iid, sc):
+        return True
+    ids = r.get('itemIds') or [r['itemId']]
+    last = iid == ids[-1]
+    lang = r.get('lang') or r.get('language')
+    tts._DRY.on = True
+    try:
+        voice(r['runId'], iid, voice_opts(r, iid), lang, closing=bool(references(vid, pid)) if last else False,
+              plug=last, words=narration_words(p, lang), others=others_of(r, iid))
+        return True
+    except tts.Uncached:
+        return False
+    except Exception as e:
+        log.info('voice check for %s failed: %s', iid, e)
+        return False
+    finally:
+        tts._DRY.on = False
 
 
 def sample_voice(vid, pid, iid):
@@ -5204,8 +5471,46 @@ def sample_voice(vid, pid, iid):
             import maps
             web = maps.preview(_media(m['url']))
             mp = {'url': f'/media/maps/{web.name}', 'from': round(m['from'] - LEAD, 3), 'to': round(m['to'] - LEAD, 3)}
-    return {'url': vo['url'], 'dur': vo.get('dur'), 'words': vo.get('words') or [], 'nHeading': vo.get('nHeading', 0),
-            'tag': tag, 'color': report_html._color(tag), 'map': mp}
+    out = {'url': vo['url'], 'dur': vo.get('dur'), 'words': vo.get('words') or [], 'nHeading': vo.get('nHeading', 0),
+           'tag': tag, 'color': report_html._color(tag), 'map': mp, 'visuals': sample_visuals(r, iid, vo)}
+    # Kept whole, so a green Sample plays it back at once with nothing worked out again (BUG-2164).
+    cur = shorts.get_plan(db.get_video(vid), pid)['report']
+    key = _voice_key(cur, iid, script(r['runId'], iid, r.get('lang') or r.get('language')))
+    shorts.patch_report(vid, pid, sampled={**(cur.get('sampled') or {}), iid: key}, samples={**(cur.get('samples') or {}), iid: {'key': key, 'out': out}})
+    return out
+
+
+def kept_sample(vid, pid, iid):
+    """The sample made for the point's text and tone as they stand, as it was returned then — or None."""
+    r = shorts.get_plan(db.get_video(vid), pid)['report']
+    k = (r.get('samples') or {}).get(iid) or {}
+    sc = script(r['runId'], iid, r.get('lang') or r.get('language'))
+    out = k.get('out') or {}
+    if k.get('key') != _voice_key(r, iid, sc) or not out.get('url') or not _media(out['url']) or not _media(out['url']).exists():
+        return None
+    return out
+
+
+def sample_visuals(r, iid, vo):
+    """What the card shows while this voice plays, on the voice's clock, for the Audio step to play live without a render
+    (BUG-2163): pictures by url; charts and study papers as the card page's kind and data, which the browser draws."""
+    try:
+        sc = scenes.scene_of(r, iid)
+        pics, clips = scenes.attach(sc, vo, (r.get('addPics') or {}).get(iid) or [])
+    except Exception as e:
+        log.info('sample visuals for %s failed: %s', iid, e)
+        return []
+    by_clip = {}
+    for x in [sc or {}, *((sc or {}).get('beats') or [])]:
+        a = x.get('asset') or {}
+        if a.get('clip'):
+            by_clip[a['clip']] = (a.get('card') or x.get('kind'), a.get('data') or a.get('info'))
+    out = [{'type': 'picture', 'url': q['url'], 'from': round(q['from'] - LEAD, 3), 'to': round(q['to'] - LEAD, 3)} for q in pics]
+    for q in clips:
+        kind, data = by_clip.get(q['url'], (q.get('kind'), None))
+        if data:
+            out.append({'type': 'card', 'kind': kind, 'data': data, 'from': round(q['from'] - LEAD, 3), 'to': round(q['to'] - LEAD, 3)})
+    return sorted(out, key=lambda x: x['from'])
 
 
 def set_point_tone(vid, pid, iid, tone):
@@ -5535,6 +5840,15 @@ def scene_edit(vid, pid, iid, kind=None, query=None):
         sc = script(r['runId'], iid, r.get('lang') or r.get('language'))
         scenes.resolve(s, ' '.join(x for x in (sc.get('heading'), sc.get('body')) if x))
         shorts.patch_report(vid, pid, scenes=p)
+    return audio_state(vid, pid)
+
+
+def beat_edit(vid, pid, iid, action, index=None, kind=None, what='', mention='', paper=None):
+    """The Audio step's ✕ / ↻ / ＋ / ✎ Paper on a point's beats (BUG-2155, BUG-2165)."""
+    try:
+        scenes.beat_edit(vid, pid, iid, action, index, kind, what, mention, paper)
+    except ValueError as e:
+        raise ReportShortError(str(e))
     return audio_state(vid, pid)
 
 

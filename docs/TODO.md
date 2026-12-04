@@ -54,6 +54,15 @@ tokens; Nishad's decisions in its §9). Never re-decide a decision recorded ther
 
 ## 4. Next — in this order
 
+**Lessons from P51/S76, the Maitreyan video (2026-12-04: $9.84, 35 min). Nishad's choices, first in line:**
+
+- [ ] **Ask before any paid voice.** Every ElevenLabs call (Make voice, render, Debunk) shows which points it will voice and the price, then waits for OK.
+- [ ] **The dictionary shows its cost.** Adding a pronunciation lists the points it will re-voice and the price before it is saved.
+- [ ] **Log voice + file per call.** Each voice row in `activity` records the voice id and the file it made, so "which voice read this" is a lookup.
+- [ ] **Cost meter.** The running AI $ for this video, visible in the screenplay.
+- [ ] **Over 15 min becomes a series.** A script longer than 15 minutes splits into Part 1, Part 2… automatically.
+- [ ] **Titles on ElevenLabs by default.** One fixed ElevenLabs female voice reads every title (picker built in build 249; Nishad picks the voice). Gemini titles drift in accent.
+
 - [ ] **Launch automation** — build in the order of [LAUNCH_SEQUENCE.md §3.4](LAUNCH_SEQUENCE.md) (owner links analyse themselves → launch kit after render → Telegram launch card → scheduled publish). Nothing public without Nishad's own tap.
 
 1. [ ] **GAP-27** Voice tags on phrases (right-click a phrase → tone). The full to-do is in GAP_REVIEW §6.13.

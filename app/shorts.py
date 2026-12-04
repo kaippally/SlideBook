@@ -636,15 +636,25 @@ def telegram_file(src, length=None):
     if src.stat().st_size <= TELEGRAM_MAX:
         return src
     out = src.with_name(f'{src.stem}-tg.mp4')
-    part = src.with_name(f'{src.stem}-tg.part.mp4')
-    vk = max(200, int(46 * 1024 * 1024 * 8 / max(1.0, length or 60) / 1000) - 96)
-    # On the GPU at a constant bitrate (BUG-2150): NVENC's default VBR overshot the size target by half.
-    paths_run([tool('ffmpeg'), '-y', '-v', 'error', '-i', str(src), '-map', '0:v:0', '-map', '0:a?', *venc(bitrate=f'{vk}k'),
-                    '-vf', "scale='if(gt(ih,iw),min(720,iw),-2)':'if(gt(ih,iw),-2,min(720,ih))'",
-                    '-c:a', 'aac', '-b:a', '96k', '-movflags', '+faststart', str(part)],
-                   check=True, capture_output=True, creationflags=NO_WINDOW)
-    part.replace(out)
+    # One copy per render at a time (BUG-2167): two callers wrote the same .part file at once and the copy came out
+    # garbled. The one who waited finds it made; each writes under its own temporary name.
+    with _TG_GUARD:
+        lock = _TG_LOCKS.setdefault(str(out), threading.Lock())
+    with lock:
+        if out.exists() and out.stat().st_size:
+            return out
+        part = src.with_name(f'{src.stem}-tg.{threading.get_ident()}.part.mp4')
+        vk = max(200, int(46 * 1024 * 1024 * 8 / max(1.0, length or 60) / 1000) - 96)
+        # On the GPU at a constant bitrate (BUG-2150): NVENC's default VBR overshot the size target by half.
+        paths_run([tool('ffmpeg'), '-y', '-v', 'error', '-i', str(src), '-map', '0:v:0', '-map', '0:a?', *venc(bitrate=f'{vk}k'),
+                   '-vf', "scale='if(gt(ih,iw),min(720,iw),-2)':'if(gt(ih,iw),-2,min(720,ih))'",
+                   '-c:a', 'aac', '-b:a', '96k', '-movflags', '+faststart', str(part)],
+                  check=True, capture_output=True, creationflags=NO_WINDOW)
+        part.replace(out)
     return out
+
+
+_TG_LOCKS, _TG_GUARD = {}, threading.Lock()
 
 
 def _telegram_copy(vid, pid):

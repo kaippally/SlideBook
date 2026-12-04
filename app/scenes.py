@@ -16,6 +16,7 @@ import shutil
 import subprocess
 import threading
 import time
+from pathlib import Path
 
 import analysis
 import db
@@ -29,12 +30,12 @@ FPS = 30
 OUT = MEDIA / 'inserts'
 PLAN_V = 3   # 3: every showable thing a scene names is a beat of its own, one focused call per scene (BUG-2136)
 BEAT_V = 1
-VISUAL = ('picture', 'incident', 'study', 'chart')
+VISUAL = ('picture', 'incident', 'study', 'chart', 'datamap')   # datamap: BUG-2169
 KINDS = (*VISUAL, 'text')
 PAPER_S, CHART_S, INCIDENT_S = 4.5, 6.0, 5.0
 # Beats (BUG-2136): the showable things a scene names, each shown at its word. A page screenshot holds a little longer
 # than a picture so its highlighted sentence can be read; two visuals never start closer than MIN_GAP seconds.
-BEAT_KINDS = ('picture', 'document', 'news', 'study', 'chart')
+BEAT_KINDS = ('picture', 'document', 'news', 'study', 'chart', 'datamap')
 PAGE_S, MIN_GAP, MAX_BEATS = 5.0, 4.0, 10
 # The body is said with force (Nishad, 2026-12-03): no plain or deadpan point any more.
 # Sarcastic, never angry (Nishad, 2026-12-04): the harsher the point, the drier the delivery.
@@ -194,6 +195,8 @@ almost never look at a blank screen, so list EVERY real, showable thing the pass
 - "picture": a NAMED real person, place, building, institution, organism or object. "query": an English search phrase
   for Wikimedia Commons naming it exactly.
 - "study": a named study, survey or report. "study": how it is cited. "chart": a statistic. "data": what to chart.
+- "datamap": a claim about MANY places at once that a world map makes plain (e.g. US military bases in 80 countries,
+  attacks across a region). "data": what to plot, precisely.
 Never: a figure of speech, a generic stock scene (a classroom, a microphone, a family, children studying, a crowd), the
 speaker being criticised, a thing only implied. A thing named twice is one entry, at its first mention.
 "mention": the first word of it, copied EXACTLY as written in the passage (any script, with its ending).
@@ -254,6 +257,58 @@ def plan(vid, pid, force=False):
     return made
 
 
+BEAT_FIELD = {'document': 'doc', 'news': 'event', 'picture': 'query', 'study': 'study', 'chart': 'data'}
+
+
+def beat_edit(vid, pid, iid, action, index=None, kind=None, what='', mention='', paper=None):
+    """The operator's change to a point's beats (BUG-2155): `remove` one (kept as off, so the plan does not bring it back
+    while the text is unchanged), `retry` a failed one, or `add` one of his own — found at once."""
+    p = plan(vid, pid)
+    s = next((x for x in p['scenes'] if x['itemId'] == iid), None)
+    if not s:
+        raise ValueError('That point has no scene plan yet.')
+    beats = s.setdefault('beats', [])
+    r = shorts.get_plan(db.get_video(vid), pid)['report']
+    sc = _rs().script(r['runId'], iid, r.get('lang') or r.get('language'))
+    text = f'{sc.get("heading") or ""}\n{sc.get("body") or ""}'
+    if action in ('remove', 'retry'):
+        if index is None or not 0 <= int(index) < len(beats):
+            raise ValueError('No such visual.')
+        b = beats[int(index)]
+        if action == 'remove':
+            b['off'] = True
+        else:
+            b.pop('asset', None)
+            resolve(b, text)
+    elif action == 'paper':
+        # The operator's own text for a law: drawn as a paper cut at once, no AI (BUG-2165).
+        info = {k: ' '.join(str((paper or {}).get(k) or '').split()) for k in ('tag', 'title', 'text')}
+        if index is not None and 0 <= int(index) < len(beats):
+            b = beats[int(index)]
+        else:
+            mention = str(mention or '').strip()
+            if not mention or mention not in (sc.get('body') or ''):
+                raise ValueError('Give a word of the narration it appears at.')
+            b = {'kind': 'document', 'mention': mention, 'doc': info['title'], 'added': True}
+            beats.append(b)
+        b['paper'] = info
+        b.pop('asset', None)
+        resolve(b, text)
+        if (b.get('asset') or {}).get('error'):
+            raise ValueError(b['asset']['error'])
+    elif action == 'add':
+        what, mention = ' '.join(str(what or '').split())[:300], str(mention or '').strip()
+        if kind not in BEAT_FIELD or not what:
+            raise ValueError('Say what to show.')
+        if not mention or mention not in (sc.get('body') or ''):
+            raise ValueError('Give a word of the narration it appears at.')
+        b = {'kind': kind, 'mention': mention, BEAT_FIELD[kind]: what, 'added': True}
+        resolve(b, text)
+        beats.append(b)
+    shorts.patch_report(vid, pid, scenes=p)
+    return p
+
+
 def edit(vid, pid, iid, kind=None, query=None):
     """The Audio step's change to one scene: its kind and what to look for. Its visual is found again."""
     p = plan(vid, pid)
@@ -288,7 +343,7 @@ def brief(r, iid):
                        'url': (b.get('asset') or {}).get('url') or '', 'clip': (b.get('asset') or {}).get('clip') or '',
                        'clipPreview': preview_of((b.get('asset') or {}).get('clip')) if (b.get('asset') or {}).get('clip') else '',
                        'title': (b.get('asset') or {}).get('title') or '', 'page': (b.get('asset') or {}).get('page') or '',
-                       'error': (b.get('asset') or {}).get('error') or ''} for b in s.get('beats') or []]}
+                       'error': (b.get('asset') or {}).get('error') or '', 'i': i, 'paper': b.get('paper')} for i, b in enumerate(s.get('beats') or []) if not b.get('off')]}
 
 
 def scene_of(r, iid):
@@ -411,7 +466,8 @@ def _cached(s, key):
 
 
 def _key(s):
-    return _h(s['kind'], s.get('query'), s.get('study'), s.get('data'), s.get('country'), s.get('event'), s.get('doc'))
+    return _h(s['kind'], s.get('query'), s.get('study'), s.get('data'), s.get('country'), s.get('event'), s.get('doc'),
+              json.dumps(s.get('paper'), sort_keys=True) if s.get('paper') else '')
 
 
 def resolve(s, text):
@@ -422,7 +478,9 @@ def resolve(s, text):
         return s['asset']
     a = {'key': key}
     try:
-        if s['kind'] == 'picture' and s.get('query'):
+        if s.get('paper'):
+            a.update(law_paper(s['paper']))
+        elif s['kind'] == 'picture' and s.get('query'):
             a.update(find_picture(s['query'], text) or {'error': 'no picture that shows it', 'tried': TRIED_V})
         elif s['kind'] == 'incident':
             a.update(_incident(s, text))
@@ -434,6 +492,8 @@ def resolve(s, text):
             a.update(_document(s, text))
         elif s['kind'] == 'news':
             a.update(_news(s, text))
+        elif s['kind'] == 'datamap':
+            a.update(_datamap(s, text))
     except Exception as e:
         log.warning('scene %s (%s) visual failed: %s', s.get('scene'), s['kind'], e)
         a['error'], a['tried'] = str(e)[:200], TRIED_V
@@ -447,7 +507,7 @@ def resolve_all(vid, pid, progress=None):
     r = shorts.get_plan(db.get_video(vid), pid)['report']
     texts = {iid: f'{h}\n{b}' for iid, h, b in scene_texts(r)}
     todo = [s for s in p['scenes'] if s['kind'] in VISUAL]
-    todo += [{**b, 'scene': s['scene'], 'itemId': s['itemId'], '_beat': b} for s in p['scenes'] for b in s.get('beats') or []]
+    todo += [{**b, 'scene': s['scene'], 'itemId': s['itemId'], '_beat': b} for s in p['scenes'] for b in s.get('beats') or [] if not b.get('off')]
     # Four at a time (BUG-2136): seventy beats one by one took most of an hour. Each worker has its own browser.
     from concurrent.futures import ThreadPoolExecutor
     kept_ = [_cached(s, _key(s)) for s in todo]
@@ -496,7 +556,7 @@ def attach(s, vo, mine):
                 pics.append({'url': a['url'], 'title': a.get('title') or '', 'mention': s.get('mention') or '', 'from': a_, 'to': b_})
     # Every beat the scene names, at its word: never on top of another visual and never starting closer than MIN_GAP
     # to one (BUG-2136). The hand-picked pictures and the scene's own visual came first and keep their places.
-    for b in (s or {}).get('beats') or []:
+    for b in [b for b in (s or {}).get('beats') or [] if not b.get('off')]:
         a = b.get('asset') or {}
         if not (a.get('url') or a.get('clip')):
             continue
@@ -507,6 +567,11 @@ def attach(s, vo, mine):
         hold = float(a.get('dur') or (PAGE_S if b['kind'] in ('document', 'news') else rs.PIC_HOLD))
         a_, b_ = round(at, 3), round(min(at + hold, dur + rs.LEAD), 3)
         taken = pics + clips
+        # An earlier beat still showing hands over to this one (several paper cuts in one point, BUG-2165); a picture the
+        # operator placed himself is never cut short, and nothing starts closer than MIN_GAP to another visual.
+        for q in taken:
+            if not q.get('asked') and q['from'] < a_ < q['to'] and a_ - q['from'] >= MIN_GAP:
+                q['to'] = a_
         if b_ - a_ < 1.0 or any(a_ < q['to'] and b_ > q['from'] for q in taken) or any(abs(a_ - q['from']) < MIN_GAP for q in taken):
             continue
         if a.get('clip'):
@@ -634,6 +699,85 @@ def _wiki_shot(query, name):
     return {'url': f'/media/pics/{f.name}', 'title': j[1][0], 'page': j[3][0], 'quote': '', 'marked': False, 'dur': PAGE_S}
 
 
+LAW_S = 7.0   # a quoted article needs longer on screen than a study's title
+
+
+# ── the data map (BUG-2169): countries lit up on the world map, a dot each sized by its count ──────────────────────
+DATAMAP_S = 8.0
+_GEO = {}
+
+
+def _geo_index():
+    """Country name (several spellings) → its outline as an SVG path and its centre, projected exactly as
+    app/cards/world.svg is drawn (equirectangular, 1000 x 394, latitudes 84 to -58)."""
+    if _GEO:
+        return _GEO
+    W_, LAT0, LAT1 = 1000, 84, -58
+    H_ = round(W_ * (LAT0 - LAT1) / 360)
+    xy = lambda lon, lat: ((lon + 180) / 360 * W_, (LAT0 - lat) / (LAT0 - LAT1) * H_)
+    g = json.loads((Path(__file__).resolve().parent.parent / 'geo' / 'countries-50m.geojson').read_text(encoding='utf-8'))
+    for f in g['features']:
+        pr, geom = f['properties'], f['geometry']
+        polys = geom['coordinates'] if geom['type'] == 'MultiPolygon' else [geom['coordinates']]
+        d, big = [], []
+        for poly in polys:
+            ring = poly[0]
+            pts = [xy(*q[:2]) for q in ring[::max(1, len(ring) // 120)]]
+            if len(pts) < 3 or max(abs(a[0] - b[0]) for a, b in zip(pts, pts[1:] + pts[:1])) > W_ / 2:
+                continue
+            d.append('M' + 'L'.join(f'{x:.1f},{y:.1f}' for x, y in pts) + 'Z')
+            if len(ring) > len(big):
+                big = [xy(*q[:2]) for q in ring]
+        if not big:
+            continue
+        cx, cy = sum(x for x, _ in big) / len(big), sum(y for _, y in big) / len(big)
+        rec = {'d': ''.join(d), 'x': round(cx, 1), 'y': round(cy, 1)}
+        for k in ('NAME', 'NAME_LONG', 'ADMIN', 'NAME_EN', 'FORMAL_EN', 'ISO_A3', 'ADM0_A3', 'SOVEREIGNT'):
+            if pr.get(k):
+                _GEO[str(pr[k]).lower()] = rec
+    return _GEO
+
+
+def _datamap(s, text):
+    """Google Search lists the places and their counts; the outlines and centres come from SlideBook's own map file."""
+    got = _grounded('Search for this data and list EVERY country it covers — all of them, not only the largest (US bases abroad are in '
+                    'about 80 countries: list them all) — with its count: ' + (s.get('data') or s.get('query') or '') +
+                    '. Use one named, recent source (for US bases: the Pentagon Base Structure Report or a study citing it). "country" '
+                    'in English as on a world map; "count" a number (0 when the source gives no number). Also a short English "title", '
+                    '"unit" (what the places are, plural, e.g. "countries"), "countUnit" (what is counted, e.g. "bases") and "source". '
+                    'Only what the search results show. Respond ONLY with JSON {"title":"","unit":"","countUnit":"","source":"",'
+                    '"places":[{"country":"","count":0}]}.\n\nIn this narration: ' + text[:1500])
+    idx = _geo_index()
+    places = []
+    for p in got.get('places') or []:
+        name = ' '.join(str(p.get('country') or '').split())
+        g = idx.get(name.lower()) or idx.get(name.lower().replace('the ', ''))
+        if g and name not in {x['name'] for x in places}:
+            try:
+                n = int(float(str(p.get('count') or 0).replace(',', '')))
+            except ValueError:
+                n = 0
+            places.append({'name': name, 'count': n, **g})
+    if len(places) < 2:
+        raise ValueError('no places found to plot')
+    places.sort(key=lambda x: -x['count'])
+    data = {k: ' '.join(str(got.get(k) or '').split())[:160] for k in ('title', 'unit', 'countUnit', 'source')}
+    data['places'] = places
+    f = html_clip('datamap', data, DATAMAP_S, f'hmap{CARD_V}-{_h(json.dumps(data, sort_keys=True))}')
+    return {'clip': f'/media/inserts/{f.name}', 'dur': DATAMAP_S, 'title': data['title'], 'data': data, 'card': 'datamap'}
+
+
+def law_paper(info):
+    """A constitution article or a section of an Act as a paper cut quoting its own words, from the text the operator
+    typed (Nishad, 2026-12-04, BUG-2165: "this should not take AI tokens, I can fill in the text"). No AI call."""
+    info = {k: ' '.join(str(info.get(k) or '').split()) for k in ('tag', 'title', 'text')}
+    if not info['title'] and not info['text']:
+        raise ValueError('Type the article or section and its text.')
+    info['tag'] = info['tag'] or 'CONSTITUTION OF INDIA'
+    f = html_clip('study', info, LAW_S, f'hlaw{CARD_V}-{_h(json.dumps(info, sort_keys=True))}')
+    return {'clip': f'/media/inserts/{f.name}', 'dur': LAW_S, 'title': info['title'], 'info': info, 'card': 'study'}
+
+
 def _document(s, text):
     try:
         return _document_web(s, text)
@@ -664,31 +808,6 @@ def _news_web(s, text):
 
 # ── drawing ──────────────────────────────────────────────────────────────────
 
-def _font(size, weight='Bold'):
-    from PIL import ImageFont
-    f = FONTS / f'NotoSansMalayalam-{weight}.ttf'
-    return ImageFont.truetype(str(f), size) if f.exists() else ImageFont.load_default()
-
-
-def _wrap(d, text, font, width):
-    lines, cur = [], ''
-    for w in str(text).split():
-        t = f'{cur} {w}'.strip()
-        if d.textlength(t, font=font) <= width or not cur:
-            cur = t
-        else:
-            lines.append(cur)
-            cur = w
-    if cur:
-        lines.append(cur)
-    return lines
-
-
-def _ease(x):
-    x = max(0.0, min(1.0, x))
-    return 1 - (1 - x) ** 3
-
-
 def _encode(frames_dir, out):
     out.parent.mkdir(parents=True, exist_ok=True)
     subprocess.run([tool('ffmpeg'), '-y', '-loglevel', 'error', '-framerate', str(FPS), '-i', str(frames_dir / '%04d.png'),
@@ -715,8 +834,26 @@ def preview_of(clip_url):
     return f'/media/{out.relative_to(MEDIA).as_posix()}' if out.exists() else ''
 
 
-def _frames(name, dur, draw):
-    """A clip of `dur` seconds drawn frame by frame by `draw(t) → RGBA image`, cached by `name`."""
+# ── the scene cards: one HTML page, captured by Playwright (BUG-2163) ────────────────────────────────────────────
+# app/cards/card.html draws a chart, a study paper or a news card at any moment (setup(kind, data), renderAt(t)). The render
+# captures it frame by frame here; the Audio step plays the same page live against the voice sample. Chromium shapes
+# Malayalam, which PIL could not.
+
+CARD_URL = 'http://127.0.0.1:8780/cards/card.html'
+CARD_V = 2   # bump when card.html changes the look, so cached clips are drawn again
+
+
+def _card_page(pw, kind, data):
+    b = pw.chromium.launch()
+    pg = b.new_page(viewport={'width': W, 'height': H})
+    pg.goto(CARD_URL, wait_until='load', timeout=30_000)
+    pg.evaluate('([k, d]) => window.setup(k, d)', [kind, data])
+    return b, pg
+
+
+def html_clip(kind, data, dur, name):
+    """A card animation as a full-frame RGBA .mov in media/inserts, cached by `name`."""
+    from playwright.sync_api import sync_playwright
     out = OUT / f'{name}.mov'
     if out.exists():
         return out
@@ -724,176 +861,72 @@ def _frames(name, dur, draw):
     shutil.rmtree(work, ignore_errors=True)
     work.mkdir(parents=True)
     try:
-        for k in range(int(dur * FPS)):
-            draw(k / FPS).save(work / f'{k:04d}.png')
+        with sync_playwright() as pw:
+            b, pg = _card_page(pw, kind, data)
+            try:
+                for k in range(int(dur * FPS)):
+                    pg.evaluate('t => window.renderAt(t)', k / FPS)
+                    pg.screenshot(path=str(work / f'{k:04d}.png'), omit_background=True)
+            finally:
+                b.close()
         _encode(work, out)
     finally:
         shutil.rmtree(work, ignore_errors=True)
     return out
 
 
-def _paper_sheet(info, width=900):
-    """The study as a sheet of paper torn from a journal: label, title, authors · journal · year."""
-    from PIL import Image, ImageChops, ImageDraw, ImageFilter
-    probe = ImageDraw.Draw(Image.new('RGB', (1, 1)))
-    ft, fm, fl = _font(54), _font(32, 'Medium'), _font(28, 'SemiBold')
-    pad = 64
-    title = _wrap(probe, info['title'], ft, width - 2 * pad)[:6]
-    meta = ' · '.join(x for x in (info.get('authors'), info.get('journal'), str(info.get('year') or '')) if x)
-    meta_l = _wrap(probe, meta, fm, width - 2 * pad)[:3]
-    h = pad + 50 + len(title) * 68 + 30 + len(meta_l) * 44 + pad
-    rnd = random.Random(info['title'])
-    sheet = Image.new('RGBA', (width, h), (0, 0, 0, 0))
-    d = ImageDraw.Draw(sheet)
-    edge = lambda y0, sign: [(x, y0 + sign * rnd.randint(0, 14)) for x in range(0, width + 1, 18)]
-    top, bot = edge(10, 1), edge(h - 10, -1)
-    d.polygon(top + list(reversed(bot)), fill=(240, 230, 206, 255))
-    # Paper grain: speckles of a brown tint, only where the sheet is.
-    grain = Image.effect_noise((width, h), 40).convert('L').point(lambda v: max(0, v - 150))
-    tint = Image.new('RGBA', (width, h), (110, 86, 50, 0))
-    tint.putalpha(ImageChops.darker(grain, sheet.split()[3]))
-    sheet = Image.alpha_composite(sheet, tint)
-    d = ImageDraw.Draw(sheet)
-    y = pad
-    d.text((pad, y), 'STUDY', font=fl, fill=(178, 34, 34, 255))
-    y += 50
-    for ln in title:
-        d.text((pad, y), ln, font=ft, fill=(28, 24, 20, 255))
-        y += 68
-    y += 10
-    d.line([(pad, y), (width - pad, y)], fill=(120, 100, 70, 255), width=2)
-    y += 20
-    for ln in meta_l:
-        d.text((pad, y), ln, font=fm, fill=(70, 58, 44, 255))
-        y += 44
-    shadow = Image.new('RGBA', (width + 60, h + 60), (0, 0, 0, 0))
-    shadow.paste((0, 0, 0, 130), (30, 40), sheet.split()[3].point(lambda v: 255 if v else 0))
-    return sheet, shadow.filter(ImageFilter.GaussianBlur(14))
-
-
 def paper_clip(info):
-    """The study's title unrolled as a paper cut: the backdrop dims, the sheet unrolls downward from a curl that moves
-    with its edge, settles at a slight tilt and floats while it is read."""
-    from PIL import Image, ImageDraw
-    sheet, shadow = _paper_sheet(info)
-    sw, sh = sheet.size
-    x0, y0 = (W - sw) // 2, max(140, (H - sh) // 2 - 80)
-
-    def draw(t):
-        im = Image.new('RGBA', (W, H), (0, 0, 0, int(160 * _ease(t / 0.4))))
-        p = _ease((t - 0.3) / 1.9)
-        vis = max(1, int(sh * p))
-        bob = int(6 * math.sin(t * 1.6))
-        layer = Image.new('RGBA', (W, H), (0, 0, 0, 0))
-        layer.alpha_composite(shadow.crop((0, 0, shadow.width, min(shadow.height, vis + 70))), (x0 - 30, y0 - 20 + bob))
-        layer.alpha_composite(sheet.crop((0, 0, sw, vis)), (x0, y0 + bob))
-        if p < 0.999:
-            d = ImageDraw.Draw(layer)
-            cy = y0 + bob + vis
-            for k in range(26):   # the curl: a band shaded like a cylinder
-                shade = int(150 + 90 * math.sin(math.pi * k / 26))
-                d.line([(x0 - 6, cy + k - 13), (x0 + sw + 6, cy + k - 13)], fill=(shade, int(shade * 0.93), int(shade * 0.8), 255))
-        im.alpha_composite(layer.rotate(-1.6 * p, resample=Image.BICUBIC, center=(W / 2, y0 + sh / 2)))
-        return im
-
-    return _frames(f'paper-{_h(json.dumps(info, sort_keys=True))}', PAPER_S, draw)
+    """The study's title unrolled as a paper cut (card.html, kind study)."""
+    return html_clip('study', info, PAPER_S, f'hpaper{CARD_V}-{_h(json.dumps(info, sort_keys=True))}')
 
 
 def chart_clip(data):
-    """The figures as an animated chart: bars rise one after another (or a line draws itself), each value counting up,
-    the source under it."""
-    from PIL import Image, ImageDraw
-    labels, values = data['labels'], data['values']
-    n = len(values)
-    pw, ph = 980, 1180
-    px, py = (W - pw) // 2, (H - ph) // 2 - 60
-    ft, fv, fl, fs = _font(50), _font(40), _font(28, 'Medium'), _font(24, 'Regular')
-    probe = ImageDraw.Draw(Image.new('RGB', (1, 1)))
-    title = _wrap(probe, data['title'], ft, pw - 100)[:3]
-    top = py + 60 + len(title) * 62 + (46 if data.get('unit') else 10)
-    base, left, right = py + ph - 200, px + 70, px + pw - 70
-    vmax = max(values) * 1.12 or 1
-    hi = values.index(max(values)) if data.get('kind') != 'line' else n - 1
+    """The figures as an animated chart: bars rising (or a line drawing itself), values counting up, the source under it."""
+    return html_clip('chart', data, CHART_S, f'hchart{CARD_V}-{_h(json.dumps(data, sort_keys=True))}')
 
-    def fmt(v):
-        return f'{v:,.1f}'.rstrip('0').rstrip('.') + (data.get('suffix') or '')
 
-    def draw(t):
-        im = Image.new('RGBA', (W, H), (0, 0, 0, int(150 * _ease(t / 0.4))))
-        d = ImageDraw.Draw(im)
-        a = int(235 * _ease(t / 0.5))
-        d.rounded_rectangle([px, py, px + pw, py + ph], radius=36, fill=(18, 22, 30, a))
-        y = py + 50
-        for ln in title:
-            d.text((px + 50, y), ln, font=ft, fill=(255, 255, 255, a))
-            y += 62
-        if data.get('unit'):
-            d.text((px + 50, y + 4), data['unit'], font=fl, fill=(160, 170, 185, a))
-        d.line([(left, base), (right, base)], fill=(90, 100, 115, a), width=3)
-        slot = (right - left) / n
-        pts = []
-        for i, v in enumerate(values):
-            g = _ease((t - 0.6 - i * 0.25) / 1.1)
-            cx = left + slot * (i + 0.5)
-            yv = base - (base - top) * (v / vmax) * g
-            col = GOLD if i == hi else (96, 165, 250)
-            if data.get('kind') == 'line':
-                pts.append((cx, yv, g))
-            else:
-                bw = slot * 0.62
-                if g > 0:
-                    d.rounded_rectangle([cx - bw / 2, yv, cx + bw / 2, base], radius=10, fill=(*col, a))
-            if g > 0.05:
-                s = fmt(v * g)
-                # On a line, a value lower than the one before it is labelled under its dot, clear of the line coming down.
-                below = data.get('kind') == 'line' and i > 0 and v < values[i - 1]
-                d.text((cx - d.textlength(s, font=fv) / 2, yv + 22 if below else yv - 52), s, font=fv, fill=(*col, a))
-            for k, ln in enumerate(_wrap(d, labels[i], fl, slot - 8)[:2]):
-                d.text((cx - d.textlength(ln, font=fl) / 2, base + 14 + k * 34), ln, font=fl, fill=(200, 205, 215, a))
-        if pts:
-            shown = [(x, y) for x, y, g in pts if g > 0]
-            if len(shown) > 1:
-                d.line(shown, fill=(96, 165, 250, a), width=7, joint='curve')
-            for i, (x, y, g) in enumerate(pts):
-                if g > 0:
-                    r_ = 11 if i != hi else 15
-                    d.ellipse([x - r_, y - r_, x + r_, y + r_], fill=(*(GOLD if i == hi else (96, 165, 250)), a))
-        for k, ln in enumerate(_wrap(d, 'Source: ' + data.get('source', ''), fs, pw - 100)[:2]):
-            d.text((px + 50, py + ph - 100 + k * 32), ln, font=fs, fill=(150, 158, 170, a))
-        return im
-
-    return _frames(f'chart-{_h(json.dumps(data, sort_keys=True))}', CHART_S, draw)
+def redraw_cards(vid, pid, progress=None):
+    """Every chart and study paper of the short drawn again by the HTML card from the figures it already found — no
+    search — so a short made with the PIL drawings gets the new ones (BUG-2163). → how many were redrawn."""
+    p = plan(vid, pid)
+    n = 0
+    for s in p['scenes']:
+        for x in [s, *(s.get('beats') or [])]:
+            a = x.get('asset') or {}
+            try:
+                if x.get('kind') == 'chart' and a.get('data'):
+                    a['clip'] = f'/media/inserts/{chart_clip(a["data"]).name}'
+                elif x.get('kind') == 'study' and a.get('info'):
+                    a['clip'] = f'/media/inserts/{paper_clip(a["info"]).name}'
+                elif x.get('kind') == 'document' and a.get('card') == 'study' and a.get('info'):
+                    a['clip'] = f'/media/inserts/{html_clip("study", a["info"], LAW_S, f"hlaw{CARD_V}-{_h(json.dumps(a["info"], sort_keys=True))}").name}'
+                else:
+                    continue
+            except Exception as e:
+                log.warning('card redraw failed for scene %s: %s', s.get('scene'), e)
+                continue
+            n += 1
+            if progress:
+                progress(f'Redrawn {n}: {a.get("title") or x.get("kind")}')
+    shorts.patch_report(vid, pid, scenes=p)
+    return n
 
 
 def incident_still(photo, news):
-    """The incident: the free photo filling the screen, the news report's outlet, date and headline on a card over it."""
-    from PIL import Image, ImageDraw
-    src = Image.open(shorts.pic_path(photo['url'])).convert('RGB')
-    k = max(W / src.width, H / src.height)
-    src = src.resize((int(src.width * k + 1), int(src.height * k + 1)), Image.LANCZOS)
-    im = src.crop(((src.width - W) // 2, (src.height - H) // 2, (src.width - W) // 2 + W, (src.height - H) // 2 + H)).convert('RGBA')
-    shade = Image.new('RGBA', (W, H), (0, 0, 0, 0))
-    ds = ImageDraw.Draw(shade)
-    for y in range(H // 2, H):
-        ds.line([(0, y), (W, y)], fill=(0, 0, 0, int(200 * (y - H // 2) / (H // 2))))
-    im = Image.alpha_composite(im, shade)
-    d = ImageDraw.Draw(im)
-    fo, fh = _font(30, 'Bold'), _font(50, 'Bold')
-    lines = _wrap(d, news['headline'], fh, W - 220)[:4]
-    ch = 60 + 44 + len(lines) * 64 + 40
-    cx, cy = 70, H - ch - 330
-    d.rounded_rectangle([cx, cy, W - 70, cy + ch], radius=22, fill=(255, 255, 255, 245))
-    d.rectangle([cx, cy, cx + 14, cy + ch], fill=(200, 30, 40, 255))
-    head = ' · '.join(x for x in (news.get('outlet'), news.get('date')) if x).upper()
-    d.text((cx + 50, cy + 40), head, font=fo, fill=(200, 30, 40, 255))
-    y = cy + 40 + 54
-    for ln in lines:
-        d.text((cx + 50, y), ln, font=fh, fill=(20, 20, 24, 255))
-        y += 64
+    """The incident: the free photo filling the screen, the news report's outlet, date and headline on a card over it —
+    the card page's last frame, as a still."""
+    from playwright.sync_api import sync_playwright
     shorts.PICS.mkdir(parents=True, exist_ok=True)
-    f = shorts.PICS / f'incident-{_h(photo["url"], json.dumps(news, sort_keys=True))}.jpg'
-    im.convert('RGB').save(f, 'JPEG', quality=90)
-    return {'url': f'/media/pics/{f.name}', 'title': news['headline']}
+    f = shorts.PICS / f'incident-{_h(photo["url"], json.dumps(news, sort_keys=True), CARD_V)}.jpg'
+    if not f.exists():
+        with sync_playwright() as pw:
+            b, pg = _card_page(pw, 'incident', {**news, 'photo': 'http://127.0.0.1:8780' + photo['url']})
+            try:
+                pg.evaluate('t => window.renderAt(t)', 2.0)
+                pg.screenshot(path=str(f), type='jpeg', quality=90)
+            finally:
+                b.close()
+    return {'url': f'/media/pics/{f.name}', 'title': news['headline'], 'photo': photo['url'], 'news': news}
 
 
 def _study(s, text):

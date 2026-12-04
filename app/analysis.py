@@ -243,7 +243,7 @@ def normalize_audio(path: Path) -> Path:
 PART_SEC = 60   # Gemini's clock drifts within a request; in 5-minute parts captions ran up to ~20 s off the speech
 
 
-def gemini_transcribe(path: Path, speakers=None, progress=None, on_part=None):
+def gemini_transcribe(path: Path, speakers=None, progress=None, on_part=None, language=None):
     """No caption track, or a debate that needs to know who said what: have Gemini listen and return
     timestamped lines. `speakers` (a hint such as "A = host, B = guest", or '' to detect) labels each line.
 
@@ -269,7 +269,7 @@ def gemini_transcribe(path: Path, speakers=None, progress=None, on_part=None):
             return data, raw
         for attempt in range(3):
             try:
-                data = _transcribe_part(client, parts[i], speakers, list(names))
+                data = _transcribe_part(client, parts[i], speakers, list(names), language)
             except AnalysisError as e:
                 log.info('part %d of %s unreadable (attempt %d): %s', i, path.name, attempt + 1, e)
                 data = {}
@@ -375,9 +375,13 @@ def _media_seconds(path: Path):
         return None
 
 
-def _transcribe_part(client, part: Path, speakers, names):
+def _transcribe_part(client, part: Path, speakers, names, language=None):
+    # A known language is said, with its script: on a few seconds of Malayalam Gemini guessed Tamil and wrote Tamil letters,
+    # which were burned into a short's subtitles (V108 S76, 2026-12-04, BUG-2151).
+    lang = (f' The speech is in {language}: write it in {language} script only (never Tamil or any other script), English words in '
+            'English letters.') if language else ''
     if speakers is None:
-        prompt = ('Transcribe this audio verbatim in its original language. Split it into short caption lines of one '
+        prompt = ('Transcribe this audio verbatim in its original language.' + lang + ' Split it into short caption lines of one '
                   'sentence or less. "t" is when the line starts, as "MM:SS.s" from the start of THIS clip; "d" is how long it is spoken, '
                   'in seconds. Respond ONLY with JSON: '
                   '{"language":"<ISO 639-1 code>","lines":[{"t":"MM:SS.s","d":<seconds>,"text":"..."}]}')
@@ -385,7 +389,7 @@ def _transcribe_part(client, part: Path, speakers, names):
         known = f'Speakers already identified earlier in this recording: {", ".join(names)} — reuse exactly these names for them. ' if names else ''
         hint = (f'The speakers are: {speakers}. Use those names. ' if speakers else
                 'Name each speaker by name if they are introduced or addressed by name, otherwise "Speaker 1", "Speaker 2"... ')
-        prompt = ('This is one part of a longer recording. Transcribe it verbatim in its original language, with speaker diarisation. '
+        prompt = ('This is one part of a longer recording. Transcribe it verbatim in its original language, with speaker diarisation.' + lang + ' '
                   'Split it into short caption lines of one sentence or less, and never let one line run across a change of speaker. '
                   + hint + known + "Keep a speaker's name identical on every line. "
                   '"t" is when the line starts, as "MM:SS.s" from the start of THIS clip; "d" is how long it is spoken, in seconds. '

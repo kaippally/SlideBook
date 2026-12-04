@@ -921,7 +921,9 @@ def _rs_bad(fn):
 @_rs_bad
 async def short_defaults_get(_, rs):
     voices = await asyncio.to_thread(tts.voices)
-    return ok({'defaults': rs.defaults(), 'assets': rs.assets(), 'voices': voices, 'paces': list(tts.PACES), 'provider': tts.provider()})
+    eleven = await asyncio.to_thread(tts.eleven_voices) if tts.eleven_key() else []
+    return ok({'defaults': rs.defaults(), 'assets': rs.assets(), 'voices': voices, 'geminiVoices': list(tts.VOICES),
+               'elevenVoices': [{'id': x['id'], 'name': x['name'], 'labels': x.get('labels') or ''} for x in eleven], 'paces': list(tts.PACES), 'provider': tts.provider()})
 
 
 @routes.put('/api/short-defaults')
@@ -1347,6 +1349,16 @@ async def plan_scenes_log(req, rs):
     return ok(rs.scenes_log(int(req.match_info['id']), int(req.match_info['pid'])))
 
 
+@routes.put('/api/videos/{id}/plans/{pid}/audio/beats')
+@_rs_bad
+async def plan_audio_beats(req, rs):
+    """A point's beats: {itemId, action: remove|retry|add, index, kind, what, mention} (BUG-2155)."""
+    b = await req.json()
+    return ok(await asyncio.to_thread(rs.beat_edit, int(req.match_info['id']), int(req.match_info['pid']), str(b.get('itemId') or ''),
+                                      str(b.get('action') or ''), b.get('index'), b.get('kind'), b.get('what') or '', b.get('mention') or '',
+                                      b.get('paper')))
+
+
 @routes.post('/api/videos/{id}/plans/{pid}/audio/scenes/find')
 @_rs_bad
 async def plan_scenes_find(req, rs):
@@ -1381,6 +1393,14 @@ async def plan_audio_script(req, rs):
     body = await req.json()
     return ok(await asyncio.to_thread(rs.set_point_script, int(req.match_info['id']), int(req.match_info['pid']), str(body.get('itemId') or ''),
                                       body.get('heading'), body.get('body')))
+
+
+@routes.get('/api/videos/{id}/plans/{pid}/audio/sample')
+@_rs_bad
+async def plan_audio_sample_kept(req, rs):
+    """The sample already made for the point's current text, played back with nothing worked out again (BUG-2164)."""
+    out = await asyncio.to_thread(rs.kept_sample, int(req.match_info['id']), int(req.match_info['pid']), req.query.get('itemId') or '')
+    return ok(out) if out else web.json_response({'error': 'not voiced yet'}, status=404)
 
 
 @routes.post('/api/videos/{id}/plans/{pid}/audio/sample')
@@ -2735,6 +2755,8 @@ def make_app():
     app.router.add_get('/prompter', _page('prompter.html'))
     if (DIST / 'assets').exists():
         app.router.add_static('/assets', DIST / 'assets')
+    # The scene cards (BUG-2163): one HTML page the render captures and the Audio step plays live.
+    app.router.add_static('/cards', Path(__file__).resolve().parent / 'cards')
 
     async def on_start(app):
         db.requeue_interrupted()

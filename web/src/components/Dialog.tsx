@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from 'react';
+import React, { useEffect, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { api } from '../lib/api';
 import { installExternalLinks } from '../lib/open';
@@ -15,6 +15,17 @@ export function Dialog({ title, children, onClose, onAccept, acceptLabel = 'OK',
   extra?: ReactNode;
 }) {
   const [id] = useState(() => ++seq);
+  // Every dialog moves by its title bar (Nishad, 2026-12-04): drag it off whatever it covers.
+  const [at, setAt] = useState({ x: 0, y: 0 });
+  const drag = (e: React.MouseEvent) => {
+    if ((e.target as HTMLElement).closest('button,input,select,textarea,a')) return;
+    e.preventDefault();
+    const x0 = e.clientX - at.x, y0 = e.clientY - at.y;
+    const move = (m: MouseEvent) => setAt({ x: m.clientX - x0, y: m.clientY - y0 });
+    const up = () => { window.removeEventListener('mousemove', move); window.removeEventListener('mouseup', up); };
+    window.addEventListener('mousemove', move);
+    window.addEventListener('mouseup', up);
+  };
   useEffect(() => {
     stack.push(id);
     const onKey = (e: KeyboardEvent) => {
@@ -34,13 +45,14 @@ export function Dialog({ title, children, onClose, onAccept, acceptLabel = 'OK',
   </>;
   return createPortal(
     <div className="fixed inset-0 z-[1000] grid place-items-center bg-black/60" onMouseDown={e => { if (e.target === e.currentTarget) onClose(); }}>
-      <div className={`${width} max-w-[95vw] max-h-[90vh] flex flex-col rounded-lg border border-slate-700 bg-[#11151c] shadow-2xl`}>
+      <div className={`${width} max-w-[95vw] max-h-[90vh] flex flex-col rounded-lg border border-slate-700 bg-[#11151c] shadow-2xl`}
+        style={{ transform: `translate(${at.x}px, ${at.y}px)` }}>
         {actionsTop ? (
-          <div className="flex items-center gap-2 px-4 py-2 border-b border-slate-800">
+          <div onMouseDown={drag} className="flex items-center gap-2 px-4 py-2 border-b border-slate-800 cursor-move select-none">
             <span className="text-sm font-semibold text-slate-100">{title}</span>
             <div className="ml-auto flex items-center gap-2">{extra}{actions}</div>
           </div>
-        ) : <div className="px-4 py-2.5 border-b border-slate-800 text-sm font-semibold text-slate-100">{title}</div>}
+        ) : <div onMouseDown={drag} className="px-4 py-2.5 border-b border-slate-800 text-sm font-semibold text-slate-100 cursor-move select-none">{title}</div>}
         <div className="p-4 overflow-auto text-[13px] text-slate-300">{children}</div>
         {!actionsTop && <div className="flex justify-end gap-2 px-4 py-2.5 border-t border-slate-800">{extra}{actions}</div>}
       </div>

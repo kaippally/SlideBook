@@ -42,8 +42,9 @@ export function PointPreview({ base, itemId, n, dirty, save }: { base: string; i
         ▶ Watch{pv.dur ? ` ${Math.round(pv.dur)} s` : ''}</button>
     )}
     {open && pv?.url && (
-      <Dialog title={`Point ${n + 1} — preview`} onClose={() => setOpen(false)} width="w-[420px]">
-        <video src={`${pv.url}?v=${pv.at ?? 0}`} controls autoPlay className="w-full aspect-[9/16] bg-black rounded" />
+      <Dialog title={`Point ${n + 1} — preview`} onClose={() => setOpen(false)} width="w-auto">
+        {/* Sized to the screen so the scrubber always shows under the picture (Nishad, 2026-12-04). */}
+        <video src={`${pv.url}?v=${pv.at ?? 0}`} controls autoPlay className="block mx-auto h-[calc(90vh-140px)] w-auto aspect-[9/16] bg-black rounded" />
       </Dialog>
     )}
   </>;

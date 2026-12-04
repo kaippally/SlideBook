@@ -463,14 +463,27 @@ export function UploadDialog({ videoId, planId, onClose, inline, step: stepProp,
 // The Audio step (Nishad, 2026-12-01): the report's corrections carried into the voice. Each point shows the report as
 // it stands next to what the voice reads now; ticked points are taken from the report again and the short is rendered
 // with new voices (translation, condensing and English letters redone from the corrected text).
-interface AudioPoint { itemId: string; reportHeading: string; reportText: string; heading: string; body: string; edited: boolean; state: 'report' | 'stale' | 'unknown' | 'current'; good?: boolean; tone: string; picPrompt: string; pics: Array<{ url: string; title: string; mention: string; at: number | null }>; voice: string; dur?: number; countries?: string[]; map?: boolean; scene?: SceneBrief | null; autoTone?: string }
+interface AudioPoint { itemId: string; reportHeading: string; reportText: string; heading: string; body: string; edited: boolean; state: 'report' | 'stale' | 'unknown' | 'current'; good?: boolean; tone: string; picPrompt: string; pics: Array<{ url: string; title: string; mention: string; at: number | null }>; voice: string; dur?: number; countries?: string[]; map?: boolean; scene?: SceneBrief | null; autoTone?: string; voiceReady?: boolean }
 // What the scene plan shows on a point (BUG-2117): one Gemini call over the whole script chose it.
-interface SceneBrief { scene: number; kind: SceneKind; suggested: string; value: number; intensity: number; look: string; reason: string; mention: string; edited: boolean; stale: boolean; url: string; clip: string; clipPreview?: string; title: string; error: string; beats?: Array<{ kind: string; mention: string; what: string; url: string; clip: string; clipPreview: string; title: string; page: string; error: string }> }
+interface SceneBrief { scene: number; kind: SceneKind; suggested: string; value: number; intensity: number; look: string; reason: string; mention: string; edited: boolean; stale: boolean; url: string; clip: string; clipPreview?: string; title: string; error: string; beats?: Array<{ kind: string; mention: string; what: string; url: string; clip: string; clipPreview: string; title: string; page: string; error: string; i: number; paper?: { tag: string; title: string; text: string } | null }> }
 const BEAT_LABEL: Record<string, string> = { document: '📜 Law / document', news: '📰 News report', picture: '🖼 Picture', study: '📄 Study', chart: '📊 Chart' };
+// The kinds ＋ Add offers: the searched ones, and a law paper the operator types himself (no AI, BUG-2165).
+const ADD_KIND: Record<string, string> = { paper: '📜 Law paper (you type it)', ...BEAT_LABEL };
 type SceneKind = 'picture' | 'incident' | 'study' | 'chart' | 'text';
 const SCENE_KINDS: Array<[SceneKind, string]> = [['text', 'Text scroll'], ['picture', 'Picture'], ['incident', 'Incident + headline'], ['study', 'Study paper cut'], ['chart', 'Animated chart']];
 
 function AudioStep({ base, wiz, onWiz }: { base: string; wiz: Wiz; onWiz: (w: Wiz) => void }) {
+  // One sound at a time (Nishad, 2026-12-04, BUG-2166): a voice or preview that starts pauses every other one playing. A
+  // muted video (the map tour that follows the voice) is never paused by this.
+  useEffect(() => {
+    const onPlay = (e: Event) => {
+      const me = e.target as HTMLMediaElement;
+      if (!(me instanceof HTMLMediaElement) || me.muted) return;
+      document.querySelectorAll<HTMLMediaElement>('audio, video').forEach(m => { if (m !== me && !m.muted && !m.paused) m.pause(); });
+    };
+    document.addEventListener('play', onPlay, true);
+    return () => document.removeEventListener('play', onPlay, true);
+  }, []);
   const [pts, setPts] = useState<AudioPoint[] | null>(null);
   const [sets, setSets] = useState<Array<{ key: string; label: string; was: unknown; now: unknown; changed: boolean }>>([]);
   const tickKey = `audio:tick:${base}`;
@@ -549,8 +562,8 @@ function AudioStep({ base, wiz, onWiz }: { base: string; wiz: Wiz; onWiz: (w: Wi
         {/* Only the titles voiced again (BUG-2143): the ticked points, or every point; bodies are reused. */}
         <button className={`${btn} border-sky-700 text-sky-100`} disabled={busy || wiz.busy || !pts?.length}
           title="A new Gemini reading of each title; the body voices are kept. The next render rebuilds only those cards."
-          onClick={() => void (async () => { setBusy(true); const r = await attempt(api(`${base}/audio/titles`, { method: 'POST', json: { ids: tick } }), 'Title voices'); setBusy(false); if (r) { notify(`Titles voiced again: ${tick.length || 'every'} point${tick.length === 1 ? '' : 's'}. Render to put them in the video.`); void load(); } })()}>
-          {`↻ Title voice${tick.length === 1 ? '' : 's'} of ${tick.length ? `the ${tick.length} ticked` : 'every'} point${tick.length === 1 ? '' : 's'}`}</button>
+          onClick={() => void (async () => { if (!await askConfirm('Read the titles again?', `This makes a NEW reading of ${tick.length || 'every'} title${tick.length === 1 ? '' : 's'} (Gemini) and the next render uses them instead of the ones in the video.`, { label: 'New title takes' })) return; setBusy(true); const r = await attempt(api(`${base}/audio/titles`, { method: 'POST', json: { ids: tick } }), 'Title voices'); setBusy(false); if (r) { notify(`Titles voiced again: ${tick.length || 'every'} point${tick.length === 1 ? '' : 's'}. Render to put them in the video.`); void load(); } })()}>
+          {`↻ New title take${tick.length === 1 ? '' : 's'} for ${tick.length ? `the ${tick.length} ticked` : 'every'} point${tick.length === 1 ? '' : 's'}`}</button>
         <label className="ml-auto flex items-center gap-1 text-[11px] text-slate-300"><input type="checkbox" disabled={!pts?.length} checked={!!pts?.length && tick.length === pts.length}
           onChange={e => setTick(e.target.checked ? (pts ?? []).map(p => p.itemId) : [])} />Select all points</label>
         <button className={`${btn} border-fuchsia-600 text-fuchsia-100`} disabled={busy || wiz.busy || !tick.length} onClick={() => void remake(true)}>
@@ -716,10 +729,14 @@ function AudioPointCard({ p, n, base, lang, tones, ticked, onTick, onSaved, onSa
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
   const sample = async () => {
     if (dirty && !(await save())) return;
-    setBusy('sample');
-    const r = await attempt(api<{ url: string } & Omit<CardSample, 'audio'>>(`${base}/audio/sample`, { method: 'POST', json: { itemId: p.itemId } }), 'Sample');
+    type S = { url: string } & Omit<CardSample, 'audio'>;
+    // Green: the voice made for this text is played back as it was kept — nothing worked out again, it starts at once.
+    // Fuchsia (or no kept sample): the voice is made, once (BUG-2164).
+    const kept = !dirty && p.voiceReady ? await api<S>(`${base}/audio/sample?itemId=${encodeURIComponent(p.itemId)}`).catch(() => null) : null;
+    if (!kept) setBusy('sample');
+    const r = kept ?? await attempt(api<S>(`${base}/audio/sample`, { method: 'POST', json: { itemId: p.itemId } }), 'Sample');
     setBusy('');
-    if (r) { lastSample.current = { words: r.words, nHeading: r.nHeading, tag: r.tag, color: r.color, map: r.map ?? null }; setVoice(r.url); window.setTimeout(() => void audioRef.current?.play(), 50); }
+    if (r) { lastSample.current = { words: r.words, nHeading: r.nHeading, tag: r.tag, color: r.color, map: r.map ?? null, visuals: r.visuals ?? [] }; setVoice(r.url); window.setTimeout(() => void audioRef.current?.play(), 50); if (!kept) onSaved(); }
   };
   return (
     <div className={`rounded border p-2 flex flex-col gap-1.5 ${ticked ? 'border-amber-600' : 'border-slate-800'}`}>
@@ -748,11 +765,15 @@ function AudioPointCard({ p, n, base, lang, tones, ticked, onTick, onSaved, onSa
           </div>}
           <div className="flex gap-1.5">
             <button className={`${btn} border-slate-700 text-slate-200`} disabled={!!busy || !dirty} onClick={() => void save()}>{busy === 'save' ? 'Saving…' : 'Save'}</button>
-            <button className={`${btn} border-fuchsia-600 text-fuchsia-100`} disabled={!!busy} onClick={() => void sample()} title="Voices this point as the render will (ElevenLabs, billed when the text changed); the remake then reuses it">{busy === 'sample' ? 'Voicing…' : dirty ? '▶ Save & sample' : '▶ Sample'}</button>
-            <Est parts={[['voice', 1]]} note="Nothing when the text is unchanged: the voice file is reused." />
+            {/* Green: the voice for this text is already made, playing it is free. Fuchsia: a new voice is made (billed) (BUG-2164). */}
+            <button className={`${btn} ${p.voiceReady && !dirty ? 'border-emerald-600 bg-emerald-900/30 text-emerald-100' : 'border-fuchsia-600 text-fuchsia-100'}`} disabled={!!busy} onClick={() => void sample()}
+              title={p.voiceReady && !dirty ? 'Already voiced for this text and tone — plays at once, nothing is billed' : 'Makes a new voice for this text (ElevenLabs, billed); the render then reuses it'}>
+              {busy === 'sample' ? 'Voicing…' : dirty ? '▶ Save & make voice' : p.voiceReady ? '▶ Play (voiced)' : '▶ Make voice'}</button>
+            {p.voiceReady && !dirty ? <span className="self-center text-[10px] text-emerald-300">free</span>
+              : <Est parts={[['voice', 1]]} note="A new voice for this text; the render reuses it." />}
             <button className={`${btn} border-sky-700 text-sky-100`} disabled={!!busy || dirty} title="A new Gemini reading of this point's title; its body voice is kept (BUG-2143)"
-              onClick={() => void (async () => { setBusy('title'); const r = await attempt(api(`${base}/audio/titles`, { method: 'POST', json: { ids: [p.itemId] } }), 'Title voice'); setBusy(''); if (r) { onSaved(); notify('Title voiced again — press Sample to hear it.'); } })()}>
-              {busy === 'title' ? 'Voicing…' : '↻ Title voice'}</button>
+              onClick={() => void (async () => { if (!await askConfirm('Read the title again?', 'This makes a NEW reading of this title (Gemini, under a cent) and the next render uses it instead of the one in the video. To hear the current one, press ▶ Play (voiced).', { label: 'New title take' })) return; setBusy('title'); const r = await attempt(api(`${base}/audio/titles`, { method: 'POST', json: { ids: [p.itemId] } }), 'Title voice'); setBusy(''); if (r) { onSaved(); notify('Title voiced again — press Sample to hear it.'); } })()}>
+              {busy === 'title' ? 'Voicing…' : '↻ New title take'}</button>
             <TakeRecorder base={base} itemId={p.itemId} n={n} dirty={dirty} save={save} />
             <PointPreview base={base} itemId={p.itemId} n={n} dirty={dirty} save={save} />
             {/* A point marked Good becomes a worked example for future narrations in this language (lessons.py, 2026-12-04). */}
@@ -963,6 +984,18 @@ function SceneRow({ s, base, itemId, onSaved }: { s: SceneBrief; base: string; i
   const [busy, setBusy] = useState(false);
   const [big, setBig] = useState(false);
   const [beat, setBeat] = useState('');
+  const [beatBusy, setBeatBusy] = useState(false);
+  const [paperFor, setPaperFor] = useState<{ i: number | null; tag: string; title: string; text: string; mention: string } | null>(null);
+  const [addKind, setAddKind] = useState('picture');
+  const [addWhat, setAddWhat] = useState('');
+  const [addWord, setAddWord] = useState('');
+  const beatAct = async (json: Record<string, unknown>) => {
+    setBeatBusy(true);
+    const r = await attempt(api(`${base}/audio/beats`, { method: 'PUT', json: { itemId, ...json } }), 'Visual');
+    setBeatBusy(false);
+    if (r) onSaved();
+    return !!r;
+  };
   useEffect(() => setLook(s.look), [s.look]);
   const save = async (kind: SceneKind, query?: string) => {
     setBusy(true);
@@ -1001,10 +1034,16 @@ function SceneRow({ s, base, itemId, onSaved }: { s: SceneBrief; base: string; i
         {s.error && <span className="text-amber-300">· not found: {s.error}</span>}
         {!s.url && !s.clip && !s.error && <span className="text-slate-500">· found at the next render, or press Find all visuals now</span>}
       </div>}
-      {/* Every other showable thing the point names, each shown at its word (BUG-2136). */}
-      {(s.beats?.length ?? 0) > 0 && <div className="flex gap-2 flex-wrap">
-        {s.beats!.map((b, k) => (
-          <div key={k} className="flex items-center gap-1.5 rounded border border-slate-700 p-1 max-w-[260px]" title={b.page || b.what}>
+      {/* Every other showable thing the point names, each shown at its word (BUG-2136); ✕ / ↻ / ＋ (BUG-2155). */}
+      <div className="flex gap-2 flex-wrap items-start">
+        {(s.beats ?? []).map(b => (
+          <div key={b.i} className="relative flex items-center gap-1.5 rounded border border-slate-700 p-1 pr-6 max-w-[280px]" title={b.page || b.what}>
+            <button disabled={beatBusy} onClick={() => void beatAct({ action: 'remove', index: b.i })} title="Remove this visual"
+              className="absolute top-0.5 right-0.5 w-4 h-4 rounded text-[10px] leading-none text-rose-300 hover:bg-rose-900/50">✕</button>
+            {(b.error || (!b.url && !b.clip)) && !b.paper && <button disabled={beatBusy} onClick={() => void beatAct({ action: 'retry', index: b.i })} title="Search again"
+              className="absolute bottom-0.5 right-0.5 w-4 h-4 rounded text-[10px] leading-none text-sky-300 hover:bg-sky-900/50">↻</button>}
+            {b.kind === 'document' && <button disabled={beatBusy} onClick={() => setPaperFor({ i: b.i, tag: b.paper?.tag ?? 'CONSTITUTION OF INDIA', title: b.paper?.title ?? b.what, text: b.paper?.text ?? '', mention: b.mention })}
+              title="Show it as a paper cut with the text you type (no AI)" className="absolute bottom-0.5 left-0.5 px-1 rounded text-[9px] leading-none text-amber-200 bg-black/60 hover:bg-amber-900/60">✎ Paper</button>}
             {b.url ? <img src={b.url} alt="" onClick={() => setBeat(b.url)} className="h-12 w-12 object-cover rounded cursor-zoom-in" />
               : b.clipPreview ? <video src={`${b.clipPreview}#t=1.5`} muted preload="metadata" className="h-12 w-8 object-cover rounded bg-black" />
               : <span className="h-12 w-12 grid place-items-center rounded bg-slate-800 text-slate-500">{b.error ? '⚠' : '…'}</span>}
@@ -1014,8 +1053,32 @@ function SceneRow({ s, base, itemId, onSaved }: { s: SceneBrief; base: string; i
             </div>
           </div>
         ))}
-      </div>}
+        <div className="flex items-center gap-1 rounded border border-dashed border-slate-700 p-1 text-[10px]">
+          <select value={addKind} onChange={e => setAddKind(e.target.value)} className="bg-[#0d1117] border border-slate-700 rounded px-1 py-0.5 text-[10px] text-slate-100">
+            {Object.entries(ADD_KIND).map(([k, l]) => <option key={k} value={k}>{l}</option>)}
+          </select>
+          <input value={addWhat} onChange={e => setAddWhat(e.target.value)} placeholder={addKind === 'document' ? 'e.g. Constitution of India, Article 21A' : addKind === 'news' ? 'the event and the country' : 'what to show'}
+            className="w-44 bg-[#0d1117] border border-slate-700 rounded px-1.5 py-0.5 text-[10px] text-slate-100" />
+          <input value={addWord} onChange={e => setAddWord(e.target.value)} placeholder="at the word" className="w-24 bg-[#0d1117] border border-slate-700 rounded px-1.5 py-0.5 text-[10px] text-slate-100" />
+          <button disabled={beatBusy || (addKind !== 'paper' && !addWhat.trim()) || !addWord.trim()}
+            onClick={() => addKind === 'paper' ? setPaperFor({ i: null, tag: 'CONSTITUTION OF INDIA', title: addWhat, text: '', mention: addWord })
+              : void beatAct({ action: 'add', kind: addKind, what: addWhat, mention: addWord }).then(ok => { if (ok) { setAddWhat(''); setAddWord(''); } })}
+            className={`${btn} border-emerald-700 text-emerald-100`}>{beatBusy ? 'Finding…' : '＋ Add'}</button>
+        </div>
+      </div>
       {beat && <Dialog title="Visual" onClose={() => setBeat('')} width="w-auto"><img src={beat} alt="" className="max-h-[78vh] max-w-[80vw] rounded" /></Dialog>}
+      {paperFor && <Dialog title={`Law paper at “${paperFor.mention}”`} onClose={() => setPaperFor(null)} acceptLabel={beatBusy ? 'Drawing…' : 'Draw the paper'}
+        onAccept={() => void beatAct({ action: 'paper', index: paperFor.i, mention: paperFor.mention, paper: { tag: paperFor.tag, title: paperFor.title, text: paperFor.text } }).then(ok => { if (ok) setPaperFor(null); })}>
+        <div className="flex flex-col gap-1.5 w-[520px] text-[11px]">
+          <span className="text-slate-400">Heading — where it is from</span>
+          <input value={paperFor.tag} onChange={e => setPaperFor({ ...paperFor, tag: e.target.value })} className="bg-[#0d1117] border border-slate-700 rounded px-2 py-1 text-[12px] text-slate-100" />
+          <span className="text-slate-400">Title — the article or section</span>
+          <input value={paperFor.title} onChange={e => setPaperFor({ ...paperFor, title: e.target.value })} placeholder="e.g. Article 21A — Right to education" className="bg-[#0d1117] border border-slate-700 rounded px-2 py-1 text-[12px] text-slate-100" />
+          <span className="text-slate-400">Text — quoted on the paper (any script)</span>
+          <textarea value={paperFor.text} onChange={e => setPaperFor({ ...paperFor, text: e.target.value })} rows={5} className="bg-[#0d1117] border border-slate-700 rounded px-2 py-1 text-[12px] text-slate-100" />
+          <span className="text-slate-500">Drawn at once as a paper cut — no AI, nothing billed.</span>
+        </div>
+      </Dialog>}
     </div>
   );
 }
