@@ -393,7 +393,8 @@ def _transcribe_part(client, part: Path, speakers, names):
                   '"speakers":["<name>",...],"lines":[{"t":"MM:SS.s","d":<seconds>,"speaker":"<name>","text":"..."}]}')
     f = client.files.upload(file=str(part))
     r = client.models.generate_content(model=DEFAULT_MODEL, contents=[f, prompt],
-                                       config={'temperature': 0, 'response_mime_type': 'application/json'})
+                                       config={'temperature': 0, 'response_mime_type': 'application/json',
+                                               'thinking_config': {'thinking_budget': 0}})
     return _loose_json(r.text)
 
 
