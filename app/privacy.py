@@ -11,7 +11,7 @@ from pathlib import Path
 
 import db
 import facetrack
-from paths import tool, run as paths_run
+from paths import tool, venc, run as paths_run
 
 log = logging.getLogger('slidebook.privacy')
 NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
@@ -216,7 +216,7 @@ def blur_clip(src, start, dur, out, progress=None):
     part = Path(str(out) + '.part.mp4')
     writer = subprocess.Popen([tool('ffmpeg'), '-y', '-v', 'error', '-f', 'rawvideo', '-pix_fmt', 'bgr24', '-s', f'{w}x{h}', '-r', f'{fps:.4f}', '-i', '-',
                                '-ss', f'{start:.3f}', '-t', f'{dur:.3f}', '-i', str(src), '-map', '0:v:0', '-map', '1:a?',
-                               '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '14', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-b:a', '192k',
+                               *venc(14), '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-b:a', '192k',
                                '-shortest', str(part)], stdin=subprocess.PIPE, creationflags=NO_WINDOW)
     faces, faces_at, numbers, numbers_miss = [], -1.0, [], 0
     n, next_ocr, last_said = 0, 0.0, -1
@@ -278,28 +278,40 @@ def demucs_cmd():
 
 def strip_music(src, out, progress=None):
     """`out`: `src` with the music under the speech removed (Demucs two-stems vocals). Raises when Demucs is missing."""
+    strip_music_many([(src, out)], progress)
+    return Path(out)
+
+
+def strip_music_many(pairs, progress=None):
+    """Every (src, out) pair through ONE Demucs run (BUG-2147): the model loads once, which was most of each clip's
+    minute and a half when every clip started its own run."""
     import tempfile
+    if not pairs:
+        return
     cmd = demucs_cmd()
     if not cmd:
         raise RuntimeError('Demucs is not installed for the system Python (pip install demucs).')
-    out = Path(out)
-    out.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='sb-demucs-') as td:
-        wav = Path(td) / 'clip.wav'
-        paths_run([tool('ffmpeg'), '-y', '-v', 'error', '-i', str(src), '-vn', '-ac', '2', '-ar', '44100', str(wav)], check=True, capture_output=True, creationflags=NO_WINDOW)
+        wavs = []
+        for k, (src, _) in enumerate(pairs):
+            wav = Path(td) / f'c{k:03d}.wav'
+            paths_run([tool('ffmpeg'), '-y', '-v', 'error', '-i', str(src), '-vn', '-ac', '2', '-ar', '44100', str(wav)], check=True, capture_output=True, creationflags=NO_WINDOW)
+            wavs.append(wav)
         if progress:
-            progress('Removing the background music (Demucs)')
-        r = subprocess.run([*cmd, '--two-stems=vocals', '-o', td, str(wav)], capture_output=True, text=True, creationflags=NO_WINDOW)
+            progress(f'Removing the background music (Demucs, {len(pairs)} clip{"s" if len(pairs) > 1 else ""} in one run)')
+        r = subprocess.run([*cmd, '--two-stems=vocals', '-o', td, *map(str, wavs)], capture_output=True, text=True, creationflags=NO_WINDOW)
         if r.returncode:
             raise RuntimeError(f'Demucs failed: {(r.stderr or r.stdout)[-300:]}')
-        vocals = next(Path(td).rglob('vocals.wav'), None)
-        if not vocals:
-            raise RuntimeError('Demucs wrote no vocals.wav')
-        part = Path(str(out) + '.part.mp4')
-        paths_run([tool('ffmpeg'), '-y', '-v', 'error', '-i', str(src), '-i', str(vocals), '-map', '0:v:0', '-map', '1:a:0', '-c:v', 'copy', '-c:a', 'aac', '-b:a', '192k', '-shortest', str(part)],
-                  check=True, capture_output=True, creationflags=NO_WINDOW)
-        part.replace(out)
-    return out
+        for (src, out), wav in zip(pairs, wavs):
+            vocals = next(Path(td).rglob(f'{wav.stem}/vocals.wav'), None)
+            if not vocals:
+                raise RuntimeError(f'Demucs wrote no vocals.wav for {Path(src).name}')
+            out = Path(out)
+            out.parent.mkdir(parents=True, exist_ok=True)
+            part = Path(str(out) + '.part.mp4')
+            paths_run([tool('ffmpeg'), '-y', '-v', 'error', '-i', str(src), '-i', str(vocals), '-map', '0:v:0', '-map', '1:a:0', '-c:v', 'copy', '-c:a', 'aac', '-b:a', '192k', '-shortest', str(part)],
+                      check=True, capture_output=True, creationflags=NO_WINDOW)
+            part.replace(out)
 
 
 def blur_image(path):

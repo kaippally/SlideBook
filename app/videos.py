@@ -19,7 +19,9 @@ transcribing = {}   # video id → transcription progress (runs beside, not inst
 
 
 def payload(v):
-    return {**v, 'busy': busy.get(v['id'], ''), 'transcribing': transcribing.get(v['id'], '')}
+    rid = db.latest_record_id(core.video_key(v['url']))
+    vir = (db.get_setting(f'virality:{rid}') or {}).get('score') if rid else None
+    return {**v, 'busy': busy.get(v['id'], ''), 'transcribing': transcribing.get(v['id'], ''), 'virality': vir, 'recordId': rid}
 
 
 async def publish(video_id):

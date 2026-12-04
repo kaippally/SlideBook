@@ -14,7 +14,7 @@ import relay
 import report_html
 import report_shorts as rs
 import shorts
-from paths import LOGO_PNG, MEDIA, tool, run as paths_run
+from paths import LOGO_PNG, MEDIA, tool, venc, run as paths_run
 
 FORMATS = {'short': (1080, 1920), 'youtube': (1920, 1080)}
 LENGTHS = {'short': (30, 60, 90, 150), 'youtube': (120, 300, 480, 720)}
@@ -652,7 +652,7 @@ def _encode(work, inputs, graph, vmap, amap, out):
     (work / 'graph.txt').write_text(';\n'.join(graph), encoding='utf-8')
     try:
         paths_run([tool('ffmpeg'), '-y', '-loglevel', 'error', *inputs, '-/filter_complex', 'graph.txt', '-map', vmap, '-map', amap,
-                   '-c:v', 'libx264', '-preset', 'fast', '-crf', '18', '-pix_fmt', 'yuv420p', '-r', '30',
+                   *venc(18, 'fast'), '-pix_fmt', 'yuv420p', '-r', '30',
                    '-c:a', 'aac', '-b:a', '192k', '-ar', '48000', '-ac', '2', str(out)],
                   check=True, capture_output=True, cwd=str(work), creationflags=rs.NO_WINDOW)
     except subprocess.CalledProcessError as e:

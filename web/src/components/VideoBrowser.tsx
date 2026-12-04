@@ -4,7 +4,7 @@ import type { Transcript, VideoItem } from '../lib/types';
 import { getUiSetting, setUiSetting } from '../lib/uiSettings';
 import { NoticeHost, askConfirm, attempt, notify } from './Dialog';
 import { Splitter, usePanelSize } from './Splitter';
-import { ShortsShelf, inQueue, isDraft, shelfItems } from './ShortsShelf';
+import { InstagramLogo, ShortsShelf, YouTubeLogo, inQueue, isDraft, shelfItems } from './ShortsShelf';
 import { ShortsActivity } from './ShortsActivity';
 import { PackageWizard } from './PackageWizard';
 import { AssetsPanel } from './AssetsPanel';
@@ -20,11 +20,11 @@ import { CostBox } from './AiCost';
 // The single window (Nishad, 2026-12-03): one window whose tabs follow the work — Video → Transcript → Virality → Debunk
 // → the wizard's five steps → Made — with the slide-book editor as an optional Slides tab. A tab opens once the one
 // before it has produced its output. The library on the left picks the video every pipeline tab works on.
-type Tab = 'video' | 'transcript' | 'virality' | 'debunk' | 'w0' | 'w1' | 'w2' | 'w3' | 'w4' | 'made' | 'slides';
-const TABS: Tab[] = ['video', 'transcript', 'virality', 'debunk', 'w0', 'w1', 'w2', 'w3', 'w4', 'made', 'slides'];
+type Tab = 'video' | 'transcript' | 'virality' | 'debunk' | 'w0' | 'w1' | 'w2' | 'w3' | 'w4' | 'w5' | 'made' | 'slides';
+const TABS: Tab[] = ['video', 'transcript', 'virality', 'debunk', 'w0', 'w1', 'w2', 'w3', 'w4', 'w5', 'made', 'slides'];
 const TAB_LABEL: Record<Tab, string> = {
   video: 'Video', transcript: 'Transcript', virality: 'Virality', debunk: 'Debunk',
-  w0: WIZARD_STEPS[0], w1: WIZARD_STEPS[1], w2: WIZARD_STEPS[2], w3: WIZARD_STEPS[3], w4: WIZARD_STEPS[4], made: 'Made', slides: 'Slides',
+  w0: WIZARD_STEPS[0], w1: WIZARD_STEPS[1], w2: WIZARD_STEPS[2], w3: WIZARD_STEPS[3], w4: WIZARD_STEPS[4], w5: WIZARD_STEPS[5], made: 'Made', slides: 'Slides',
 };
 
 const fmt = (t: number) => {
@@ -171,6 +171,15 @@ function Timeline({ duration, start, end, time, onRange, onSeek, onPlayRange }: 
   );
 }
 
+type LibSort = 'virality' | 'added' | 'name' | 'length';
+const LIB_SORTS: [LibSort, string][] = [['virality', 'Virality'], ['added', 'Date added'], ['name', 'Name'], ['length', 'Length']];
+const LIB_MIN = 90;
+const LIB_COLS = 'grid-cols-[minmax(0,1fr)_2.5rem_2.5rem_3.25rem_4.75rem]';
+const isoDay = (t: number) => new Date(t * 1000).toLocaleDateString('sv-SE');
+const viralTone = (s: number) => (s >= 70 ? 'bg-emerald-700 text-white' : s >= 45 ? 'bg-amber-700 text-white' : 'bg-black/80 text-slate-200');
+const viralText = (s: number) => (s >= 70 ? 'text-emerald-300' : s >= 45 ? 'text-amber-300' : 'text-slate-400');
+const VIRAL_TIP = 'Virality score: the transcript and the views and comments the video already has';
+
 const sentBy = (v: VideoItem) => (v.senders || []).map(s => s.name || (s.username ? '@' + s.username : s.id)).join(', ');
 
 export function VideoBrowser() {
@@ -233,7 +242,7 @@ export function VideoBrowser() {
   const isWizard = tab.startsWith('w');
   const open: Record<Tab, boolean> = {
     video: !!sel, transcript: !!sel, virality: !!p?.record, debunk: !!p?.record,
-    w0: !!draft, w1: !!draft, w2: !!draft, w3: !!draft, w4: !!draft, made: true, slides: true,
+    w0: !!draft, w1: !!draft, w2: !!draft, w3: !!draft, w4: !!draft, w5: !!draft, made: true, slides: true,
   };
   const done: Partial<Record<Tab, boolean>> = { video: sel?.status === 'ready', transcript: !!p?.record, virality: !!p?.virality, debunk: !!p?.reports.length };
   // A time clicked in the Transcript or Virality tab plays here: the player picks it up when it loads.
@@ -257,10 +266,47 @@ export function VideoBrowser() {
     if (hit) { pendingPlay.current = null; setShortPid(hit.plan.id); }
   }, [shelf, leftTab, playTick]);
 
+  const [libSort, setLibSortRaw] = useState<LibSort>(() => {
+    const s = getUiSetting('videos:sort') as LibSort;
+    return LIB_SORTS.some(x => x[0] === s) ? s : 'virality';
+  });
+  const setLibSort = (s: LibSort) => { setLibSortRaw(s); setUiSetting('videos:sort', s); };
+  const [libDesc, setLibDescRaw] = useState(() => getUiSetting('videos:desc') !== '0');
+  const setLibDesc = (d: boolean) => { setLibDescRaw(d); setUiSetting('videos:desc', d ? '1' : '0'); };
+  const [libSize, setLibSizeRaw] = useState(() => Number(getUiSetting('videos:size')) || 130);
+  const setLibSize = (n: number) => { setLibSizeRaw(n); setUiSetting('videos:size', String(n)); };
+  const libList = libSize <= LIB_MIN;
+  const [fShorts, setFShorts] = useState<'all' | 'with' | 'without'>('all');
+  const [fViral, setFViral] = useState<'all' | '70' | '45' | 'scored' | 'unscored'>('all');
+  const [fAdded, setFAdded] = useState<'all' | '1' | '7' | '30'>('all');
+  const filtered = !!query.trim() || fShorts !== 'all' || fViral !== 'all' || fAdded !== 'all';
+  const viralOf = useCallback((v: VideoItem) => v.virality ?? null, []);
+
   const shown = useMemo(() => {
     const q = query.trim().toLowerCase();
-    return q ? videos.filter(v => `${v.title} ${v.uploader} ${v.url} ${sentBy(v)}`.toLowerCase().includes(q)) : videos;
-  }, [videos, query]);
+    const since = fAdded === 'all' ? 0 : Date.now() / 1000 - Number(fAdded) * 86400;
+    const pn = q.match(/^p?\s*(\d+)$/);
+    const list = videos.filter(v => {
+      if (pn ? v.recordId !== Number(pn[1]) : q && !`${v.title} ${v.uploader} ${v.url} ${sentBy(v)}`.toLowerCase().includes(q)) return false;
+      const n = v.plans?.length || 0;
+      if ((fShorts === 'with' && !n) || (fShorts === 'without' && n)) return false;
+      const s = viralOf(v);
+      if ((fViral === 'scored' && s == null) || (fViral === 'unscored' && s != null)) return false;
+      if ((fViral === '70' || fViral === '45') && (s == null || s < Number(fViral))) return false;
+      return v.created_at >= since;
+    });
+    const dir = libDesc ? -1 : 1;
+    return list.sort((a, b) => {
+      if (libSort === 'virality') {
+        const va = viralOf(a), vb = viralOf(b);
+        if (va == null || vb == null) return (va == null ? 1 : 0) - (vb == null ? 1 : 0) || b.created_at - a.created_at;
+        return dir * (va - vb) || b.created_at - a.created_at;
+      }
+      if (libSort === 'name') return dir * (a.title || a.url).localeCompare(b.title || b.url);
+      if (libSort === 'length') return dir * ((a.duration || 0) - (b.duration || 0)) || b.created_at - a.created_at;
+      return dir * (a.created_at - b.created_at);
+    });
+  }, [videos, query, fShorts, fViral, fAdded, libSort, libDesc, viralOf]);
   const seek = useCallback((t: number) => { if (vref.current) vref.current.currentTime = t; setTime(t); }, []);
   const [start, end] = range;
   const setIn = () => setRange([Math.min(time, end - 1), end]);
@@ -351,17 +397,71 @@ export function VideoBrowser() {
             <input value={query} onChange={e => setQuery(e.target.value)} placeholder="Search" className="w-full bg-[#0d1117] border border-slate-700 rounded px-2 py-1 text-[12px]" />
             {query && <button onClick={() => setQuery('')} className="absolute right-1.5 top-1 text-slate-500 hover:text-slate-200 text-[12px]">✕</button>}
           </div>
-          <span className="text-[11px] text-slate-500 tabular-nums">{query ? `${shown.length}/${videos.length}` : videos.length}</span>
+          <span className="text-[11px] text-slate-500 tabular-nums">{filtered ? `${shown.length}/${videos.length}` : videos.length}</span>
         </div>
-        <div className="flex-1 min-h-0 overflow-auto p-2 grid grid-cols-2 auto-rows-max gap-2 content-start">
+        <div className="px-2 py-1.5 flex flex-wrap items-center gap-1 border-b border-slate-800 text-[11px]">
+          <select value={fShorts} onChange={e => setFShorts(e.target.value as typeof fShorts)} className="bg-[#0d1117] border border-slate-700 rounded px-1 py-0.5">
+            <option value="all">All videos</option><option value="with">With shorts</option><option value="without">No shorts</option>
+          </select>
+          <select value={fViral} onChange={e => setFViral(e.target.value as typeof fViral)} className="bg-[#0d1117] border border-slate-700 rounded px-1 py-0.5">
+            <option value="all">All scores</option><option value="70">Virality 70+</option><option value="45">Virality 45+</option>
+            <option value="scored">Scored</option><option value="unscored">Not scored</option>
+          </select>
+          <select value={fAdded} onChange={e => setFAdded(e.target.value as typeof fAdded)} className="bg-[#0d1117] border border-slate-700 rounded px-1 py-0.5">
+            <option value="all">Any date</option><option value="1">Last 24 hours</option><option value="7">Last 7 days</option><option value="30">Last 30 days</option>
+          </select>
+        </div>
+        <div className="px-2 py-1.5 flex items-center gap-1.5 border-b border-slate-800 text-[11px]">
+          <select value={libSort} onChange={e => setLibSort(e.target.value as LibSort)} title="Sort" className="bg-[#0d1117] border border-slate-700 rounded px-1 py-0.5">
+            {LIB_SORTS.map(([k, l]) => <option key={k} value={k}>{l}</option>)}
+          </select>
+          <button onClick={() => setLibDesc(!libDesc)} title={libDesc ? 'Highest / newest first' : 'Lowest / oldest first'}
+            className="px-1.5 py-0.5 rounded border border-slate-700 hover:border-slate-500">{libDesc ? '▼' : '▲'}</button>
+          <span className="ml-auto text-slate-500" title="Table at the far left">{libList ? '☰' : '▦'}</span>
+          <input type="range" min={LIB_MIN} max={300} value={libSize} onChange={e => setLibSize(Number(e.target.value))} className="w-24" title="Tile size — far left is the table" />
+        </div>
+        {libList && (
+          <div className={`grid ${LIB_COLS} gap-2 px-2 py-1 text-[9px] uppercase tracking-wider text-slate-500 border-b border-slate-800`}>
+            <span>Title</span><span className="text-right">Shorts</span><span className="text-right">Viral</span><span className="text-right">Length</span><span className="text-right">Added</span>
+          </div>
+        )}
+        {libList ? (
+        <div className="flex-1 min-h-0 overflow-auto py-1">
+          {shown.map(v => {
+            const s = viralOf(v);
+            return (
+              <button key={v.id} onClick={() => setSelId(v.id)} title={v.title || v.url}
+                className={`group w-full grid ${LIB_COLS} gap-2 items-center px-2 py-1 text-left text-[11px] border-l-2 ${v.id === selId ? 'border-amber-400 bg-amber-500/10' : 'border-transparent hover:bg-slate-800/50'}`}>
+                <span className="min-w-0 relative">
+                  <span role="button" title="Delete from the library and from disk" onClick={e => { e.stopPropagation(); void deleteVideo(v); }}
+                    className="absolute right-0 top-0 hidden group-hover:block px-1 rounded bg-black/80 text-[10px] text-rose-300">✕</span>
+                  <span className="block truncate">{v.origin !== 'app' && <span className="mr-1 px-0.5 rounded bg-sky-900/90 text-[9px] text-sky-200">TG</span>}{v.title || v.url}</span>
+                  {(sentBy(v) || v.status !== 'ready' || v.recordId) && <span className="block truncate text-[10px] text-slate-500">
+                    {v.recordId ? `P${v.recordId} · ` : ''}{v.status === 'failed' ? <span className="text-rose-300">Failed <span role="button" onClick={e => { e.stopPropagation(); void api(`/api/videos/${v.id}/retry`, { method: 'POST' }); }} className="underline">retry</span></span> : v.status !== 'ready' ? (v.step || 'Queued') : sentBy(v) ? `from ${sentBy(v)}` : ''}</span>}
+                </span>
+                <span className="text-right tabular-nums text-fuchsia-300">{v.plans?.length || ''}</span>
+                <span className={`text-right tabular-nums font-semibold ${s != null ? viralText(s) : 'text-slate-600'}`} title={VIRAL_TIP}>{s ?? '–'}</span>
+                <span className="text-right tabular-nums text-slate-400">{v.duration > 0 ? fmt(v.duration).replace(/\.\d$/, '') : ''}</span>
+                <span className="text-right tabular-nums text-slate-400">{isoDay(v.created_at)}</span>
+              </button>
+            );
+          })}
+          {!videos.length && <div className="p-3 text-[11px] text-slate-500">No videos yet. Links sent to the Telegram bot land here.</div>}
+        </div>
+        ) : (
+        <div className="flex-1 min-h-0 overflow-auto p-2 grid auto-rows-max gap-2 content-start" style={{ gridTemplateColumns: `repeat(auto-fill, minmax(${libSize}px, 1fr))` }}>
           {shown.map(v => (
             <button key={v.id} onClick={() => setSelId(v.id)}
               className={`group relative text-left rounded overflow-hidden border ${v.id === selId ? 'border-amber-400 ring-1 ring-amber-400' : 'border-slate-800 hover:border-slate-600'}`}>
               <div className="relative aspect-video bg-slate-900">
                 {v.thumb && <img src={`/media/${v.thumb}`} alt="" className="w-full h-full object-cover" />}
                 {v.duration > 0 && <span className="absolute bottom-1 right-1 px-1 rounded bg-black/80 text-[10px] tabular-nums">{fmt(v.duration).replace(/\.\d$/, '')}</span>}
-                {v.origin !== 'app' && <span className="absolute top-1 left-1 px-1 rounded bg-sky-900/90 text-[9px] text-sky-200" title="Sent by Telegram">TG</span>}
-                {v.plans?.length > 0 && <span className="absolute bottom-1 left-1 px-1 rounded bg-fuchsia-800/90 text-[9px] text-fuchsia-100" title="Shorts made from it">{v.plans.length} shorts</span>}
+                <span className="absolute top-1 left-1 flex gap-1">
+                  {v.origin !== 'app' && <span className="px-1 rounded bg-sky-900/90 text-[9px] text-sky-200" title="Sent by Telegram">TG</span>}
+                  {viralOf(v) != null && <span className={`px-1 rounded text-[10px] font-bold tabular-nums ${viralTone(viralOf(v)!)}`} title={VIRAL_TIP}>{viralOf(v)}</span>}
+                </span>
+                <Posted v={v} />
+                {v.plans?.length > 0 && <span className="absolute bottom-1 left-1 px-1 rounded bg-fuchsia-800/90 text-[9px] text-fuchsia-100" title="Shorts made from it">{v.plans.length} short{v.plans.length === 1 ? '' : 's'}</span>}
                 {v.status !== 'ready' && (
                   <div className="absolute inset-0 grid place-items-center bg-black/60 p-1 text-center text-[10px]">
                     {v.status === 'failed'
@@ -373,11 +473,15 @@ export function VideoBrowser() {
                   className="absolute top-1 right-1 hidden group-hover:block px-1 rounded bg-black/80 text-[10px] text-rose-300">✕</span>
               </div>
               <div className="px-1.5 py-1 text-[11px] leading-tight line-clamp-2">{v.title || v.url}</div>
-              {sentBy(v) && <div className="px-1.5 pb-1 -mt-0.5 text-[10px] text-sky-300/80 truncate" title={`Sent on Telegram by ${sentBy(v)}`}>from {sentBy(v)}</div>}
+              <div className="px-1.5 pb-1 -mt-0.5 flex gap-1.5 text-[10px] min-w-0">
+                {sentBy(v) && <span className="text-sky-300/80 truncate" title={`Sent on Telegram by ${sentBy(v)}`}>from {sentBy(v)}</span>}
+                <span className="ml-auto shrink-0 text-slate-500 tabular-nums" title="Project number · added to the library">{v.recordId ? `P${v.recordId} · ` : ''}{isoDay(v.created_at)}</span>
+              </div>
             </button>
           ))}
-          {!videos.length && <div className="col-span-2 p-3 text-[11px] text-slate-500">No videos yet. Links sent to the Telegram bot land here.</div>}
+          {!videos.length && <div className="col-span-full p-3 text-[11px] text-slate-500">No videos yet. Links sent to the Telegram bot land here.</div>}
         </div>
+        )}
       </aside>
       <Splitter dir="col" size={libW} onSize={setLibW} onReset={resetLibW} />
       </>}
@@ -515,7 +619,7 @@ export function VideoBrowser() {
             {rightTab === 'assets' ? (shortItem ? <AssetsPanel key={shortItem.video.id} videoId={shortItem.video.id} /> : <p className="p-3 text-[11px] text-slate-500">Pick a short to see its video's assets.</p>)
               : rightTab === 'log' ? <ShortsActivity item={shortItem} titles={shortTitles} compact />
               : shortItem?.render ? <PackageWizard key={shortItem.plan.id} videoId={shortItem.video.id} planId={shortItem.plan.id} runId={shortItem.plan.report!.runId} itemId={shortItem.plan.report!.itemId} />
-              : shortItem && isDraft(shortItem.plan) ? <p className="p-3 text-[11px] text-slate-500">A draft: nothing is voiced, drawn or rendered yet. <b>Open in the wizard</b> (above) takes it through title → thumbnails → audio → description → render.</p>
+              : shortItem && isDraft(shortItem.plan) ? <p className="p-3 text-[11px] text-slate-500">A draft: nothing is voiced, drawn or rendered yet. <b>Open in the wizard</b> (above) takes it through audio → render → title → thumbnails → description → upload.</p>
               : <p className="p-3 text-[11px] text-slate-500">The title and description appear here once the short is rendered.</p>}
           </div>
         </aside>
@@ -581,5 +685,19 @@ function RangeSubs({ tr, start, end, time, title, onSeek }: {
         {!rows.length && <p className="text-slate-500">No speech in this range.</p>}
       </div>
     </div>
+  );
+}
+
+/** The card's mark for shorts of this video already on YouTube and Instagram, with the count when more than one. */
+function Posted({ v }: { v: VideoItem }) {
+  const yt = (v.plans || []).filter(p => p.report?.publish?.videoId).length;
+  const ig = (v.plans || []).filter(p => p.report?.instagram?.permalink).length;
+  if (!yt && !ig) return null;
+  return (
+    <span className="absolute top-1 right-1 flex items-center gap-1 px-1 py-0.5 rounded bg-black/70 text-[9px] text-slate-100 tabular-nums"
+      title={`${yt} on YouTube · ${ig} on Instagram`}>
+      {yt > 0 && <><YouTubeLogo />{yt > 1 && yt}</>}
+      {ig > 0 && <><InstagramLogo />{ig > 1 && ig}</>}
+    </span>
   );
 }

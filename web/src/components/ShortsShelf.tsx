@@ -43,7 +43,7 @@ function seriesBlocks(items: ShelfItem[]) {
   return out;
 }
 
-function YouTubeLogo() {
+export function YouTubeLogo() {
   return (
     <svg viewBox="0 0 28 20" className="h-4 w-auto" aria-label="YouTube">
       <rect width="28" height="20" rx="5" fill="#FF0000" />
@@ -52,7 +52,7 @@ function YouTubeLogo() {
   );
 }
 
-function InstagramLogo() {
+export function InstagramLogo() {
   return (
     <svg viewBox="0 0 24 24" className="h-4 w-4" aria-label="Instagram">
       <defs><linearGradient id="ig-g" x1="0" y1="1" x2="1" y2="0"><stop offset="0" stopColor="#FEDA75" /><stop offset="0.4" stopColor="#FA7E1E" /><stop offset="0.7" stopColor="#D62976" /><stop offset="1" stopColor="#4F5BD5" /></linearGradient></defs>
@@ -207,7 +207,7 @@ export function ShortsShelf({ videos, current, onPlay, onOpen }: {
         <div className="px-1.5 pb-1.5 flex gap-x-2">
           {working && <button onClick={() => queueAct(i, 'abort')} className="text-[10px] text-rose-300 hover:text-rose-200" title="Stop this short now; Retry makes it again">■ abort</button>}
           {q?.state === 'failed' && <button onClick={() => queueAct(i, 'retry')} className="text-[10px] text-sky-300 hover:text-sky-200">retry</button>}
-          {draft && onOpen && <button onClick={() => onOpen(i)} className="px-2 py-0.5 rounded text-[10px] font-bold border border-amber-500 text-amber-100 hover:bg-amber-500/15" title="Title, thumbnails, audio, description, then the render — the only way a draft is rendered">Open in the wizard</button>}
+          {draft && onOpen && <button onClick={() => onOpen(i)} className="px-2 py-0.5 rounded text-[10px] font-bold border border-amber-500 text-amber-100 hover:bg-amber-500/15" title="Audio, the render, then title, thumbnails, description and upload — the only way a draft is rendered">Open in the wizard</button>}
           {i.render && !q && <>
             <YouTubeButton videoId={i.video.id} planId={i.plan.id} />
             <button onClick={() => void attempt(api('/api/reveal', { method: 'POST', json: { path: i.render!.saved || i.render!.url } }), 'Show in folder')}

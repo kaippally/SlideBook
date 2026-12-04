@@ -26,7 +26,8 @@ ELEVEN_MALAYALAM = ('eleven_v4', 'eleven_v4_turbo', 'eleven_v3')
 # How the narrator delivers the script. ElevenLabs v3/v4 take an audio tag at the head of the text and ACT it instead of
 # reading it (Gemini read such cues aloud, BUG-1986, so Gemini never gets one). The tag is stripped from the alignment
 # before the words are timed. 'sarcastic' is Nishad's default (2026-11-30: "I am really not this decent or polite").
-TONES = {'plain': '', 'sarcastic': '[sarcastic]', 'mocking': '[mocking]', 'deadpan': '[deadpan]', 'angry': '[angry]', 'angry sarcastic': '[angry] [sarcastic]'}
+TONES = {'plain': '', 'sarcastic': '[sarcastic]', 'mocking': '[mocking]', 'deadpan': '[deadpan]', 'angry': '[angry]', 'angry sarcastic': '[angry] [sarcastic]',
+         'sultry': '[warmly] [seductive]'}   # the teaser's closing line: style 4 of six tried (Nishad, 2026-12-04)
 ELEVEN_TAGS = ('eleven_v4', 'eleven_v4_turbo', 'eleven_v3', 'eleven_v3_conversational')
 VOICES = ['Charon', 'Kore', 'Orus', 'Fenrir', 'Puck', 'Zephyr', 'Aoede', 'Leda', 'Iapetus', 'Algenib', 'Schedar', 'Gacrux',
           'Alnilam', 'Sadaltager', 'Rasalgethi', 'Enceladus', 'Umbriel', 'Despina', 'Achird', 'Sulafat']
@@ -301,6 +302,7 @@ PRONOUNCE_ML = {
     '@kaippscafe': 'കൈപ്പ്സ് കഫെ', '@kaippscafe!!': 'കൈപ്പ്സ് കഫെ!', '@kaippscafe!': 'കൈപ്പ്സ് കഫെ!',
     'kaippscafe': 'കൈപ്പ്സ് കഫെ', 'kaipps cafe': 'കൈപ്പ്സ് കഫെ', 'kaipps café': 'കൈപ്പ്സ് കഫെ', "kaipps cafe's": 'കൈപ്പ്സ് കഫെയുടെ',
     'kaipps': 'കൈപ്പ്സ്', 'kaippally': 'കൈപ്പള്ളി',
+    'unesco': 'യുനെസ്കോ', 'യുണേസ്കോ': 'യുനെസ്കോ', 'യുണെസ്കോ': 'യുനെസ്കോ',   # Nishad, 2026-12-04
 }
 _PRON_ML_RE = re.compile('|'.join(rf'(?<![\wഀ-ൿ]){re.escape(k)}(?![\wഀ-ൿ])'
                                   for k in sorted(PRONOUNCE_ML, key=len, reverse=True)), re.I)
@@ -518,20 +520,23 @@ def _paced(raw, f, pace):
         raw.replace(f)
 
 
-def speak(text, voice='Charon', pace='normal', style='', tone=''):
+def speak(text, voice='Charon', pace='normal', style='', tone='', via=None, take=0):
     """→ {url, dur, words}: the voice-over of `text`, made once and kept under media/voice. `style` goes in front as
     one bracketed line; it is not part of the words timed for captions. Nothing passes one now (BUG-1986). `tone` is
-    a TONES key: an audio tag for ElevenLabs v3/v4 only; Gemini and the v2 models ignore it."""
+    a TONES key: an audio tag for ElevenLabs v3/v4 only; Gemini and the v2 models ignore it. `via='gemini'` reads it
+    with Gemini whatever the provider (a point's title, 2026-12-03)."""
     text = ' '.join(text.split())
     if not text:
         raise TTSError('There is nothing to read.')
-    if provider() == 'elevenlabs':
+    if via != 'gemini' and provider() == 'elevenlabs':
         return _speak_eleven(text, voice, pace, tone)
     voice = voice if voice in VOICES else VOICES[0]
     pace = pace if pace in PACES else 'normal'
     VOICE_DIR.mkdir(parents=True, exist_ok=True)
     said = f'[{style}]\n{text}' if style else text
-    f = VOICE_DIR / f'{_key(said, voice, pace)}.wav'
+    # `take`: another reading of the same words (a title voiced wrong, BUG-2143), under its own name so nothing cached
+    # from the old take (the joined file, the card) is reused.
+    f = VOICE_DIR / f'{_key(said + (f"#take{take}" if take else ""), voice, pace)}.wav'
     if not f.exists():
         from google.genai import types
         client = analysis.gemini_client()
@@ -554,6 +559,27 @@ def speak(text, voice='Charon', pace='normal', style='', tone=''):
             raise TTSError(f'Gemini TTS failed: {err[:200]}')
     dur = _duration(f)
     return {'url': f'/media/voice/{f.name}', 'dur': round(dur, 3), 'words': word_times(text, f, dur), 'voice': voice, 'pace': pace}
+
+
+def join(parts, gap=0.35):
+    """Several voice-overs as ONE mp3, `gap` seconds apart, their timed words moved onto the joined clock (a point's
+    title in one voice, its body in another). → {url, dur, words}."""
+    files = [MEDIA / p['url'][len('/media/'):] for p in parts]
+    f = VOICE_DIR / f'j{hashlib.sha1(("|".join(x.name for x in files) + f"|{gap}").encode()).hexdigest()[:20]}.mp3'
+    if not f.exists():
+        n = len(files)
+        chain = ''.join(f'[{i}:a]aresample=44100,aformat=sample_fmts=fltp:channel_layouts=mono{",apad=pad_dur=" + str(gap) if i < n - 1 else ""}[a{i}];' for i in range(n))
+        args = [tool('ffmpeg'), '-y', '-v', 'error']
+        for x in files:
+            args += ['-i', str(x)]
+        args += ['-filter_complex', chain + ''.join(f'[a{i}]' for i in range(n)) + f'concat=n={n}:v=0:a=1[o]', '-map', '[o]',
+                 '-c:a', 'libmp3lame', '-b:a', '128k', str(f)]
+        paths_run(args, check=True, capture_output=True, creationflags=NO_WINDOW)
+    words, at = [], 0.0
+    for p, x in zip(parts, files):
+        words += [{**w, 's': round(w['s'] + at, 3), 'e': round(w['e'] + at, 3)} for w in p.get('words') or []]
+        at += _duration(x) + gap
+    return {'url': f'/media/voice/{f.name}', 'dur': round(_duration(f), 3), 'words': words}
 
 
 def _log_eleven(model, ctx, t0, chars=0, error=''):

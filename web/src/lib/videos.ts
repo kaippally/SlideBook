@@ -9,6 +9,8 @@ export function useVideos(): VideoItem[] {
   useEffect(() => {
     api<VideoItem[]>('/api/videos').then(setList).catch(() => {});
     return subscribe(msg => {
+      // A finished job may have scored a video's virality: the library shows it.
+      if (msg.type === 'job' && msg.job?.status === 'done') api<VideoItem[]>('/api/videos').then(setList).catch(() => {});
       if (msg.type === 'video') {
         setList(prev => {
           const i = prev.findIndex(v => v.id === msg.video.id);

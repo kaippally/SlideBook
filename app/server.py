@@ -1189,7 +1189,7 @@ async def plan_thumb_generate(req, rs):
     b = await req.json()
     return ok(await asyncio.to_thread(rs.generate_set, int(req.match_info['id']), int(req.match_info['pid']),
                                       b.get('name'), b.get('photo'), b.get('text'), b.get('prompt'), b.get('host', True) is not False,
-                                      b.get('character') or ''))
+                                      b.get('character') or '', b.get('subtitle') or '', b.get('textStyle'), b.get('photos') or []))
 
 
 @routes.get('/api/thumb-host')
@@ -1284,10 +1284,80 @@ async def plan_scene_edit(req, rs):
                                       body.get('kind'), body.get('query')))
 
 
+@routes.put('/api/videos/{id}/plans/{pid}/blur')
+@_rs_bad
+async def plan_blur(req, rs):
+    b = await req.json()
+    return ok(await asyncio.to_thread(rs.set_blur, int(req.match_info['id']), int(req.match_info['pid']), bool(b.get('on'))))
+
+
+@routes.get('/api/videos/{id}/plans/{pid}/render-log')
+async def plan_render_log(req):
+    v = video_or_404(req)
+    pid = int(req.match_info['pid'])
+    plan = next((p for p in v['plans'] if p['id'] == pid), None) or {}
+    r = plan.get('report') or {}
+    after = int(req.query['after']) if req.query.get('after', '').isdigit() else 0
+    return ok(db.draft_log(v['id'], pid, r.get('runId'), r.get('itemId'), after))
+
+
+@routes.get('/api/videos/{id}/plans/{pid}/lessons')
+async def plan_lessons(req):
+    import lessons
+    return ok(lessons.state(int(req.match_info['id']), int(req.match_info['pid'])))
+
+
+@routes.post('/api/videos/{id}/plans/{pid}/lessons/distil')
+async def plan_lessons_distil(req):
+    import lessons
+    try:
+        return ok(await asyncio.to_thread(lessons.distil, int(req.match_info['id']), int(req.match_info['pid'])))
+    except ValueError as e:
+        return bad(str(e))
+
+
+@routes.put('/api/videos/{id}/plans/{pid}/good')
+@_rs_bad
+async def plan_good(req, rs):
+    b = await req.json()
+    return ok(await asyncio.to_thread(rs.mark_good, int(req.match_info['id']), int(req.match_info['pid']), str(b.get('itemId') or ''), bool(b.get('good'))))
+
+
+@routes.put('/api/lessons/proposals/{pid}')
+async def lessons_decide(req):
+    import lessons
+    b = await req.json()
+    try:
+        lessons.decide(req.match_info['pid'], bool(b.get('accept')), b.get('rule'))
+    except ValueError as e:
+        return bad(str(e))
+    return ok(lessons.state())
+
+
+@routes.delete('/api/lessons/guidance/{n}')
+async def lessons_drop(req):
+    import lessons
+    lessons.drop_rule(int(req.match_info['n']))
+    return ok(lessons.state())
+
+
+@routes.get('/api/videos/{id}/plans/{pid}/audio/scenes/log')
+@_rs_bad
+async def plan_scenes_log(req, rs):
+    return ok(rs.scenes_log(int(req.match_info['id']), int(req.match_info['pid'])))
+
+
 @routes.post('/api/videos/{id}/plans/{pid}/audio/scenes/find')
 @_rs_bad
 async def plan_scenes_find(req, rs):
     return ok(await asyncio.to_thread(rs.scenes_find, int(req.match_info['id']), int(req.match_info['pid'])))
+
+
+@routes.post('/api/videos/{id}/plans/{pid}/audio/pictures/paste')
+@_rs_bad
+async def plan_pictures_paste(req, rs):
+    body = await req.json()
+    return ok(await asyncio.to_thread(rs.picture_paste, int(req.match_info['id']), int(req.match_info['pid']), str(body.get('itemId') or ''), body.get('image')))
 
 
 @routes.post('/api/videos/{id}/plans/{pid}/audio/pictures')
@@ -1295,7 +1365,7 @@ async def plan_scenes_find(req, rs):
 async def plan_pictures_pick(req, rs):
     body = await req.json()
     return ok(await asyncio.to_thread(rs.picture_pick, int(req.match_info['id']), int(req.match_info['pid']), str(body.get('itemId') or ''),
-                                      body.get('url'), body.get('title'), body.get('mention')))
+                                      body.get('url'), body.get('title'), body.get('mention'), body.get('credit')))
 
 
 @routes.delete('/api/videos/{id}/plans/{pid}/audio/pictures')
@@ -1318,6 +1388,35 @@ async def plan_audio_script(req, rs):
 async def plan_audio_sample(req, rs):
     body = await req.json()
     return ok(await asyncio.to_thread(rs.sample_voice, int(req.match_info['id']), int(req.match_info['pid']), str(body.get('itemId') or '')))
+
+
+# Each point reviewed in the Mini App after Debunk: OK, or Redo with a note (BUG-2131).
+@routes.get('/api/videos/{id}/plans/{pid}/review')
+@_rs_bad
+async def plan_review(req, rs):
+    return ok(await asyncio.to_thread(rs.review_state, int(req.match_info['id']), int(req.match_info['pid'])))
+
+
+@routes.put('/api/videos/{id}/plans/{pid}/review')
+@_rs_bad
+async def plan_review_ok(req, rs):
+    body = await req.json()
+    return ok(await asyncio.to_thread(rs.review_ok, int(req.match_info['id']), int(req.match_info['pid']), str(body.get('itemId') or ''), body.get('ok') is not False))
+
+
+@routes.post('/api/videos/{id}/plans/{pid}/review/redo')
+@_rs_bad
+async def plan_review_redo(req, rs):
+    body = await req.json()
+    return ok(await asyncio.to_thread(rs.review_redo, int(req.match_info['id']), int(req.match_info['pid']), str(body.get('itemId') or ''), body.get('note')))
+
+
+# Titles voiced again (BUG-2143): `ids` the points, none = every point.
+@routes.post('/api/videos/{id}/plans/{pid}/audio/titles')
+@_rs_bad
+async def plan_audio_titles(req, rs):
+    body = await req.json()
+    return ok(await asyncio.to_thread(rs.redo_titles, int(req.match_info['id']), int(req.match_info['pid']), [str(x) for x in body.get('ids') or []]))
 
 
 # One point rendered alone at 540x960 to look at before the real render (BUG-2121).
@@ -1368,6 +1467,21 @@ routes.put('/api/videos/{id}/plans/{pid}/takes/keep')(_take(lambda t, v, p, b: t
 routes.put('/api/videos/{id}/plans/{pid}/takes/use')(_take(lambda t, v, p, b: t.set_use(v, p, str(b.get('itemId') or ''), bool(b.get('use')))))
 routes.post('/api/videos/{id}/plans/{pid}/takes/approve')(_take(lambda t, v, p, b: t.approve(v, p, str(b.get('itemId') or ''))))
 routes.delete('/api/videos/{id}/plans/{pid}/takes')(_take(lambda t, v, p, b: t.remove(v, p, str(b.get('itemId') or ''))))
+
+
+@routes.get('/api/videos/{id}/plans/{pid}/thumb-sets')
+@_rs_bad
+async def plan_thumb_sets(req, rs):
+    return ok(await asyncio.to_thread(rs.thumb_sets, int(req.match_info['id']), int(req.match_info['pid'])))
+
+
+@routes.post('/api/videos/{id}/plans/{pid}/thumb-pick')
+@_rs_bad
+async def plan_thumb_pick(req, rs):
+    b = await req.json()
+    out = await asyncio.to_thread(rs.thumb_pick, int(req.match_info['id']), int(req.match_info['pid']), b.get('vertical') or '', b.get('landscape') or '')
+    await videos.publish(int(req.match_info['id']))
+    return ok(out)
 
 
 @routes.post('/api/videos/{id}/plans/{pid}/thumb-use')
@@ -2519,7 +2633,17 @@ async def prompter_open(req):
     edge, why = await asyncio.to_thread(_genuine_browser)
     if not edge:
         return bad(why)
-    global _prompter_opened
+    global _prompter_opened, _prompter_want
+    # ONE teleprompter window (BUG-2132): while one is open (its heartbeat is fresh) it is reused — told to switch to
+    # this point unless it is recording — and no second window is started, whichever page asked.
+    al = _prompter_alive
+    if time.time() - al.get('at', 0) < 5:
+        if al.get('base') == (b.get('base') or '') and al.get('item') == (b.get('item') or ''):
+            return ok({'already': True})
+        if al.get('recording'):
+            return bad(f'The teleprompter is recording point {al.get("n") or "?"} — stop that take first.')
+        _prompter_want = {'base': b.get('base') or '', 'item': b.get('item') or '', 'n': str(b.get('n') or '')}
+        return ok({'already': True, 'switched': True})
     if time.time() - _prompter_opened < 8:   # a window that keeps reopening itself must not become a loop
         return bad('The teleprompter is already opening.')
     _prompter_opened = time.time()
@@ -2530,6 +2654,23 @@ async def prompter_open(req):
         args += [f'--window-position={int(g.get("x", 0))},{int(g.get("y", 0))}', f'--window-size={int(g["w"])},{int(g["h"])}']
     subprocess.Popen(args, creationflags=0x20 | getattr(subprocess, 'DETACHED_PROCESS', 0))
     return ok()
+
+
+_prompter_alive, _prompter_want = {}, None
+
+
+@routes.put('/api/prompter/alive')
+async def prompter_alive(req):
+    """The open teleprompter's heartbeat (every 2 s): which point it shows and whether it records; the answer carries the
+    point another page asked for, which it then switches to."""
+    global _prompter_alive, _prompter_want
+    b = await req.json()
+    _prompter_alive = {'at': time.time(), 'base': str(b.get('base') or ''), 'item': str(b.get('item') or ''),
+                       'n': str(b.get('n') or ''), 'recording': bool(b.get('recording'))}
+    want = _prompter_want
+    if want and (want['base'], want['item']) == (_prompter_alive['base'], _prompter_alive['item']):
+        want = _prompter_want = None
+    return ok({'want': want})
 
 
 @routes.put('/api/prompter/geom')

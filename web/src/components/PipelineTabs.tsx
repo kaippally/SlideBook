@@ -338,7 +338,7 @@ export function DebunkTab({ p, onOpenDraft, onPreview }: { p: Pipeline; onOpenDr
               <select value={episodes} onChange={e => setEpisodes(Number(e.target.value))} className="bg-[#0d1117] border border-slate-700 rounded px-1 py-0.5">
                 <option value={1}>one video</option>{[2, 3, 4].map(n => <option key={n} value={n}>a series of {n}</option>)}
               </select>
-              <span className="text-[10px] text-slate-500">Each video runs at least ten minutes; a series shares one title and one thumbnail design.</span>
+              <span className="text-[10px] text-slate-500">A video runs as long as its content, 6–15 minutes; a series shares one title and one thumbnail design.</span>
             </div>
           </div>
         )}

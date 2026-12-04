@@ -233,3 +233,78 @@ file in `media/previews`. Preview modules go to `media/modules/preview`, so the 
 the clip cuts and Demucs output are shared with the real render. State: `report.previews[itemId]` =
 `{state: working|done|error, step, url, at, dur, error}`; a preview cut off by a restart reads as an error.
 Routes: `GET/POST /api/videos/{id}/plans/{pid}/previews`.
+
+## 10. Review after Debunk (BUG-2131)
+
+### 10.1 What Debunk does now
+
+The Debunk job (`core._debunk_job`) does not stop at the draft. A `visuals` stage then runs
+`report_shorts.prepare_review(vid, pid)` on each draft. That function is the voice stage (§5.1) run early: studies, scene
+plan, every voice, every visual and the point pictures. The render reuses all of it through its usual cache keys, so
+nothing is made twice. Each point is then marked `pending`, and SlideBook relays `slidebook-review`. The bot answers with
+a 🔎 *Review the points* button that opens the Mini App at `?rv=<videoId>.<planId>`, sent to the owner's chat when the
+Debunk came from the web.
+
+### 10.2 The review
+
+`report.review[itemId]` = `{state: pending|ok|redoing|failed, note, reply, voice, error, at}`.
+
+Routes:
+- `GET /api/videos/{id}/plans/{pid}/review` returns the Audio step's points plus each point's review, and `unreviewed`.
+- `PUT …/review {itemId, ok}` marks a point OK, or takes the OK back.
+- `POST …/review/redo {itemId, note}` starts a correction in a background thread:
+  1. One `shorts._ask` call with `REDO_RULES` returns a new heading and body and/or a scene kind and query, plus a
+     one-line reply.
+  2. A new text goes through `set_point_script`, so it counts as edited by hand, and the scene plan is updated.
+  3. A visual change goes through `scene_edit`.
+  4. The point is voiced again (`sample_voice`, the same file the render reuses) and goes back to `pending`.
+
+### 10.3 The render only warns
+
+Review never blocks a render. `wizard_state` carries `unreviewed`. The web wizard (`confirmRebuild`) and the Mini App
+wizard ask once, "N points not reviewed. Render anyway?". A draft made before the review existed has no `review` and
+is never warned about.
+
+### 10.4 The phone's files
+
+The Mini App loads the voices, pictures and clip previews through StudioMate's `/t/sbm/` proxy (`miniAppReports.ts`,
+`FRAME`). The proxy passes byte ranges through, because the phone's audio and video players play nothing without them.
+
+## 11. Beats: everything showable gets a visual (BUG-2136)
+
+### 11.1 The rule
+
+The narration should almost never be blank (Nishad, 2026-12-04). Beyond each point's one main scene (§5.1), every real,
+showable thing a point names is a **beat** with its own visual, shown at the word it is first said.
+
+### 11.2 Planning the beats
+
+`scenes.plan_beats` makes one focused Gemini call per point, six at a time, with the video's headings as context. An
+earlier single call over all points named one thing per point and padded the rest with stock scenes. The beats are kept on
+the scene as `beats` (with `bv` = `BEAT_V`) and planned again only when the point's text changes. `PLAN_V` is 3.
+
+| Kind | What it is | What is shown |
+|---|---|---|
+| `document` | a law, Act, constitution article, court ruling, government order, official report | a page screenshot |
+| `news` | a dated real event | a news-report screenshot |
+| `picture` | a named real person, place, building, institution, organism or object | a picture (`find_picture`) |
+| `study` | a named study or survey | the paper cut |
+| `chart` | a statistic | the animated chart |
+
+### 11.3 Page screenshots
+
+`scenes.page_shot(url, quote, name)`:
+1. Gemini with Google Search (`_shot`) gives the page address and one sentence copied from the page. For Indian law it
+   prefers indiacode.nic.in, legislative.gov.in and constitutionofindia.net.
+2. Playwright's headless Chromium (installed in SlideBook's `.venv`) opens the page and dismisses the cookie banner.
+3. The paragraph holding the sentence is highlighted in the channel gold and scrolled to the middle.
+4. The page is saved as a 1080x1060 JPEG in `media/pics` (`doc-…` or `news-…`). The shot is wider than tall, so the
+   render shows it whole, never cropped.
+
+The browser is closed in a `finally`. `resolve_all` finds beats four at a time.
+
+### 11.4 Placement
+
+`scenes.attach` places beats after the hand-picked pictures and the main scene, which keep their places. A beat is
+dropped when it would overlap another visual or start within `MIN_GAP` (4 s) of one. A page holds for `PAGE_S` (5 s).
+The Audio step and the Mini App review show each point's beats under its main scene.

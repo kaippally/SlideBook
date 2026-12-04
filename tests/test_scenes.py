@@ -42,5 +42,19 @@ class AutoTone(unittest.TestCase):
         self.assertNotEqual(scenes.auto_tone('2.2', 3, prev=t), t)
 
 
+class Reach(unittest.TestCase):
+    def test_bounds_and_order(self):
+        import virality
+        self.assertEqual(virality.reach({'views': 0, 'comments': 0, 'days': 10}), 0)
+        self.assertEqual(virality.reach({'views': 5_000_000, 'comments': 50_000, 'days': 1}), 100)
+        small = virality.reach({'views': 11_629, 'comments': 19, 'days': 30})
+        big = virality.reach({'views': 900_000, 'comments': 4_000, 'days': 30})
+        self.assertTrue(0 < small < big < 100)
+
+    def test_unknown_age_is_a_month(self):
+        import virality
+        self.assertEqual(virality.reach({'views': 30_000, 'comments': 100}), virality.reach({'views': 30_000, 'comments': 100, 'days': 30}))
+
+
 if __name__ == '__main__':
     unittest.main()

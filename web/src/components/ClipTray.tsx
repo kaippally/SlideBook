@@ -104,7 +104,7 @@ export function ClipTray({ runId, order, onOrder, onRender }: {
       </div>
       <input ref={file} type="file" accept="video/*" className="hidden" onChange={e => { const f = e.target.files?.[0]; e.target.value = ''; if (f) void upload(f); }} />
       <div className="w-[150px] shrink-0 border-l border-slate-800 p-2 flex flex-col gap-1.5 justify-center">
-        <span className="text-[10px] text-center text-slate-500" title="Each part is rendered as its own chunk, then all are joined. Every video runs at least ten minutes; the teaser for Instagram and YouTube Shorts is cut from it.">
+        <span className="text-[10px] text-center text-slate-500" title="Each part is rendered as its own chunk, then all are joined. A video runs as long as its content (6–15 minutes, less is a Short); the teaser for Instagram and YouTube Shorts is cut from it.">
           {points} point{points === 1 ? '' : 's'}{order.length > points ? ` + ${order.length - points} video${order.length - points === 1 ? '' : 's'}` : ''} · drag to reorder</span>
         <button disabled={!points} onClick={() => onRender('Malayalam')} className="px-2 py-1.5 rounded border border-fuchsia-500 text-[12px] font-semibold text-fuchsia-100 hover:bg-fuchsia-500/15 disabled:opacity-30">Draft ML</button>
         <button disabled={!points} onClick={() => onRender('English')} className="px-2 py-1.5 rounded border border-sky-500 text-[12px] font-semibold text-sky-100 hover:bg-sky-500/15 disabled:opacity-30">Draft EN</button>

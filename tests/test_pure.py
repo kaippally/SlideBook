@@ -125,6 +125,9 @@ class ChannelPlug(unittest.TestCase):
         self.assertIn('കൈപ്പ്സ് കഫെ', said.split('.')[1])
         self.assertEqual(shown[:2], ['Kaipps', 'Cafe'])
         self.assertEqual(counts[:2], [1, 1])
+        said, shown, _ = tts.malayalam_spoken('UNESCO-യുടെ പട്ടികയിൽ.')
+        self.assertTrue(said.startswith('യുനെസ്കോ'), said)
+        self.assertEqual(shown[0], 'UNESCO-യുടെ')
 
 
 class ToneTag(unittest.TestCase):
@@ -227,7 +230,20 @@ class TakeEdit(unittest.TestCase):
         self.assertEqual(clips[0]['w1'], 2)
         self.assertEqual(clips[8]['w0'], 2)
         self.assertEqual(clips[6]['reason'], 'last of 2 attempts')
-        self.assertEqual([w for _, _, w in takes.edit_words(takes.segments(clips, 40.0)[:1])], ['ഇതിന്റെ', 'വേര്'])   # script spelling
+        self.assertEqual([w for _, _, w in takes.edit_words(takes.segments(clips, 40.0)[:1])], ['ഇതിന്റെ', 'പേര്'])   # as heard, never the script
+        self.assertFalse(takes.verdict(clips, self.SCRIPT, ai)['retake'])
+
+    def test_improvised_clip_stays_unless_restarted(self):
+        import takes
+        rows = [('ഇതിന്റെ വേര് Bhagavad Gita 17 തരംതിരിവാണ്', [1], 'script'),
+                ('ഇത് നമ്മൾ എണ്ണി പറയുന്നു', [], 'script'),            # said and not in the script: stays
+                ('കണ്ടിട്ട് അഭിപ്രായം', [], 'script'),                  # restarted by the next clip: goes
+                ('കണ്ടിട്ട് അഭിപ്രായം അറിയിക്കൂ', [], 'script'),
+                ('ആ', [], 'filler')]
+        spans = [(k * 3.0, k * 3.0 + 2.0) for k in range(len(rows))]
+        j = {'clips': [{'clip': k + 1, 'text': t, 'sentences': s, 'kind': kind} for k, (t, s, kind) in enumerate(rows)]}
+        clips, ai = takes.parse_review(j, spans, self.SCRIPT)
+        self.assertEqual([c['id'] for c in clips if c['keep']], [1, 2, 4])
         self.assertFalse(takes.verdict(clips, self.SCRIPT, ai)['retake'])
 
     def test_shared_case_ending_is_not_a_repeat(self):
@@ -238,13 +254,13 @@ class TakeEdit(unittest.TestCase):
         self.assertTrue(clips[0]['keep'])
         self.assertIsNone(clips[0].get('w0'))
 
-    def test_verdict_names_what_the_edit_cannot_hide(self):
+    def test_verdict_never_judges_against_the_script(self):
+        # Nishad decides what to say (2026-12-04, BUG-2132): lines left unsaid are never a retake or a warning.
         import takes
-        j = {'clips': [{'clip': 1, 'text': 'ഒരു ഭക്ഷണം satvik ആണോ എന്ന് പറയാൻ', 'sentences': [3], 'kind': 'script'}]}
+        j = {'clips': [{'clip': 1, 'text': 'ഒരു ഭക്ഷണം satvik ആണോ എന്ന് പറയാൻ', 'sentences': [3], 'kind': 'script'}], 'notes': 'ok'}
         clips, ai = takes.parse_review(j, [(0.0, 2.0)], self.SCRIPT)
         v = takes.verdict(clips, self.SCRIPT, ai)
-        self.assertEqual(v['missing'], [1, 2])
-        self.assertTrue(v['lines'][0].startswith('not read in full: '))
+        self.assertEqual((v['retake'], v['missing'], v['lines'], v['notes']), (False, [], [], 'ok'))
         self.assertEqual([(a, b) for a, b, _ in takes.segments(clips, 3.0)], [(0.0, 2.18)])   # padded inside the take
 
 

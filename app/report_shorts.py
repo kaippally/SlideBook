@@ -20,13 +20,15 @@ import core
 import db
 import facetrack
 import privacy
+import reasoning
+import lessons
 import report_html
 import scenes
 import shorts
 import tts
 import videos
 import paths
-from paths import DATA, LOGO_PNG, MEDIA, REPORTS_REPO, SHORT_ASSETS, STUDIOMATE, tool, run as paths_run
+from paths import DATA, LOGO_PNG, MEDIA, REPORTS_REPO, SHORT_ASSETS, STUDIOMATE, tool, venc, run as paths_run
 
 log = logging.getLogger('slidebook.reportshorts')
 NO_WINDOW = videos.NO_WINDOW
@@ -41,7 +43,7 @@ SM_OUTROS = STUDIOMATE / 'data' / 'uploads' / 'outros'
 shorts.LABELS.update({'voice': 'Making the voice-over', 'subtitles': 'Transcribing the clip', 'framing': 'Finding the speaker', 'reportrender': 'Rendering the report short'})
 
 DEFAULTS = {'outro': 'violet', 'music': 'evening', 'musicGain': -20, 'duck': True, 'musicUnderOutro': False,
-            'voice': 'Charon', 'voiceMl': '', 'pace': 'normal', 'tone': 'mocking', 'padBefore': 2.0, 'padAfter': 2.0,
+            'voice': 'Charon', 'voiceMl': '', 'titleVoice': 'Charon', 'pace': 'normal', 'tone': 'mocking', 'padBefore': 2.0, 'padAfter': 2.0,
             'subSize': 62, 'subY': 0.75, 'highlight': '#FFD21F', 'badgeSize': 40, 'scoreDing': 'ding.mp3', 'scoreDingDb': 0.0, 'cardHead': 70, 'cardBody': 56, 'track': True, 'fullRes': True, 'watermark': True,
             'stripMusic': True}
 
@@ -217,8 +219,9 @@ def _key(run, iid, lang):
 def _translate(sc, lang):
     raw = shorts._ask(f'Translate this fact-check card into {lang} for a narrator to read aloud on a YouTube Short for a Kerala '
                       'audience. Natural spoken language in the speakers\' own usage; keep names, numbers and the verdict exact; '
-                      'keep every sneer, put-down and rhetorical jab of the original at full strength — the narrator holds the claim in open contempt and says so; '
+                      'keep the sarcasm, irony and rhetorical jabs of the original — critical and dry, never angry or abusive, no words of contempt or rage; '
                       'English names and technical terms stay in English, written in English letters, never respelled in Malayalam script and never followed by their meaning in brackets. No timestamps. '
+                      f'{reasoning.HOST_VOICE}{lessons.guidance_text()}\n\n'
                       f'Respond ONLY with JSON {{"heading":"...","body":"..."}}.\n\nHeading: {sc["heading"]}\n\nBody: {sc["body"]}', 0.3)
     h, b = ' '.join(str(raw.get('heading') or '').split()), ' '.join(str(raw.get('body') or '').split())
     if not b:
@@ -235,24 +238,61 @@ def script(run_id, iid, lang=None, make=False):
     lang = _lang(run, lang)
     have = _scripts(run_id).get(_key(run, iid, lang))
     if have and (have.get('edited') or not have.get('src') or have['src'] == _src_hash(it)):
-        return {**have, 'lang': lang}
+        return _bare({**have, 'lang': lang})
     base = {'heading': _clean(it.get('headline')), 'body': _clean(it.get('text')), 'edited': False}
     if lang == native(run):
-        return {**base, 'lang': lang}
+        return _bare({**base, 'lang': lang})
     if not make:
         return {'heading': '', 'body': '', 'edited': False, 'lang': lang, 'untranslated': True}
     sc = {**_translate(base, lang), 'edited': False}
     _save(run_id, run, iid, lang, sc)
-    return {**sc, 'lang': lang}
+    return _bare({**sc, 'lang': lang})
+
+
+_LIST_NO = re.compile(r'^\s*(?:#\s*)?\d{1,2}\s*[.):\-–]\s+')
+
+
+def _bare(sc):
+    """A title never starts with a list number: the report's summary section numbers its points ("1.", "5."), and the
+    voice read them out and the card showed them (Nishad, 2026-12-04: "remove the serial numbers")."""
+    return {**sc, 'heading': _LIST_NO.sub('', sc.get('heading') or '')}
+
+
+# Every Indian script but Malayalam (Devanagari … Kannada, U+0900–U+0CFF): Gemini sometimes writes a word of Malayalam
+# text in Tamil or another neighbour (P50, 2026-12-04: "இல்லாத" for ഇല്ലാത്ത).
+FOREIGN_SCRIPT = re.compile(r'\S*[ऀ-೿]\S*')
+
+
+def malayalam_only(*texts):
+    """The texts with every word written in another Indian script put into Malayalam script — one small Gemini call, and
+    only when such a word is there."""
+    words = sorted({w for t in texts for w in FOREIGN_SCRIPT.findall(t or '')})
+    if not words:
+        return list(texts)
+    try:
+        raw = shorts._ask('These words appear inside Malayalam sentences but were written in another Indian script by mistake. '
+                          'Give each one as the same word written in Malayalam script (translate it when it is not a word Malayalam '
+                          'shares). Respond ONLY with JSON {"words":{"<word as given>":"<Malayalam>"}}.\n\n' + '\n'.join(words), 0)
+        fix = {k: str(v) for k, v in (raw.get('words') or {}).items() if k in words and v and not FOREIGN_SCRIPT.search(str(v))}
+    except Exception as e:
+        log.warning('foreign-script repair failed: %s', e)
+        return list(texts)
+    out = []
+    for t in texts:
+        for k, v in fix.items():
+            t = (t or '').replace(k, v)
+        out.append(t)
+    return out
 
 
 def _save(run_id, run, iid, lang, sc):
     import usage
     if lang == 'Malayalam':
-        sc = {**sc, 'heading': usage.apply(sc.get('heading') or ''), 'body': usage.apply(sc.get('body') or '')}
+        h, b = malayalam_only(sc.get('heading') or '', sc.get('body') or '')
+        sc = {**sc, 'heading': usage.apply(h), 'body': usage.apply(b)}
     s = _scripts(run_id)
     # `src`: the report point's text this script was made from, so a later correction of the report shows as stale.
-    s[_key(run, iid, lang)] = {**{k: sc[k] for k in ('heading', 'body', 'edited', 'latin', 'fit') if k in sc},
+    s[_key(run, iid, lang)] = {**{k: sc[k] for k in ('heading', 'body', 'edited', 'latin', 'fit', 'host') if k in sc},
                                'src': sc.get('src') or _src_hash(report_item(run_id, iid)[2])}
     db.set_setting(f'rs:{run_id}', s)
 
@@ -296,23 +336,68 @@ def _latin_ask(sc):
         '{"heading":"...","body":"..."}.\n\nHeading: ' + sc['heading'] + '\n\nBody: ' + sc['body'], 0.0)
 
 
-# Every report short runs at least ten minutes (Nishad, 2026-12-02): the clips are what they are, so each point's
-# narration is written long enough to fill the rest — more explanation, never padding.
-MIN_VIDEO = 600.0
-# Planned 15% over: clips overlap the narration and the voice reads English terms fast (S52 9:27, S62 8:31 at the bare
-# floor). Malayalam measured 1.67–1.87 words/s.
-PLAN_VIDEO = MIN_VIDEO * 1.15
+HOST_RE = re.compile(r'Nishad|Kaippally|നിഷാദ്|കൈപ്പള്ളി', re.I)
+
+
+def first_person(texts, lang):
+    """The same texts with the host spoken of in the first person (reasoning.HOST_VOICE), nothing else changed; a text
+    that does not name him comes back as it is, and so does one whose rewrite failed or lost much of it."""
+    out = list(texts)
+    for i, t in enumerate(texts):
+        if not (t and HOST_RE.search(t)):
+            continue
+        try:
+            raw = shorts._ask(f'This is {lang} text from a fact-check report. {reasoning.HOST_VOICE}\nRewrite ONLY the words that name '
+                              'or refer to the host in the third person, with the verbs and endings that go with them; keep every other '
+                              'word, every number, every timestamp and every English word in English letters exactly as it is. '
+                              'Respond ONLY with JSON {"text":"..."}.\n\n' + t, 0.0)
+        except shorts.ShortError as e:
+            log.warning('first person skipped: %s', e)
+            continue
+        new = ' '.join(str(raw.get('text') or '').split()) if isinstance(raw, dict) else ''
+        if new and len(new) >= 0.7 * len(t):
+            out[i] = new
+    return out
+
+
+def _host_script(sc):
+    h, b = first_person([sc.get('heading') or '', sc.get('body') or ''], sc.get('lang') or 'English')
+    return {**sc, 'heading': h, 'body': b, 'host': 1}
+
+
+def first_person_report(run_id):
+    """A report written before HOST_VOICE, rewritten in place so the host speaks in the first person: the subtitle,
+    summary, conclusion and every point's headline and text (speaker labels stay). The point scripts made from it are
+    then stale and are made again on the next voice."""
+    run = db.get_run(int(run_id))
+    rep = json.loads(run['result'])
+    lang = native(run)
+    slots = [(rep, k) for k in ('title', 'subtitle', 'summary', 'conclusion') if isinstance(rep.get(k), str)]
+    for sec in rep.get('sections') or []:
+        slots += [(sec, k) for k in ('title', 'intro') if isinstance(sec.get(k), str)]
+        slots += [(it, k) for it in sec.get('items') or [] for k in ('headline', 'text') if isinstance(it.get(k), str)]
+    for (o, k), t in zip(slots, first_person([o[k] for o, k in slots], lang)):
+        o[k] = t
+    db.set_run_result(run["id"], rep)
+    return sum(1 for o, k in slots if HOST_RE.search(o[k]))
+
+
+# A video runs as long as its content (Nishad, 2026-12-04, replacing the ten-minute floor of 2026-12-02): a full video
+# is 6–15 minutes, and one without enough content is a Short. Narration is never lengthened to reach a length; MAX_VIDEO
+# only caps it. Malayalam measured 1.67–1.87 words/s.
+MIN_VIDEO, MAX_VIDEO = 360.0, 900.0
 WORDS_PER_SEC = {'English': 2.4, 'Malayalam': 1.8}
 MIN_POINT_WORDS, MAX_POINT_WORDS = 75, 1500
 
 
 def narration_words(p, lang):
-    """How many words each point's narration needs so the whole short reaches MIN_VIDEO."""
+    """The most words each point's narration may have so the whole video stays under MAX_VIDEO. A shorter narration is
+    never lengthened to it (2026-12-04)."""
     r = p['report']
     n = len(r.get('itemIds') or [r['itemId']])
     # The segments, not p['length']: a render overwrites that with the finished video's length.
     clips = sum(s['range'][1] - s['range'][0] for s in p.get('segments') or []) + sum(float(g.get('dur') or 0) for g in p.get('groups') or [] if g.get('insert'))
-    per = max(0.0, (PLAN_VIDEO - clips) / n - LEAD - TAIL)
+    per = max(0.0, (MAX_VIDEO - clips) / n - LEAD - TAIL)
     return max(MIN_POINT_WORDS, min(MAX_POINT_WORDS, -int(-per * WORDS_PER_SEC.get(lang, 2.4) // 1)))
 
 
@@ -324,7 +409,8 @@ def _point_context(run_id, iid):
     if t is None:
         return ''
     te = _secs(it.get('tEnd')) or t
-    near = [l for l in rec.get('lines') or [] if t - 180 <= float(l['t']) <= te + 180]
+    # ±45 s, not ±3 min: on a reel ±3 min was the whole video for every point, so every narration retold it (P50).
+    near = [l for l in rec.get('lines') or [] if t - 45 <= float(l['t']) <= te + 45]
     return '\n'.join(f'{analysis.ms_to_timecode(float(l["t"]) * 1000)} {l["text"]}' for l in near)[:12000]
 
 
@@ -362,10 +448,13 @@ def _fit_once(run_id, iid, body, language, words, others=()):
                 'places, countries, organisms, people, landmarks, objects, events. Never invent a quote, a number or a study, and '
                 'never pad by repeating yourself. Keep its verdict and its tone')
     ctx = _point_context(run_id, iid) if n <= words else ''
-    raw = shorts._ask(f"{task} — openly contemptuous and mocking of the claim and the peddler's conduct (keep the sharpest put-down and the cutting last line), never their body, family or caste; plain sentences for a narrator, no timestamps, no lists; English names and technical terms stay in English "
+    raw = shorts._ask(f"{task} — critical and sarcastic about the claim and the peddler's conduct, dry wit and irony with a cutting last line, never angry or abusive: no insults, no words of contempt or rage (never പുച്ഛം, അമർഷം, ദേഷ്യം, രോഷം), never their body, family or caste; plain sentences for a narrator, no timestamps, no lists; English names and technical terms stay in English "
                       f'letters, never respelled in Malayalam script and never followed by their meaning in brackets. The narrator talks about a video, '
                       f'never a record or a transcript: never say what was not found or unclear — if the video does not say it, say '
-                      f'"the video does not say" or leave it out. Respond ONLY with JSON {{"text":"..."}}.\n\n{body}'
+                      f'"the video does not say" or leave it out. This is ONE point inside one long video that runs point after point: '
+                      f'never greet or welcome the viewer, never name or introduce the channel or the video, never retell the whole video — '
+                      f'start straight on THIS point\'s claim (P50, 2026-12-04: every point opened "Kaipps Cafe-യിലേക്ക് എല്ലാവർക്കും സ്വാഗതം" '
+                      f'with the same summary). {reasoning.HOST_VOICE}{lessons.guidance_text()}{lessons.examples(language)} Respond ONLY with JSON {{"text":"..."}}.\n\n{body}'
                       + (f'\n\nTRANSCRIPT AROUND THE POINT (for facts only, never quoted as a transcript):\n{ctx}' if ctx else '')
                       # Each point was padded on its own, so every one restated the whole thesis with the same openings and
                       # insults (P36 S61, BUG-2115): the rest of the short is shown so this point says only its own thing.
@@ -382,9 +471,16 @@ def spoken(sc):
     return ' '.join(x for x in (h, sc['body'].strip()) if x)
 
 
-def narrate(text, lang, opts):
+def narrate(text, lang, opts, title=False):
     """→ {url, dur, words}: `text` read by the AI voice, one timed word per word of `text`. A Malayalam script is read
-    by `voiceMl` when one is set and the provider has it (Nishad's own Malayalam clone, 2026-11-30), else by `voice`."""
+    by `voiceMl` when one is set and the provider has it (Nishad's own Malayalam clone, 2026-11-30), else by `voice`.
+    `title`: a point's heading, read by the Gemini voice `titleVoice` whatever the engine, with no cue (Nishad,
+    2026-12-03: titles in the generic Charon, the body in his ElevenLabs voice; Gemini reads any tone cue aloud)."""
+    if title:
+        said, shown, counts = (tts.malayalam_spoken if lang == 'Malayalam' else tts.english_spoken)(text)
+        tv = next((v for v in tts.VOICES if v.lower() == str(opts.get('titleVoice') or '').lower()), DEFAULTS['titleVoice'])
+        v = tts.speak(said, tv, opts.get('pace'), via='gemini', take=int(opts.get('titleTake') or 0))
+        return {**v, 'words': tts.regroup(v['words'], shown, counts)}
     # The plan's stored voice, resolved against the provider's list; a name the provider does not know (a Gemini name
     # on a plan made before ElevenLabs, BUG-2032) gives way to the CURRENT defaults — never to a random voice.
     cur = defaults()
@@ -399,29 +495,41 @@ def narrate(text, lang, opts):
 
 def voice(run_id, iid, opts=None, lang=None, closing=False, plug=False, words=None, others=()):
     """The point's voice-over in one language (made once per text/voice/pace). The point is first rewritten to about
-    `words` words (narration_words: the length the ten-minute floor needs), and that text is kept as the point's script
+    at most `words` words (narration_words: the cap that keeps the video under fifteen minutes; never lengthened), and that text is kept as the point's script
     so the card shows exactly what is read. `closing`: the short's last
     point ends by saying the studies it quotes are in the description (shown on the card too). `plug`: it then asks
     for the like, share and subscribe (PLUG — Nishad's standing closing line, 2026-11-30)."""
     opts = opts or defaults()
     sc = script(run_id, iid, lang, make=True)
     words = words or MIN_POINT_WORDS
-    if not sc.get('edited') and not (0.9 * words <= len(sc['body'].split()) <= 1.5 * words):
+    # `fit`: already rewritten for this length — Gemini often stops short of it, and a refit every pass re-voiced the
+    # whole short each time (P47, 2026-12-03).
+    if not sc.get('edited') and sc.get('fit') != words and len(sc['body'].split()) > 1.1 * words:
         run = report_item(run_id, iid)[0]
         sc = {**sc, 'body': _fit_words(run_id, iid, sc['body'], sc['lang'], words, others), 'edited': False, 'fit': words}
         sc.pop('latin', None)
+        sc.pop('host', None)
         _save(run_id, run, iid, sc['lang'], sc)
     if sc['lang'] == 'Malayalam' and sc.get('latin') != 2:
         run = report_item(run_id, iid)[0]
         sc = {**_latinise(sc), 'latin': 2}
         _save(run_id, run, iid, sc['lang'], sc)
-    text = spoken(sc)
+    if not sc.get('host') and HOST_RE.search(f"{sc['heading']} {sc['body']}"):
+        run = report_item(run_id, iid)[0]
+        sc = _host_script(sc)
+        _save(run_id, run, iid, sc['lang'], sc)
+    text = sc['body'].strip()
     if closing:
         text = f'{text} {CLOSING.get(sc["lang"], CLOSING["English"])}'
     if plug:
         text = f'{text} {plug_line(sc["lang"])}'
-    v = narrate(text, sc['lang'], opts)
-    return {**v, 'heading': sc['heading'], 'body': sc['body'], 'lang': sc['lang'], 'nHeading': len(sc['heading'].split())}
+    body = narrate(text, sc['lang'], opts)
+    head = spoken({'heading': sc['heading'], 'body': ''})
+    if not head:
+        return {**body, 'heading': sc['heading'], 'body': sc['body'], 'lang': sc['lang'], 'nHeading': 0}
+    title = narrate(head, sc['lang'], opts, title=True)
+    return {**body, **tts.join([title, body]), 'heading': sc['heading'], 'body': sc['body'], 'lang': sc['lang'],
+            'nHeading': len(title['words'])}
 
 
 # ── the library video and the plan ────────────────────────────────────────────
@@ -1388,6 +1496,27 @@ def status(run_id):
 
 # ── Instagram Reels: PUBLIC at once (the one exception to the never-public rule, BUG-2002) ──
 
+CHAPTER_LINE = re.compile(r'^(?:\d+:)?\d{1,2}:\d{2} \S.*\n?', re.M)
+
+
+def chapters_text(chapters):
+    """YouTube chapters from the render's part starts: first at 0:00, each at least 10 s, three or more — else ''."""
+    out = []
+    for t, name in chapters or []:
+        if out and float(t) - out[-1][0] < 10:
+            continue
+        out.append([0.0 if not out else float(t), ' '.join(str(name).split())[:80]])
+    if len(out) < 3:
+        return ''
+    fmt = lambda t: f'{int(t // 3600)}:{int(t % 3600 // 60):02d}:{int(t % 60):02d}' if t >= 3600 else f'{int(t // 60)}:{int(t % 60):02d}'
+    return '\n'.join(f'{fmt(t)} {n}' for t, n in out)
+
+
+def no_chapters(desc):
+    """The description without its chapter lines: the teaser is a cut of the video, its times would point nowhere."""
+    return re.sub(r'\n{3,}', '\n\n', CHAPTER_LINE.sub('', desc or '')).strip()
+
+
 def _caption(r):
     """The Reel's caption: the title, the description, the hashtags — under Instagram's 2,200 characters."""
     pk = r.get('package') or {}
@@ -1395,13 +1524,19 @@ def _caption(r):
         raise ReportShortError('Choose a title first.')
     tags = [t for t in (pk.get('hashtags') or STANDARD_TAGS)]
     li = _listing(r)
-    parts = [li['title'], (pk.get('description') or '').strip(), ' '.join(tags), li.get('sourceTag') or '']
+    parts = [li['title'], yt_text(no_chapters(pk.get('description'))), ' '.join(tags), li.get('sourceTag') or '']
     cap = '\n\n'.join(x for x in parts if x)
     return cap if len(cap) <= 2200 else (cap[:2150].rsplit(' ', 1)[0] + ' …')
 
 
 TEASER_MAX = 172.0     # the teaser's cut of the video; with the end card it stays under the 3:00 of a Reel and a Short
-TEASER_END = 5.0       # the closing card that points to the full video
+TEASER_END = 5.0       # the closing card that points to the full video (only when the short has no vertical thumbnail)
+# The teaser ends on the vertical thumbnail with this said over it, then the outro (Nishad, 2026-12-04).
+TEASER_SAY = {'Malayalam': 'ഈ വീഡിയോ പൂർണ്ണരൂപത്തിൽ കാണാൻ description-ലെ link-ൽ അമർത്തൂ.',
+              'English': 'To watch the full video, tap the link in the description.'}
+TEASER_LIMIT = 179.0   # a Reel and a Short stay under 3:00, end card and outro included
+# Said by a woman's voice, slow and sultry (Nishad, 2026-12-04): ElevenLabs "Abrar Sabbah — Attractive and Smooth".
+TEASER_VOICE, TEASER_PACE, TEASER_TONE = 'VwC51uc4PUblWEJSPzeo', 'normal', 'sultry'   # normal pace, warm and seductive (style 4)
 
 
 def _shapes(r):
@@ -1413,7 +1548,7 @@ def _shapes(r):
 
 def upload_thumbs(r):
     """The exact pictures the upload sends — the one place that decides, so the wizard shows what goes up (BUG-2049).
-    Every video is at least ten minutes (Nishad, 2026-12-03), so the full video on YouTube takes the LANDSCAPE one; the
+    A full video runs 6–15 minutes (Nishad, 2026-12-04), so the full video on YouTube takes the LANDSCAPE one; the
     teaser (the Instagram Reel and the YouTube Short) takes the vertical one. The other shape stands in when the chosen
     one is missing. Media URLs, '' when there is none."""
     sh = _shapes(r)
@@ -1508,7 +1643,7 @@ def instagram_status(vid, pid):
 
 
 # ── the teaser: up to 3:00 of the video, to Instagram as a Reel and to YouTube as a Short (Nishad, 2026-12-03) ──
-# Every video is at least ten minutes. Instagram never gets the full video and YouTube's Shorts shelf never sees it:
+# A full video runs 6–15 minutes. Instagram never gets the full video and YouTube's Shorts shelf never sees it:
 # one teaser file, cut from the reviewed render and ending on a card that points to the full video, serves both.
 
 TEASER_TEXT = {'English': (('Watch the full video', 'on YouTube'), '@kaippscafe'),
@@ -1528,7 +1663,8 @@ def teaser_state(vid, pid):
     t = dict(r.get('teaser') or {})
     rr = (p.get('renders') or [None])[0]
     have = _teaser_file(t)
-    current = bool(have and rr and t.get('src') == rr.get('url') and float(t.get('srcAt') or 0) == float(rr.get('at') or 0))
+    current = bool(have and rr and t.get('src') == rr.get('url') and float(t.get('srcAt') or 0) == float(rr.get('at') or 0)
+                   and ('thumb' not in t or t['thumb'] in ('', upload_thumbs(r)['teaser'])))
     return {'url': t.get('url') if have else '', 'length': t.get('length') or 0, 'at': t.get('at') or 0, 'current': current,
             'reviewed': current and float(t.get('reviewed') or -1) == float(t.get('at') or 0),
             'youtube': teaser_youtube_status(vid, pid) if (t.get('youtube') or {}).get('uploadId') else {},
@@ -1546,9 +1682,89 @@ def teaser_card(lang, w, h, cut):
                                        + '\\N\\N{\\rB}' + shorts._esc(line2)]
 
 
+TEASER_HOOK_MAX, TEASER_REMARK_MAX = 35.0, 30.0   # seconds of the nonsense clip and of the scathing remark
+TEASER_PIC_S, TEASER_PICS = 0.7, 8               # the quick cuts: each picture's time, and how many at most
+TEASER_WIPE = 0.25                               # each wipe or blend between two of them
+TEASER_WIPES = ('wipeleft', 'slideup', 'circleopen', 'radial', 'diagtl', 'pixelize', 'zoomin', 'smoothright', 'hblur',
+                'squeezeh', 'wipetr', 'dissolve')
+
+
+def teaser_plan(p, r, rr):
+    """Where the teaser's pieces are in the render (Nishad, 2026-12-04): the most nonsensical clip of the original
+    video and the most scathing line of the explanation — one Gemini call picks both — and the pictures of the
+    explanation for the quick cuts. → {hook: [a, b], remark: [a, b], pics: [Path]} on the render's clock, or None when
+    the render's layout cannot be read (a merged clip, no chapters)."""
+    if not rr or rr.get('oneClip') or rr.get('oneClip') is None and False:
+        return None
+    groups = _groups(p)
+    chapters = r.get('chapters') or []
+    voices = r.get('voices') or []
+    if not chapters or not voices:
+        return None
+    names = [c[1] for c in chapters]
+    score = 1 if names and names[-1] in ('സ്കോർ', 'The score') else 0
+    off = len(chapters) - score - len(groups)
+    if off not in (0, 1):
+        return None
+    rec = db.get_record(r['recordId']) or {}
+    lines = rec.get('lines') or []
+    pts, k = [], 0
+    for gi, g in enumerate(groups):
+        if g.get('insert'):
+            continue
+        vo = voices[k] if k < len(voices) else {}
+        k += 1
+        start = float(chapters[off + gi][0])
+        clips = sum(sg['range'][1] - sg['range'][0] for sg in g['segments'])
+        titled = is_contradiction(g.get('tag')) and len(g['segments']) > 1
+        said = ' '.join(str(ln.get('text') or '') for sg in g['segments'] for ln in lines if sg['range'][0] - 0.5 <= float(ln.get('t') or 0) < sg['range'][1])
+        pts.append({'id': g['itemId'], 'start': start, 'clipEnd': start + clips, 'card': start + clips + (TITLE_HOLD if titled else 0),
+                    'said': said, 'vo': vo, 'sentences': [x.strip() for x in re.split(r'(?<=[.!?])\s+', vo.get('body') or '') if len(x.split()) >= 4]})
+    if not pts:
+        return None
+    listing = '\n\n'.join(f'POINT {x["id"]}\nTHE SPEAKER SAYS IN THE CLIP: {x["said"][:700]}\nTHE NARRATION, SENTENCE BY SENTENCE:\n'
+                          + '\n'.join(f'  [{i}] {t}' for i, t in enumerate(x['sentences'])) for x in pts)
+    raw = shorts._ask('You cut a teaser for a debunk video. From the points below pick (1) "hook": the point whose CLIP shows the most '
+                      'nonsensical, absurd statement by the speaker, and (2) "remark": the single most scathing, witty sentence of the '
+                      'narration (point id and sentence number) — sharp and funny, never abusive. Respond ONLY with JSON '
+                      '{"hook":"<point id>","remark":{"id":"<point id>","n":0}}.\n\n' + listing, 0.2)
+    raw = raw if isinstance(raw, dict) else {}
+    by = {x['id']: x for x in pts}
+    hook = by.get(str(raw.get('hook'))) or pts[0]
+    rm = raw.get('remark') if isinstance(raw.get('remark'), dict) else {}
+    rp = by.get(str(rm.get('id'))) or hook
+    sents = rp['sentences']
+    n = int(rm.get('n') or 0) if str(rm.get('n') or '0').isdigit() else 0
+    sent = sents[min(n, len(sents) - 1)] if sents else ''
+    # The sentence on the voice's clock: its first and last words found among the body's timed words.
+    bw = body_words(rp['vo'])
+    want = [_norm_word(w) for w in sent.split() if _norm_word(w)]
+    remark = None
+    if want and bw:
+        norm = [_norm_word(w.get('w')) for w in bw]
+        for i in range(len(norm)):
+            if norm[i] and norm[i] == want[0] and norm[i + 1:i + 3] == want[1:3]:
+                j = min(len(bw) - 1, i + len(want) - 1)
+                a = rp['card'] + LEAD + float(bw[i]['s']) - 0.3
+                b = rp['card'] + LEAD + float(bw[j]['e']) + 0.5
+                remark = [round(a, 2), round(min(b, a + TEASER_REMARK_MAX), 2)]
+                break
+    if not remark:
+        return None
+    hook_span = [round(hook['start'], 2), round(min(hook['clipEnd'], hook['start'] + TEASER_HOOK_MAX), 2)]
+    pics = []
+    for vo in voices:
+        for x in vo.get('pics') or []:
+            f = shorts.pic_path(x.get('url') or '')
+            if f and f not in pics:
+                pics.append(f)
+    return {'hook': hook_span, 'remark': remark, 'pics': pics[:TEASER_PICS], 'hookId': hook['id'], 'remarkText': sent}
+
+
 def make_teaser(vid, pid):
-    """Cut the teaser from the newest render: its first TEASER_MAX seconds (the first point's clip and its debunk),
-    the sound faded out, then TEASER_END seconds of the last frame blurred with "Watch the full video on YouTube"."""
+    """Cut the teaser from the newest render: its opening (the first point's clip and its debunk), the sound faded out,
+    then the VERTICAL THUMBNAIL with "watch the full video, the link is in the description" said over it, then the
+    outro (Nishad, 2026-12-04). The whole stays under 3:00. A short with no vertical thumbnail ends on the old card."""
     p = shorts.get_plan(db.get_video(vid), pid)
     r = p.get('report') or {}
     rr = (p.get('renders') or [None])[0]
@@ -1556,22 +1772,102 @@ def make_teaser(vid, pid):
     if not src or not src.exists():
         raise ReportShortError('Render the video first: the teaser is cut from it.')
     total = float(rr.get('length') or _seconds(src))
-    cut = round(min(TEASER_MAX, max(5.0, total)), 2)
     lang = r.get('lang') or r.get('language') or 'English'
-    ass = teaser_card(lang, *shorts._dims(src), cut)
+    opts = {**DEFAULTS, **(r.get('opts') or {})}
+    thumb_url = upload_thumbs(r)['teaser']
+    thumb = _media(thumb_url) if thumb_url else None
+    thumb = thumb if thumb and thumb.exists() else None
+    outro = asset('outros', opts.get('outro'))
+    W, H = shorts._dims(src)
     out = MEDIA / 'shorts' / f'teaser-{pid}-{int(time.time())}.mp4'
     work = shorts.fresh_work(f'teaser-{pid}')
     try:
-        f = shorts._font_file(HEAD_FONT)
-        if f:
-            shutil.copy2(f, work / f.name)
-        (work / 'end.ass').write_text('\n'.join(ass) + '\n', encoding='utf-8')
-        graph = (f"[0:v]trim=0:{cut},setpts=PTS-STARTPTS,tpad=stop_mode=clone:stop_duration={TEASER_END},split[a][b];"
-                 f"[b]boxblur=24:2,eq=brightness=-0.3[bb];[a][bb]overlay=enable='gte(t,{cut})'[o];"
-                 f"[o]ass=filename=end.ass:fontsdir=.:shaping=complex[v];"
-                 f"[0:a]atrim=0:{cut},asetpts=PTS-STARTPTS,afade=t=out:st={max(0.0, cut - 1.5)}:d=1.5,apad=pad_dur={TEASER_END}[au]")
-        done = paths_run([tool('ffmpeg'), '-y', '-v', 'error', '-i', str(src), '-filter_complex', graph, '-map', '[v]', '-map', '[au]',
-                          '-t', f'{cut + TEASER_END:.2f}', '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20', '-pix_fmt', 'yuv420p',
+        if thumb:
+            line = TEASER_SAY.get(lang, TEASER_SAY['English'])
+            said, _shown, _counts = (tts.malayalam_spoken if lang == 'Malayalam' else tts.english_spoken)(line)
+            say = tts.speak(said, TEASER_VOICE, TEASER_PACE, tone=TEASER_TONE) if tts.provider() == 'elevenlabs' else narrate(line, lang, {**defaults(), **(r.get('opts') or {})})
+            voice_f = MEDIA / say['url'][len('/media/'):]
+            end = round(LEAD + float(say['dur']) + 1.0, 2)
+            odur = _seconds(outro) if outro else 0.0
+            plan = None
+            try:
+                plan = teaser_plan(p, r, rr)
+            except Exception as e:
+                log.warning('teaser plan failed, the opening is used: %s', e)
+            ins, g, seq, n = [], [], '', 0
+            AU = 'aresample=48000,aformat=channel_layouts=stereo'
+            VID = f'scale={W}:{H},setsar=1,fps=30,format=yuv420p'
+            if plan:
+                # The nonsense clip → the explanation's pictures in quick zooming cuts → the scathing remark.
+                (ha, hb), (ra, rb) = plan['hook'], plan['remark']
+                ins += ['-ss', f'{ha:.2f}', '-t', f'{hb - ha:.2f}', '-i', str(src)]
+                g += [f'[{n}:v]{VID},fade=t=out:st={max(0.0, hb - ha - 0.25):.2f}:d=0.25[v{n}]', f'[{n}:a]{AU},afade=t=out:st={max(0.0, hb - ha - 0.4):.2f}:d=0.4[a{n}]']
+                seq += f'[v{n}][a{n}]'; n += 1
+                # The quick cuts: each picture zooming in, joined by MTV-style wipes and blends (Nishad, 2026-12-04), a
+                # different one each time, over the background music.
+                pics_ = plan['pics']
+                if pics_:
+                    T, D = TEASER_PIC_S + TEASER_WIPE, TEASER_WIPE
+                    nf = round(T * 30)
+                    first = n
+                    for pf in pics_:
+                        ins += ['-loop', '1', '-framerate', '30', '-t', f'{T:.2f}', '-i', str(pf)]
+                        g.append(f'[{n}:v]scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},scale={W * 2}:{H * 2},'
+                                 f"zoompan=z='1+0.2*on/{nf}':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=1:s={W}x{H}:fps=30,setsar=1,format=yuv420p,trim=duration={T:.2f},setpts=PTS-STARTPTS[p{n}]")
+                        n += 1
+                    cur = f'p{first}'
+                    for q in range(1, len(pics_)):
+                        nxt = f'x{q}' if q < len(pics_) - 1 else 'mvx'
+                        g.append(f'[{cur}][p{first + q}]xfade=transition={TEASER_WIPES[(q - 1) % len(TEASER_WIPES)]}:duration={D:.2f}:offset={q * (T - D):.2f}[{nxt}]')
+                        cur = nxt
+                    L = len(pics_) * T - (len(pics_) - 1) * D
+                    g.append(f'[{cur}]fade=t=in:d=0.15:color=white,fade=t=out:st={max(0.0, L - 0.15):.2f}:d=0.15:color=white[mv]')
+                    music = asset('music', opts.get('music'))
+                    if music:
+                        ins += ['-stream_loop', '-1', '-i', str(music)]
+                        g.append(f'[{n}:a]{AU},atrim=duration={L:.2f},afade=t=in:d=0.2,afade=t=out:st={max(0.0, L - 0.3):.2f}:d=0.3[ma]')
+                        n += 1
+                    else:
+                        g.append(f'anullsrc=r=48000:cl=stereo,atrim=duration={L:.2f}[ma]')
+                    seq += '[mv][ma]'
+                ins += ['-ss', f'{ra:.2f}', '-t', f'{rb - ra:.2f}', '-i', str(src)]
+                g += [f'[{n}:v]{VID},fade=t=in:d=0.15[v{n}]', f'[{n}:a]{AU},afade=t=in:d=0.15,afade=t=out:st={max(0.0, rb - ra - 0.3):.2f}:d=0.3[a{n}]']
+                seq += f'[v{n}][a{n}]'; n += 1
+                cut = (hb - ha) + ((len(pics_) * (TEASER_PIC_S + TEASER_WIPE) - (len(pics_) - 1) * TEASER_WIPE) if pics_ else 0) + (rb - ra)
+            else:
+                cut = round(min(TEASER_LIMIT - end - odur, max(5.0, total)), 2)
+                ins += ['-i', str(src)]
+                g += [f'[{n}:v]trim=0:{cut},setpts=PTS-STARTPTS,{VID}[v{n}]',
+                      f'[{n}:a]atrim=0:{cut},asetpts=PTS-STARTPTS,afade=t=out:st={max(0.0, cut - 1.5)}:d=1.5,{AU}[a{n}]']
+                seq += f'[v{n}][a{n}]'; n += 1
+            ins += ['-loop', '1', '-framerate', '30', '-t', f'{end:.2f}', '-i', str(thumb), '-i', str(voice_f)]
+            g += [f'[{n}:v]scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},setsar=1,fps=30,format=yuv420p,trim=duration={end:.2f},fade=t=in:d=0.4[t]',
+                  f'[{n + 1}:a]{AU},adelay={int(LEAD * 1000)}:all=1,apad=whole_dur={end:.2f},atrim=duration={end:.2f}[ta]']
+            seq += '[t][ta]'; n += 2
+            if outro:
+                ins += ['-i', str(outro)]
+                oi = n; n += 1
+                g.append(f'[{oi}:v]scale={W}:{H}:force_original_aspect_ratio=decrease,pad={W}:{H}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30,format=yuv420p,fade=t=in:d=0.3[o]')
+                g.append(f'[{oi}:a]{AU},apad=whole_dur={odur:.2f},atrim=duration={odur:.2f}[oa]' if _has_audio(outro)
+                         else f'anullsrc=r=48000:cl=stereo,atrim=duration={odur:.2f}[oa]')
+                seq += '[o][oa]'
+            g.append(f'{seq}concat=n={seq.count("[") // 2}:v=1:a=1[v][au]')
+            length = cut + end + odur
+        else:
+            cut = round(min(TEASER_MAX, max(5.0, total)), 2)
+            f = shorts._font_file(HEAD_FONT)
+            if f:
+                shutil.copy2(f, work / f.name)
+            (work / 'end.ass').write_text('\n'.join(teaser_card(lang, W, H, cut)) + '\n', encoding='utf-8')
+            ins = ['-i', str(src)]
+            g = [f"[0:v]trim=0:{cut},setpts=PTS-STARTPTS,tpad=stop_mode=clone:stop_duration={TEASER_END},split[a][b]",
+                 f"[b]boxblur=24:2,eq=brightness=-0.3[bb];[a][bb]overlay=enable='gte(t,{cut})'[o]",
+                 "[o]ass=filename=end.ass:fontsdir=.:shaping=complex[v]",
+                 f"[0:a]atrim=0:{cut},asetpts=PTS-STARTPTS,afade=t=out:st={max(0.0, cut - 1.5)}:d=1.5,apad=pad_dur={TEASER_END}[au]"]
+            length = cut + TEASER_END
+        (work / 'graph.txt').write_text(';'.join(g), encoding='utf-8')
+        done = paths_run([tool('ffmpeg'), '-y', '-v', 'error', *ins, '-/filter_complex', 'graph.txt', '-map', '[v]', '-map', '[au]',
+                          '-t', f'{length:.2f}', *venc(20), '-pix_fmt', 'yuv420p',
                           '-c:a', 'aac', '-b:a', '160k', '-movflags', '+faststart', str(out)],
                          capture_output=True, cwd=str(work), creationflags=NO_WINDOW)
         if done.returncode or not out.is_file():
@@ -1579,12 +1875,12 @@ def make_teaser(vid, pid):
     finally:
         shutil.rmtree(work, ignore_errors=True)
     old = _teaser_file(r.get('teaser'))
-    t = {'url': f'/media/shorts/{out.name}', 'length': round(cut + TEASER_END, 2), 'at': time.time(),
-         'src': rr['url'], 'srcAt': rr.get('at') or 0}
+    t = {'url': f'/media/shorts/{out.name}', 'length': round(length, 2), 'at': time.time(),
+         'src': rr['url'], 'srcAt': rr.get('at') or 0, 'thumb': thumb_url if thumb else ''}
     shorts.patch_report(vid, pid, teaser=t)
     if old and old != out:
         old.unlink(missing_ok=True)
-    _post_log(vid, pid, r, f'Teaser cut: {t["length"]:.0f} s from the newest render')
+    _post_log(vid, pid, r, f'Teaser cut: {t["length"]:.0f} s from the newest render' + (', ending on the vertical thumbnail and the outro' if thumb else ''))
     return teaser_state(vid, pid)
 
 
@@ -1621,7 +1917,7 @@ def publish_teaser_youtube(vid, pid):
     lead = ('▶ മുഴുവൻ വീഡിയോ: ' if lang == 'Malayalam' else '▶ Full video: ') + link
     thumb = _media(upload_thumbs(r)['teaser'])
     out = _sm('/api/slidebook/youtube/upload', {
-        'filePath': str(f), 'title': meta['title'], 'description': f'{lead}\n\n{meta["description"]} #Shorts'[:4900],
+        'filePath': str(f), 'title': meta['title'], 'description': yt_text(f'{lead}\n\n{no_chapters(meta["description"])} #Shorts', 5000),
         'tags': meta['tags'] + ['Shorts'], 'thumbnailPath': str(thumb) if thumb and thumb.exists() else None,
         'privacy': 'private', 'publishAt': None, 'confirmed': True}, timeout=30)
     shorts.patch_report(vid, pid, teaser={**t, 'youtube': {'uploadId': out['uploadId'], 'state': 'uploading', 'at': time.time()}})
@@ -1664,6 +1960,14 @@ WIKI_RETRY = 7 * 86400
 
 def _norm_word(w):
     return re.sub(r'[^\w\u0d00-\u0d7f]+', '', str(w)).lower()
+
+
+def body_words(vo):
+    """The timed words of the card's BODY: the voice reads the heading first, and a picture whose word is also in the
+    heading was shown while the title was read (Nishad, 2026-12-04: pictures only after the body starts)."""
+    w = vo.get('words') or []
+    n = vo['nHeading'] if isinstance(vo.get('nHeading'), int) else len((vo.get('heading') or '').split())
+    return w[n:] if n < len(w) else w
 
 
 def mention_time(words, mention):
@@ -1740,7 +2044,7 @@ def _pic_ratio(path):
 
 def place_pic(vo, mention):
     """(from, to) on the card's clock for a picture shown when `mention` is said, or None when the word is not spoken."""
-    at = mention_time(vo.get('words') or [], mention)
+    at = mention_time(body_words(vo), mention)
     if at is None:
         return None
     a = round(at + LEAD, 3)
@@ -1810,13 +2114,18 @@ def _stage_voice(v, pid, progress):
     srows = score_rows(r) if score_on(r, bool(p.get('renders'))) else []
     voices = []
     words = narration_words(p, r.get('lang') or r.get('language'))
+    old = [vo.get('url') for vo in r.get('voices') or []]
     for n, x in enumerate(ids, 1):
-        progress('Writing the voice-over' + (f' {n} of {len(ids)}' if len(ids) > 1 else ''))
+        tag = f'Voice-over {n} of {len(ids)}' if len(ids) > 1 else 'Voice-over'
+        progress(f'{tag}…')
         voices.append(point_voice(r, x, refs, srows, words))
+        # Said as it happened (2026-12-04: "Writing the voice-over" was logged for voices that were only reused).
+        progress(f'{tag}: reused, its text is unchanged' if voices[-1].get('url') in old else f'{tag}: made new')
     sv = None
     if srows:
-        progress('Writing the progress report')
+        was = (r.get('scoreVoice') or {}).get('url')
         sv = score_voice(r, srows, {**defaults(), **(r.get('opts') or {})})
+        progress('Progress report: reused' if sv.get('url') == was else 'Progress report: voiced new')
     # The voices may have rewritten the scripts to length: the plan follows the text as it is read, then every visual is found.
     scenes.resolve_all(v['id'], pid, progress)
     r = shorts.get_plan(db.get_video(v['id']), pid)['report']
@@ -1853,7 +2162,23 @@ def voice_opts(r, iid):
     tone = (r.get('tones') or {}).get(iid) or (r.get('autoTones') or {}).get(iid)
     # "Keep this video's voice settings" (GAP-19): the settings it was made with win over a later change in Settings.
     base = {**defaults(), **(r.get('opts') or {})} if r.get('keepSettings') else {**(r.get('opts') or {}), **defaults()}
-    return {**base, **({'tone': tone} if tone else {})}
+    take = (r.get('titleTakes') or {}).get(iid)
+    return {**base, **({'tone': tone} if tone else {}), **({'titleTake': take} if take else {})}
+
+
+def redo_titles(vid, pid, ids=None):
+    """The points' titles voiced again, each a new Gemini take under a new name (Nishad, 2026-12-04: some titles were
+    read wrong); the body voices and every other point are reused, and the next render rebuilds only these cards."""
+    r = shorts.get_plan(db.get_video(vid), pid)['report']
+    all_ = r.get('itemIds') or [r['itemId']]
+    ids = [x for x in (ids or all_) if x in all_]
+    takes = dict(r.get('titleTakes') or {})
+    for iid in ids:
+        takes[iid] = int(takes.get(iid) or 0) + 1
+    shorts.patch_report(vid, pid, titleTakes=takes)
+    for iid in ids:
+        sample_voice(vid, pid, iid)
+    return audio_state(vid, pid)
 
 
 def _cached(lst, rng):
@@ -2010,9 +2335,16 @@ async def work(vid, pid):
         # Each progress report is also a point where an Abort takes effect; the ffmpeg running now is killed by abort().
         return lambda v, pid_, progress: paths.scoped(key, fn, v, pid_, lambda t: (paths.check_abort(), step(t), progress(t)))
 
-    log('stage', 'Started')
+    # A job a restart cut off picks up at its stage (BUG-2149); a Render press has no `resume` and starts at the top.
+    q0 = shorts.get_plan(db.get_video(vid), pid).get('queue') or {}
+    names = [s for s, _, _ in STAGES]
+    at = names.index(q0['resume']) if q0.get('resume') in names else 0
+    if q0.get('resume'):
+        shorts.save_plan(vid, pid, queue={k: x for k, x in q0.items() if k != 'resume'})
+    log('stage', f'Resumed at {shorts.LABELS[STAGES[at][1]]}' if at else 'Started')
+    t0 = time.time()
 
-    for state, kind, fn in STAGES:
+    for state, kind, fn in STAGES[at:]:
         if key in paths.aborted:
             break
         shorts.set_queue(vid, pid, state)
@@ -2034,6 +2366,17 @@ async def work(vid, pid):
         await videos.publish(vid)
         return
     log('stage', 'Rendered')
+    # Every render keeps what it cost, and what the whole video had cost by then (Nishad, 2026-12-04).
+    try:
+        p_ = shorts.get_plan(db.get_video(vid), pid)
+        rs_ = p_.get('renders') or []
+        if rs_:
+            vkey = core.video_key(db.get_video(vid)['url'])
+            rs_[0] = {**rs_[0], 'usd': db.cost_since(vid, pid, t0), 'videoUsd': db.cost_breakdown(vkey)['total']}
+            shorts.save_plan(vid, pid, renders=rs_)
+            log('step', f'This render cost ${rs_[0]["usd"]:.3f} of AI; the whole video so far ${rs_[0]["videoUsd"]:.2f}')
+    except Exception as e:
+        log('step', f'Render cost not recorded: {e}', ok=False)
     shorts.set_queue(vid, pid, 'done')
     await videos.publish(vid)
     # The under-50MB copy the Telegram app sends for review, made now so a tap there sends at once.
@@ -2067,7 +2410,8 @@ def set_selection(run_id, items):
 
 THUMBS = MEDIA / 'thumbs'
 WM_SIZE, WM_ALPHA, WM_MARGIN = 228, 0.2, 40   # 190 → 228, 20% larger (Nishad, 2026-12-02)
-PIC_ZOOM, PIC_ZOOM_MAX = 0.015, 1.10           # card pictures creep in 1.5% a second, never past 10%
+# Every card picture fades in while zooming in, holds still, then fades out while zooming back out (Nishad, 2026-12-04).
+PIC_ZOOM_IN, PIC_ZOOM_HOLD = 0.5, 1.08         # seconds of each move; the size it holds at
 
 
 def _media(url):
@@ -2442,12 +2786,37 @@ def plan_thumb_refs(vid, pid, aspect):
     st = thumb_state(r['runId'], r['itemId'], r.get('lang') or r.get('language'), aspect)
     rec = db.get_record(r['recordId'], full=False) if r.get('recordId') else None
     blurred = bool(rec and privacy.wanted(rec.get('url')))
-    # A Facebook / Instagram source has every face pixelated on purpose: no frame of it can give a person to draw, and
-    # the face detector cannot tell a pixelated face (or a bowl) from a real one — scores overlap (2026-12-01).
-    cands = [] if blurred else list(dict.fromkeys(st['picks'] + [u for u in st['refs'] if _media(u) and _media(u).exists()]))
+    # A Facebook / Instagram source's frames are pixelated for the shorts; the thumbnail draws from unblurred frames of
+    # the original instead (Nishad, 2026-12-03) — the shorts themselves stay blurred.
+    if blurred:
+        cands = list(dict.fromkeys([u for u in st['picks'] if not u.startswith('/media/frames/rs')] + _raw_frames(r['runId'], rec)))
+    else:
+        cands = list(dict.fromkeys(st['picks'] + [u for u in st['refs'] if _media(u) and _media(u).exists()]))
     people = {u: who(r['runId'], u) for u in cands}
     refs = [u for u in cands if has_face(u) and not _nobody(people[u])]
     return {'refs': refs, 'picks': [u for u in st['picks'] if u in refs], 'people': {u: people[u] for u in refs}, 'blurred': blurred}
+
+
+RAW_FRAMES = 12
+
+
+def _raw_frames(run_id, rec):
+    """Unblurred frames of a private-platform source at its report's points, for the thumbnail only."""
+    src = _media((db.get_record(rec['id']) or {}).get('video'))
+    if not (src and src.exists()):
+        return []
+    rep = json.loads(db.get_run(int(run_id))['result'])
+    times = list(dict.fromkeys(t for s in rep.get('sections') or [] for it in s.get('items') or [] if (t := _secs(it.get('t'))) is not None))
+    out = []
+    for t in times[:RAW_FRAMES]:
+        f = MEDIA / 'frames' / f'raw{run_id}-{int(t)}.jpg'
+        if not f.exists():
+            f.parent.mkdir(parents=True, exist_ok=True)
+            paths_run([tool('ffmpeg'), '-y', '-v', 'error', '-ss', f'{t + 1:.2f}', '-i', str(src), '-frames:v', '1', '-q:v', '3', str(f)],
+                      capture_output=True, creationflags=NO_WINDOW)
+        if f.exists():
+            out.append(f'/media/frames/{f.name}')
+    return out
 
 
 def _nobody(person):
@@ -2559,7 +2928,7 @@ def host_save(image=None, description=None, clear_photo=False, pick=None, remove
     return host_state()
 
 
-def generate_set(vid, pid, name=None, photo=None, text='', prompt='', host=True, character=''):
+def generate_set(vid, pid, name=None, photo=None, text='', prompt='', host=True, character='', subtitle='', text_style=None, photos=None):
     """The studio's one button (Nishad, 2026-12-01, BUG-2051): a vertical AND a landscape thumbnail, together, from the
     picture on the canvas — a thumbnail already made (`name`) or a reference photo of the people (`photo`) — changed
     as `prompt` asks. Gemini makes the picture only; the words in `text` are their own layer, laid on by code and
@@ -2584,11 +2953,20 @@ def generate_set(vid, pid, name=None, photo=None, text='', prompt='', host=True,
         raise ReportShortError('Pick a picture first: a thumbnail on the left or a photo on the right.')
     src = {'runId': int(r['runId']), 'itemId': '+'.join(ids_of(r['itemId'])), 'lang': lang}
     ask = prompt or 'Keep the picture as it is'
+    # The title and subtitle say what the picture is about (Nishad, 2026-12-04); they are laid on later, never drawn.
+    sub = ' '.join(str(subtitle or '').split())
+    # Gemini letters the words (Nishad, 2026-12-04); `text_style` None keeps the code-drawn words of before.
+    letters = {'title': text, 'subtitle': sub, 'style': ' '.join(str(text_style).split())} if text_style is not None else None
+    if not letters:
+        ask += f'. The video it is for is titled "{" ".join(text.split())}"' + (f' — {sub}' if sub else '') + '; show that subject and its mood, without writing any of it'
     hs = host_state() if host else {'photo': '', 'description': ''}
     h_pic = _media(hs['photo']) if hs['photo'] else None
     h = (h_pic, hs['description']) if h_pic or hs['description'] else None
     cs = characters_state()
     c = (_media(character), cs['notes'].get(character, '')) if character and character in cs['photos'] else None
+    # More people from the video, picked together on the right (Nishad, 2026-12-04, BUG-2138): each goes along as a
+    # reference picture of someone who must be in the thumbnail too.
+    extra = [m for m in (_media(u) for u in dict.fromkeys(str(x) for x in photos or []) if u != photo) if m and m.exists()][:4]
 
     def one(a):
         if stem:
@@ -2597,9 +2975,9 @@ def generate_set(vid, pid, name=None, photo=None, text='', prompt='', host=True,
             p_lay = _layers(p_stem)
             p_pic = THUMBS / p_lay['base'] if p_lay.get('base') and (THUMBS / p_lay['base']).is_file() else THUMBS / f'{p_stem}.jpg'
             same = (p_lay.get('aspect') or own) == a
-            return _picture_one(p_pic, src, f'{p_stem}.jpg', ask, text, a, not same, host=h, character=c)
+            return _picture_one(p_pic, src, f'{p_stem}.jpg', ask, text, a, not same, host=h, character=c, own=prompt, letters=letters, extra=extra)
         return _picture_one(_media(photo), src, photo, ask + '. Make it an eye-catching YouTube thumbnail picture of this person',
-                             text, a, True, host=h, character=c)
+                             text, a, True, host=h, character=c, own=prompt, letters=letters, extra=extra)
     stems = _both(one)
     # What was just generated IS the short's set — no "Use this set" step (Nishad, 2026-12-01, BUG-2054).
     for a, x in stems.items():
@@ -2715,14 +3093,56 @@ def _edit_one(pic, lay, src, stem, prompt, aspect, reframe):
     return new
 
 
-def _picture_one(pic, src, origin, prompt, text, aspect, reframe, host=None, character=None):
+# What the code adds to the operator's thumbnail prompt — never shown back in his box: the saved prompt once carried them
+# and every generation added them again (Nishad, 2026-12-04: the prompt doubled).
+_ADDED = (re.compile(r'\.?\s*Make it an eye-catching YouTube thumbnail picture of this person\.?', re.I),
+          re.compile(r'\.?\s*The video it is for is titled ".*?"(?: — [^;]*)?; show that subject and its mood, without writing any of it\.?', re.I | re.S),
+          re.compile(r'^Keep the picture as it is\.?\s*', re.I))
+
+
+def own_prompt(text):
+    t = str(text or '')
+    for rx in _ADDED:
+        t = rx.sub('', t)
+    return ' '.join(t.split()).strip(' .,') + ('' if not t.strip() else '')
+
+
+def _letters_ok(data, letters):
+    """Gemini reads the lettering in the picture back; True when the title (and subtitle) are there letter for letter."""
+    norm = lambda t: re.sub(r'[\W_]+', '', str(t or '')).casefold()
+    try:
+        got = shorts._ask('Read every word of text written in this picture, exactly as it is spelled there, letter for letter and sign for sign '
+                          '(do not correct anything; Malayalam in Malayalam letters). Respond ONLY with JSON {"text":"..."}.', 0.0, images=(data,))
+    except Exception as e:
+        log.info('lettering check failed: %s', e)
+        return True
+    seen = norm(got.get('text') if isinstance(got, dict) else '')
+    return norm(letters['title']) in seen and (not letters.get('subtitle') or norm(letters['subtitle']) in seen)
+
+
+def _picture_one(pic, src, origin, prompt, text, aspect, reframe, host=None, character=None, own=None, letters=None, extra=()):
     """One thumbnail: Gemini makes the PICTURE only, changed as `prompt` asks — never a letter in it (Nishad, 2026-12-03:
     the text is rendered over the picture so it stays editable). The words go on their own layer, laid on by code at
     once (`merge_layers`) and restyled in the wizard's text editor with Thumbnail Maker's styles."""
     from google.genai import types
     from PIL import Image
     frame = f' Frame it as a {"vertical 9:16" if aspect == "9:16" else "landscape 16:9"} picture.'
-    room = ' Leave clear, uncluttered space in the upper third for a title that is added later.'
+    # Where the words go (Nishad, 2026-12-04, after a channel thumbnail he liked): a landscape keeps the people on the
+    # right and the left half dark and plain for a large title column; a vertical keeps the upper third clear.
+    room = (' Put the people in the right half of the picture, large and close; keep the left half darker and uncluttered — a dramatic, '
+            'glowing background — for a large title column that is added later.' if aspect == '16:9'
+            else ' Leave clear, uncluttered space in the upper third for a title that is added later.')
+    no_text = NO_TEXT_LINE
+    if letters:
+        # Gemini letters the title again (Nishad, 2026-12-04), in the operator's own text-style prompt, kept for every video.
+        sub_ = f' and under it, smaller: "{letters["subtitle"]}"' if letters.get('subtitle') else ''
+        room = (' Put the people in the right half of the picture, large and close; the left half carries the title.' if aspect == '16:9'
+                else ' The upper third carries the title.')
+        no_text = (f' Write this title on the picture EXACTLY as given, letter for letter — Malayalam script spelled exactly, every vowel sign '
+                   f'and conjunct as written, English words in English letters: "{letters["title"]}"{sub_}. '
+                   + (f'Lettering style: {letters["style"]}. ' if letters.get('style') else 'Bold, high-contrast thumbnail lettering. ')
+                   + ('Set it large in the left half, each line as wide as the column. ' if aspect == '16:9' else 'Set it large across the upper third. ')
+                   + 'Keep every letter fully inside the picture, never cut off at an edge. No other text, numbers, logos or watermarks.')
     photo = types.Part.from_bytes(data=pic.read_bytes(), mime_type='image/png' if pic.suffix == '.png' else 'image/jpeg')
     plain = re.sub(r'\.?\s*Make it an eye-catching YouTube thumbnail picture of this person', '', prompt)
     # The host (BUG-2106): his saved photo rides as a second picture and his saved description joins the prompt.
@@ -2733,36 +3153,62 @@ def _picture_one(pic, src, origin, prompt, text, aspect, reframe, host=None, cha
                types.Part.from_bytes(data=c_pic.read_bytes(), mime_type='image/png' if c_pic.suffix == '.png' else 'image/jpeg')] if c_pic else [])
     c_text = (' The main person in the picture is the one in the main-character reference photo' + (f': {c_desc}' if c_desc else '')
               + '. Keep that face recognisable.') if c_pic else ''
+    e_part = (['The next pictures are more people from the same video.',
+               *[types.Part.from_bytes(data=x.read_bytes(), mime_type='image/png' if x.suffix == '.png' else 'image/jpeg') for x in extra]] if extra else [])
+    e_text = (f' {"These " + str(len(extra)) + " people" if len(extra) > 1 else "That person"} from the extra pictures must be in the '
+              'thumbnail too, each recognisable, together with the person of the first picture.') if extra else ''
+    c_text += e_text
+    c_part += e_part
     h_text = ''
     if host:
         h_text = (" The channel's host, Nishad Kaippally, is also in the picture" + (', looking as he does in the host photo given last' if h_pic else '')
                   + (f': {h_desc}' if h_desc else '') + '. Draw him recognisably, as a separate person from anyone in the main picture.')
     # Gemini declines some photo edits outright (IMAGE_OTHER, BUG-2067): then the photo is only a reference, and last the
     # picture is drawn from the prompt alone.
-    tries = [
-        [photo, *c_part, *h_part, 'Make the first picture into one finished, professional YouTube thumbnail picture. ' + prompt + '.' + c_text + h_text
-         + ' Keep the same person, recognisable, the same setting and light unless told otherwise. Remove any text already in the picture.'
-         + (frame if reframe else '') + room + NO_TEXT_LINE],
-        [photo, *c_part, *h_part, 'Use the first picture only as a reference for the subject, the setting and the colours, and draw a new, finished, '
-         'professional YouTube thumbnail picture. ' + plain + '.' + c_text + h_text + frame + room + NO_TEXT_LINE],
-        [*c_part, *h_part, 'Draw a finished, professional YouTube thumbnail picture. ' + plain + '.' + c_text + h_text + frame + room + NO_TEXT_LINE],
-    ]
-    data, err = None, None
-    for contents in tries:
-        try:
-            data = _image_call(contents, aspect)
-            break
-        except ReportShortError as e:
-            err = e
-            if 'IMAGE_OTHER' not in str(e) and 'no picture came back' not in str(e):
-                raise
-    if data is None:
+    def draw(room_, no_text_):
+        tries = [
+            [photo, *c_part, *h_part, 'Make the first picture into one finished, professional YouTube thumbnail picture. ' + prompt + '.' + c_text + h_text
+             + ' Keep the same person, recognisable, the same setting and light unless told otherwise. Remove any text already in the picture.'
+             + (frame if reframe else '') + room_ + no_text_],
+            [photo, *c_part, *h_part, 'Use the first picture only as a reference for the subject, the setting and the colours, and draw a new, finished, '
+             'professional YouTube thumbnail picture. ' + plain + '.' + c_text + h_text + frame + room_ + no_text_],
+            [*c_part, *h_part, 'Draw a finished, professional YouTube thumbnail picture. ' + plain + '.' + c_text + h_text + frame + room_ + no_text_],
+        ]
+        err = None
+        for contents in tries:
+            try:
+                return _image_call(contents, aspect)
+            except ReportShortError as e:
+                err = e
+                if 'IMAGE_OTHER' not in str(e) and 'no picture came back' not in str(e):
+                    raise
         raise err
+
+    data = draw(room, no_text)
+    # Gemini's lettering is read back and must match the words exactly (Nishad, 2026-12-04: "even the English spelling
+    # is wrong"; the subtitle Analysis came out as ആനിലിസിസ്). Two more tries, then the picture is drawn without words
+    # and the words are laid on by code, which always spells them exactly.
+    if letters:
+        for _ in range(2):
+            if _letters_ok(data, letters):
+                break
+            data = draw(room, no_text)
+        else:
+            if not _letters_ok(data, letters):
+                log.info('thumbnail lettering wrong three times: the words go on by code')
+                letters = None
+                data = draw(' Put the people in the right half of the picture, large and close; keep the left half darker and uncluttered for a '
+                            'title added later.' if aspect == '16:9' else ' Leave clear, uncluttered space in the upper third for a title added later.',
+                            NO_TEXT_LINE)
     new = _new_stem(src['runId'], src['itemId'], src['lang'], aspect)
     Image.open(io.BytesIO(data)).convert('RGB').save(THUMBS / f'{new}.base.png')
     _save_layers(new, {**src, 'aspect': aspect, 'base': f'{new}.base.png', 'text': text, 'style': thumb_style_default(),
-                       'changePrompt': prompt, 'from': origin, 'merged': False})
-    merge_layers(new)
+                       'changePrompt': prompt if own is None else own, 'from': origin, 'merged': bool(letters),
+                       **({'lettered': True, 'subtitle': letters.get('subtitle') or '', 'textStyle': letters.get('style') or ''} if letters else {})})
+    if letters:
+        Image.open(THUMBS / f'{new}.base.png').convert('RGB').save(THUMBS / f'{new}.jpg', 'JPEG', quality=92)
+    else:
+        merge_layers(new)
     _logo_mark(Image.open(THUMBS / f'{new}.jpg').convert('RGB')).save(THUMBS / f'{new}.jpg', 'JPEG', quality=92)
     return new
 
@@ -2910,7 +3356,7 @@ def save_canvas(vid, name, image, layer):
         im = im.resize(base.size, Image.LANCZOS)
     _logo_mark(im).save(THUMBS / f'{stem}.jpg', 'JPEG', quality=92)
     text = '\n'.join(' '.join(ln.split()) for ln in str(layer.get('text') or '').splitlines() if ln.strip())
-    _save_layers(stem, {**lay, 'text': text, 'canvas': {k: layer.get(k) for k in ('style', 'styleName', 'x', 'y', 'scale', 'angle', 'width', 'font')},
+    _save_layers(stem, {**lay, 'text': text, 'canvas': {k: layer.get(k) for k in ('style', 'styleName', 'subtitle', 'x', 'y', 'scale', 'angle', 'width', 'font')},
                         'merged': True, 'by': 'canvas', 'at': time.time()})
     _, plans = _video_plans(vid)
     for p in plans:
@@ -2947,7 +3393,7 @@ def thumb_layers_brief(plans, stem):
     base = bool(lay.get('base')) and (THUMBS / lay['base']).is_file()
     return {'base': base, 'baseUrl': f'/media/thumbs/{lay["base"]}' if base else '', 'text': lay.get('text') or '', 'style': lay.get('style') or '', 'merged': bool(lay.get('merged')),
             'canRebuild': _thumb_src(plans, stem) is not None, 'canText': base or stem.startswith('own-'),
-            'change': lay.get('changePrompt') or lay.get('edit') or '', 'pair': (_pair_of(stem) + '.jpg') if _pair_of(stem) else '',
+            'change': own_prompt(lay.get('changePrompt') or lay.get('edit') or ''), 'pair': (_pair_of(stem) + '.jpg') if _pair_of(stem) else '',
             # The wizard's text editor reopens a thumbnail exactly as it left it (2026-12-03).
             'canvas': lay.get('canvas') or None, 'aspect': lay.get('aspect') or ('16:9' if '-h-' in stem else '9:16')}
 
@@ -3459,7 +3905,10 @@ def render(v, pid, progress, preview=None):
     if len(groups) == 1 and total > shorts.LIMIT and not preview:
         raise ReportShortError(f'This short would run {total:.0f} s: shorten the script or the range (a Short is under 3:00).')
 
-    work = shorts.fresh_work(f'rshort-{v["id"]}-{pid}')
+    # A preview works in its own folder: one shared with the render (or another preview) was emptied under it when the
+    # other started ("seg4_0.ass: No such file", P50 point 5, 2026-12-04).
+    pv = f'-pv-{str(preview["itemId"]).replace(".", "_")}' if preview else ''
+    work = shorts.fresh_work(f'rshort-{v["id"]}-{pid}{pv}')
     for stem in {SUB_FONT, HEAD_FONT, BODY_FONT}:
         f = shorts._font_file(stem)
         if f:
@@ -3490,18 +3939,36 @@ def render(v, pid, progress, preview=None):
     # module; without Demucs the clip is used as it is and the log says so.
     strip = bool(opts.get('stripMusic', True))
 
-    def clean(s0, sd):
+    def voc(s0, sd):
+        """The clip's music-free module path, and the cut (or blurred copy) it is made from."""
         base = blurred(s0, sd) if blur else None
         out = MODULES / f'voc-{_fingerprint({"src": _stat(base or src), "range": None if base else [s0, sd], "v": 1})[:24]}.mp4'
         if out.is_file() and out.stat().st_size:
-            return out
+            return out, None
         MODULES.mkdir(parents=True, exist_ok=True)
         cut = base
         if not cut:
             cut = MODULES / f'cut-{_fingerprint({"src": _stat(src), "range": [s0, sd], "v": 1})[:24]}.mp4'
             if not (cut.is_file() and cut.stat().st_size):
-                paths_run([tool('ffmpeg'), '-y', '-v', 'error', '-ss', f'{s0:.3f}', '-t', f'{sd:.3f}', '-i', str(src), '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '14',
+                paths_run([tool('ffmpeg'), '-y', '-v', 'error', '-ss', f'{s0:.3f}', '-t', f'{sd:.3f}', '-i', str(src), *venc(14),
                            '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-b:a', '192k', str(cut)], check=True, capture_output=True, creationflags=NO_WINDOW)
+        return out, cut
+
+    def clean_all():
+        """Every clip this render plays, its music taken out in ONE Demucs run (BUG-2147). A failure here is logged and
+        each clip then tries on its own, as before."""
+        ranges = [(union[0], union[1] - union[0])] if one_clip else [
+            (sg['range'][0], sg['range'][1] - sg['range'][0]) for g in groups if not g.get('insert') and not skip(g) for sg in g['segments']]
+        pairs = [(cut, out) for out, cut in (voc(s0, sd) for s0, sd in dict.fromkeys(ranges)) if cut]
+        try:
+            privacy.strip_music_many(pairs, progress)
+        except Exception as e:
+            log.warning('music not removed in one run (%d clips): %s', len(pairs), e)
+
+    def clean(s0, sd):
+        out, cut = voc(s0, sd)
+        if not cut:
+            return out
         try:
             privacy.strip_music(cut, out, progress)
         except Exception as e:
@@ -3530,6 +3997,8 @@ def render(v, pid, progress, preview=None):
         progress(f'Nothing changed since the render of {time.strftime("%d %b %H:%M", time.localtime(same["at"]))} — kept')
         shorts.save_plan(v['id'], pid, renders=[same] + [x for x in p.get('renders') or [] if x is not same])
         return
+    if strip:
+        clean_all()
 
     norm = 'aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo'
     full = bool(opts.get('fullRes'))
@@ -3539,8 +4008,17 @@ def render(v, pid, progress, preview=None):
     # A preview's modules live apart, so the render's clean-up of unused modules never takes them.
     mod_dir = MODULES / 'preview' if preview else MODULES
     mod_dir.mkdir(parents=True, exist_ok=True)
-    enc = ['-c:v', 'libx264', '-preset', 'ultrafast' if preview else 'veryfast', '-crf', '30' if preview else '12', '-pix_fmt', 'yuv420p', '-r', '30', '-c:a', 'pcm_s16le']
+    enc = [*venc(30 if preview else 12, 'ultrafast' if preview else 'veryfast'), '-pix_fmt', 'yuv420p', '-r', '30', '-c:a', 'pcm_s16le']
     made, reused = [], []
+    part_at = [None, (0, 0)]   # the part being worked on and the counts when it started
+
+    def said_part():
+        # Each part says whether it was made new or reused from the last render (2026-12-04).
+        if part_at[0] is None or preview or len(groups) < 2:
+            return
+        m, u = len(made) - part_at[1][0], len(reused) - part_at[1][1]
+        progress(f'Part {part_at[0] + 1} of {len(groups)}: ' + ('reused from the last render' if not m else f'{m} piece{"s" if m != 1 else ""} made new' + (f', {u} reused' if u else '')))
+        part_at[0] = None
 
     def module(kind, key, inputs, graph, before=None):
         out = mod_dir / f'{kind}-{_fingerprint({"key": key, "graph": graph, "v": MODULE_V})[:24]}.mov'
@@ -3574,7 +4052,9 @@ def render(v, pid, progress, preview=None):
         if skip(g):
             lseg = segs_all[0] if one_clip else (g['segments'][-1] if g.get('segments') else lseg)
             continue
-        progress('Rendering the preview' if preview else f'Rendering part {gi + 1} of {len(groups)}' if len(groups) > 1 else 'Rendering the report short')
+        said_part()
+        part_at[0], part_at[1] = gi, (len(made), len(reused))
+        progress('Rendering the preview' if preview else f'Part {gi + 1} of {len(groups)}…' if len(groups) > 1 else 'Rendering the report short')
         if g.get('insert'):
             ins = Path(g['insert'])
             dur = float(g['dur'])
@@ -3636,7 +4116,7 @@ def render(v, pid, progress, preview=None):
         if mp:
             pics = [x for x in pics if x['to'] <= mp['from'] or x['from'] >= mp['to']]
             clips = [x for x in clips if x['to'] <= mp['from'] or x['from'] >= mp['to']]
-        pic_in, pic_g, cur = [], [], 'c0'
+        pic_in, pic_g, cur, cred_in = [], [], 'c0', []
         for j, x in enumerate(pics):
             d = x['to'] - x['from']
             pic_in += ['-loop', '1', '-framerate', '30', '-t', f'{d:.3f}', '-i', str(shorts.pic_path(x['url']))]
@@ -3647,12 +4127,27 @@ def render(v, pid, progress, preview=None):
                 fill = (f'[{2 + j}:v]split[pa{j}][pb{j}];[pa{j}]{cover},gblur=sigma=40,eq=brightness=-0.25[pg{j}];'
                         f'[pb{j}]scale={W}:-2,setsar=1[pf{j}];[pg{j}][pf{j}]overlay=0:(H-h)/2,')
             # Upscaled 2x first so zoompan's whole-pixel steps don't make the slow zoom judder.
-            zoom = (f"scale={W * 2}:{H * 2},zoompan=z='min(1+{PIC_ZOOM / 30:.6f}*on,{PIC_ZOOM_MAX})':"
+            nf = max(1, round(d * 30))
+            ef = max(1, min(round(PIC_ZOOM_IN * 30), nf // 3))
+            zz = PIC_ZOOM_HOLD - 1
+            zoom = (f"scale={W * 2}:{H * 2},zoompan=z='if(lt(on,{ef}),1+{zz:.4f}*on/{ef},if(gt(on,{nf - ef}),1+{zz:.4f}*max(0,{nf}-on)/{ef},{PIC_ZOOM_HOLD}))':"
                     f"x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=1:s={W}x{H}:fps=30,")
-            pic_g.append(f'{fill}{zoom}format=rgba,fade=t=in:st=0:d=0.3:alpha=1,fade=t=out:st={max(0.0, d - 0.3):.3f}:d=0.3:alpha=1,'
+            fd = ef / 30
+            pic_g.append(f'{fill}{zoom}format=rgba,fade=t=in:st=0:d={fd:.3f}:alpha=1,fade=t=out:st={max(0.0, d - fd):.3f}:d={fd:.3f}:alpha=1,'
                          f'setpts=PTS-STARTPTS+{x["from"]:.3f}/TB[p{j}]')
             pic_g.append(f'[{cur}][p{j}]overlay=x=0:y=0:eof_action=pass:format=auto[c{j + 1}]')
             cur = f'c{j + 1}'
+        # Each picture's credit, small at the bottom while it shows.
+        for j, x in enumerate(pics):
+            cf = credit_png(work / f'credit{gi}_{j}.png', pic_credit(x['url']), W)
+            if not cf:
+                continue
+            k = 2 + len(pics) + len(clips) + (1 if mp else 0) + len(cred_in)
+            cred_in.append((cf, x['to'] - x['from']))
+            pic_g.append(f'[{k}:v]format=rgba,fade=t=in:st=0:d=0.3:alpha=1,fade=t=out:st={max(0.0, x["to"] - x["from"] - 0.3):.3f}:d=0.3:alpha=1,'
+                         f'setpts=PTS-STARTPTS+{x["from"]:.3f}/TB[cr{j}]')
+            pic_g.append(f'[{cur}][cr{j}]overlay=x=0:y=H-h-{round(H * 0.035)}:eof_action=pass:format=auto[ck{j}]')
+            cur = f'ck{j}'
         for j, x in enumerate(clips):
             k, d = 2 + len(pics) + j, x['to'] - x['from']
             pic_in += ['-i', str(_media(x['url']))]
@@ -3667,12 +4162,14 @@ def render(v, pid, progress, preview=None):
             pic_g.append(f'[{k}:v]{mscale}format=rgba,fade=t=in:st=0:d=0.25:alpha=1,setpts=PTS-STARTPTS+{mp["from"]:.3f}/TB[mp]')
             pic_g.append(f'[{cur}][mp]overlay=x=(W-w)/2:y=(H-h)/2:eof_action=pass:format=auto[cm]')
             cur = 'cm'
+        for cf, d in cred_in:
+            pic_in += ['-loop', '1', '-framerate', '30', '-t', f'{d:.3f}', '-i', str(cf)]
         graph = (f'[0:v]crop={cw}:{ch}:{left}:{cy},scale={W}:{H},setsar=1,gblur=sigma=30,eq=brightness=-0.30:saturation=0.7,fps=30,'
                  f'format=yuv420p,ass=filename=card{gi}.ass:fontsdir=.:shaping=complex[c0];' + ''.join(g_ + ';' for g_ in pic_g) +
                  f'[{cur}]format=yuv420p,fade=t=in:d={FADE:.3f},fade=t=out:st={card - FADE:.3f}:d={FADE:.3f}[vc];'
                  f'[1:a]{norm},adelay={int(LEAD * 1000)}:all=1,apad=whole_dur={card:.3f},atrim=duration={card:.3f}[ac]')
         parts_of.append(module('card', {'src': _stat(src), 'still': at, 'voice': _stat(voice_fs[gi]), 'ass': ass(f'card{gi}.ass'),
-                                        'pics': [[_stat(shorts.pic_path(x['url'])), x['from'], x['to']] for x in pics],
+                                        'pics': [[_stat(shorts.pic_path(x['url'])), x['from'], x['to'], pic_credit(x['url'])] for x in pics],
                                         'clips': [[_stat(_media(x['url'])), x['from'], x['to']] for x in clips],
                                         'map': [_stat(mp_f), mp['from']] if mp else None},
                                ['-loop', '1', '-framerate', '30', '-t', f'{card:.3f}', '-i', str(still), '-i', str(voice_fs[gi]), *pic_in], graph,
@@ -3703,7 +4200,10 @@ def render(v, pid, progress, preview=None):
                                 *(['-i', str(ding)] if dings else [])], graph,
                                before=lambda at=at, still=still: paths_run([*ff, '-ss', f'{at:.3f}', '-i', str(src), '-frames:v', '1', str(still)],
                                                                            check=True, capture_output=True, creationflags=NO_WINDOW)))
+    said_part()
     log.info('report short %s: %d modules made, %d reused', pid, len(made), len(reused))
+    # Shown in the Render log: only what changed is made again; the rest comes from the last render.
+    progress(f'Joining: {len(made)} part{"s" if len(made) != 1 else ""} made new, {len(reused)} reused from the last render')
 
     # ── the join: every chunk, outro; score and watermark over it ──
     progress('Joining the parts' if len(groups) > 1 else 'Finishing the report short')
@@ -3753,20 +4253,30 @@ def render(v, pid, progress, preview=None):
     out_dir.mkdir(parents=True, exist_ok=True)
     out = out_dir / (f'v{v["id"]}-p{pid}-{re.sub(r"[^0-9.]", "", preview["itemId"])}-{int(time.time())}.mp4' if preview
                      else f'v{v["id"]}-r{pid}-{int(time.time())}.mp4')
-    quality = ['-preset', 'veryfast', '-crf', '30'] if preview else ['-preset', 'medium', '-crf', '19'] if full else ['-preset', 'veryfast', '-crf', '21']
+    # The GPU (BUG-2150): a 35-minute join took 7.5 min on NVENC against ~50 on the CPU at -preset medium.
+    quality = venc(30, 'veryfast', ':0') if preview else venc(19, 'medium', ':0') if full else venc(21, 'veryfast', ':0')
     paths_run([*ff, *inputs, '-/filter_complex', 'graph.txt',
-                    '-map', vmap, '-map', amap, '-c:v:0', 'libx264', *quality,
+                    '-map', vmap, '-map', amap, *quality,
                     '-pix_fmt:v:0', 'yuv420p', '-r:v:0', '30', '-c:a', 'aac', '-b:a', '128k' if preview else '192k', '-movflags', '+faststart', str(out)],
                    check=True, capture_output=True, cwd=str(work), creationflags=NO_WINDOW)
     shutil.rmtree(work, ignore_errors=True)
     if preview:
         return out
     p = shorts.get_plan(db.get_video(v['id']), pid)
-    renders = [{'url': f'/media/shorts/{out.name}', 'length': round(total, 2), 'saved': '', 'at': time.time(), 'full': full,
-                'source': f'{vw}x{vh}', 'hash': fp, 'modules': [x.name for x in parts_of], 'takes': [_stat(f) for f in take_fs if f],
+    renders = [{'url': f'/media/shorts/{out.name}', 'length': round(total, 2), 'saved': '', 'at': time.time(), 'full': full, 'oneClip': bool(one_clip),
+                'source': f'{vw}x{vh}', 'hash': fp, 'blur': bool(blur), 'modules': [x.name for x in parts_of], 'takes': [_stat(f) for f in take_fs if f],
                 'welcome': _stat(welcome_f) if welcome_f else None}] + (p.get('renders') or [])
     shorts.save_plan(v['id'], pid, renders=renders, length=round(total, 2))
-    shorts.patch_report(v['id'], pid, renderLen=round(total, 2))   # decides the YouTube thumbnail's shape (BUG-2088)
+    # Where each part starts in the finished video: the description's YouTube chapters (Nishad, 2026-12-04).
+    chapters, at = ([[0.0, (r.get('welcome') or {}).get('heading') or 'Intro']] if wdur else []), wdur
+    for gi, g in enumerate(groups):
+        name = (g.get('name') or 'Video') if g.get('insert') else ((voices[gi] or {}).get('heading') or g.get('tag') or f'Point {gi + 1}')
+        chapters.append([round(at, 2), name])
+        at += lengths[gi]
+    if sdur:
+        chapters.append([round(at, 2), 'സ്കോർ' if (r.get('lang') or r.get('language')) == 'Malayalam' else 'The score'])
+    # renderLen decides the YouTube thumbnail's shape (BUG-2088)
+    shorts.patch_report(v['id'], pid, renderLen=round(total, 2), chapters=chapters)
     # Modules no render uses any more are deleted (renders are made one at a time, so none is mid-use).
     used = {m for vv in db.list_videos() for pp in vv.get('plans') or [] for rr in pp.get('renders') or [] for m in rr.get('modules') or []}
     for f in MODULES.glob('*.mov'):
@@ -3912,11 +4422,35 @@ SCORE_ROWS = (('FALSE', 'False claims', 'തെറ്റായ അവകാശ�
               ('DODGED', 'Dodged questions', 'ഒഴിഞ്ഞുമാറിയ ചോദ്യങ്ങൾ'), ('CONTRADICTION', 'Contradictions', 'സ്വയം വിരുദ്ധം'))
 SCORE_TEXT = {'English': {'title': 'PROGRESS REPORT', 'total': 'Total',
                           'intro': 'Before you go, the progress report for this masterpiece.',
-                          'outro': 'That is {n} problems in one single video. Truly outstanding work. Take a bow.'},
+                          'outro': 'That is {n} problems in one single video. {closer}'},
               'Malayalam': {'title': 'പ്രോഗ്രസ് റിപ്പോർട്ട്', 'total': 'ആകെ',
                             'intro': 'പോകുന്നതിന് മുമ്പ്, ഈ മഹത്തായ വീഡിയോയുടെ progress report.',
-                            'outro': 'ഒറ്റ വീഡിയോയിൽ ആകെ {n} പ്രശ്നങ്ങൾ. ഗംഭീര പ്രകടനം. അഭിനന്ദനങ്ങൾ.'}}
+                            'outro': 'ഒറ്റ വീഡിയോയിൽ ആകെ {n} പ്രശ്നങ്ങൾ. {closer}'}}
 SCORE_TONE = 'sarcastic'
+# The score's last line, one per video and never one of the last few used (Nishad, 2026-12-04: "ഗംഭീര പ്രകടനം" in every
+# video). Read in the sarcastic tone; dry, never abusive.
+SCORE_CLOSERS = {
+    'Malayalam': ['കൊള്ളാം, നന്നായിരിക്കുന്നു.', 'വളരെ മികച്ച പ്രകടനം.', 'സ്വാഭാവികം.', 'Fantastic മച്ചാനേ!', 'വീണ്ടും വരില്ലേ ഇതുവഴി?',
+                  'ഗംഭീര പ്രകടനം. അഭിനന്ദനങ്ങൾ.', 'ഇതൊരു record ആണോ എന്ന് ഒന്ന് നോക്കണം.', 'അടുത്ത വീഡിയോയ്ക്കായി കാത്തിരിക്കുന്നു.',
+                  'Nobel സമ്മാനം ഉടൻ പ്രതീക്ഷിക്കാം.', 'ഇത്രയും ഒറ്റ വീഡിയോയിൽ ഒതുക്കിയതിന് ഒരു കൈയടി.', 'ശാസ്ത്രം ഇത്രയും ചിരിച്ചിട്ടില്ല.',
+                  'Consistency-ക്ക് ഫുൾ മാർക്ക്.'],
+    'English': ['Truly outstanding work. Take a bow.', 'A new personal best.', 'Nobel committee, take note.', 'Same time next week?',
+                'Science thanks you for the material.', 'Remarkable consistency.', 'We cannot wait for the sequel.', 'Full marks for effort.'],
+}
+RECENT_CLOSERS = 6
+
+
+def score_closer(r, lang):
+    """This video's closing line: the one it already has while it is still on the list, else one not used lately."""
+    import random
+    pool = SCORE_CLOSERS.get(lang) or SCORE_CLOSERS['English']
+    had = (r.get('scoreVoice') or {}).get('closer')
+    if had in pool:
+        return had
+    recent = db.get_setting(f'scoreClosers:{lang}') or []
+    pick = random.choice([c for c in pool if c not in recent] or pool)
+    db.set_setting(f'scoreClosers:{lang}', (recent + [pick])[-RECENT_CLOSERS:])
+    return pick
 
 
 def score_rows(r):
@@ -3942,7 +4476,8 @@ def score_voice(r, rows, opts):
     lang = r.get('lang') or r.get('language') or 'English'
     t = SCORE_TEXT.get(lang, SCORE_TEXT['English'])
     lines = [f'{label}: {n}.' for _, label, n in rows]
-    text = ' '.join([t['intro'], *lines, t['outro'].format(n=sum(n for *_, n in rows)), plug_line(lang)])
+    closer = score_closer(r, lang)
+    text = ' '.join([t['intro'], *lines, t['outro'].format(n=sum(n for *_, n in rows), closer=closer), plug_line(lang)])
     v = narrate(text, lang, {**opts, 'tone': SCORE_TONE})
     words = v.get('words') or []
     at, i = [], 0
@@ -3953,7 +4488,7 @@ def score_voice(r, rows, opts):
         i += 1
     step = v['dur'] / (len(rows) + 2)
     at = [a if a is not None else step * (k + 1) for k, a in enumerate(at)]
-    return {**v, 'rows': [[k, label, n] for k, label, n in rows], 'at': at, 'lang': lang}
+    return {**v, 'rows': [[k, label, n] for k, label, n in rows], 'at': at, 'lang': lang, 'closer': closer}
 
 
 def score_ass(path, sv, dur):
@@ -4215,6 +4750,19 @@ def refresh_references(vid, pid):
     return package_state(vid, pid)
 
 
+def yt_text(text, max_bytes=None):
+    """Text YouTube accepts (2026-12-04, P50: "invalid video description"): no HTML — a study title from the journal
+    database came as "<i>Planck</i> … Astronomy &amp; Astrophysics" — and no < or > at all, entities read back to letters,
+    and under its byte limit (5000 bytes for a description: Malayalam is 3 bytes a letter, so characters are not the measure)."""
+    import html as _html
+    t = _html.unescape(re.sub(r'<[^>]{0,200}>', '', str(text or ''))).replace('<', '‹').replace('>', '›')
+    if max_bytes:
+        b = t.encode('utf-8')
+        if len(b) > max_bytes:
+            t = b[:max_bytes].decode('utf-8', 'ignore').rsplit('\n', 1)[0]
+    return t
+
+
 def _ref_lines(refs, lang, mentions=None, links=None):
     """The numbered studies, then the named sources, under one heading — '' when there is nothing to say."""
     mentions = [m for m in (mentions or []) if m]
@@ -4226,19 +4774,42 @@ def _ref_lines(refs, lang, mentions=None, links=None):
 
 
 def _context(p):
-    """What the short says, for writing its title and description: each point's verdict, heading and body."""
+    """What the rendered video holds, for writing its title and description (Nishad, 2026-12-04: written from the video
+    as made): the welcome, then per point the speaker's own words in its clips and the narration as voiced, and the
+    progress report's numbers."""
     r = p['report']
     lang = r.get('lang') or r.get('language') or 'English'
+    run = db.get_run(r['runId'])
+    rec = db.get_record(run['record_id']) or {}
+    lines = rec.get('lines') or []
+    voices = r.get('voices') or []
     rows = []
-    for g in (g for g in _groups(p) if not g.get("insert")):
+    w = r.get('welcome') or {}
+    import takes
+    # What he SAID in the approved take, never the teleprompter text; the text only when no take is used.
+    said = ((r.get('takes') or {}).get(WELCOME) or {}).get('said') if takes.used(r, WELCOME) else None
+    if said or (w.get('body') or '').strip():
+        rows.append(f'Welcome (the host on camera): {(said or w["body"]).strip()[:500]}')
+    k = 0
+    for g in _groups(p):
+        if g.get('insert'):
+            rows.append(f'- An inserted video: {g.get("name") or ""}')
+            continue
+        vo = voices[k] if k < len(voices) else {}
+        k += 1
         try:
             sc = script(r['runId'], g['itemId'], lang)
         except analysis.AnalysisError:
-            continue
-        rows.append(f'- [{g["tag"]}] {g["speaker"]}: {sc.get("heading") or ""} — {(sc.get("body") or "")[:600]}')
-    run = db.get_run(r['runId'])
-    rec = db.get_record(run['record_id'], full=False) or {}
-    return lang, rec, '\n'.join(rows)
+            sc = {}
+        said = ' '.join(str(ln.get('text') or '') for sg in g.get('segments') or [] for ln in lines
+                        if sg['range'][0] - 0.5 <= float(ln.get('t') or 0) < sg['range'][1])
+        rows.append(f'- [{g["tag"]}] {g["speaker"]} says in the clip: "{said[:500]}"\n  The narration: '
+                    f'{vo.get("heading") or sc.get("heading") or ""} — {(vo.get("body") or sc.get("body") or "")[:900]}')
+    if r.get('scoreFor'):
+        sr = score_rows(r)
+        if sr:
+            rows.append('The progress report at the end: ' + ', '.join(f'{n} {label}' for _k, label, n in sr))
+    return lang, {x: rec.get(x) for x in ('title', 'url')}, '\n'.join(rows)
 
 
 def package_state(vid, pid):
@@ -4558,6 +5129,7 @@ def audio_state(vid, pid):
     ids = r.get('itemIds') or [r['itemId']]
     voices = r.get('voices') or []
     s = _scripts(r['runId'])
+    good = lessons.good_ids(vid, pid)
     out = []
     for k, iid in enumerate(ids):
         run, _, it = report_item(r['runId'], iid)
@@ -4568,7 +5140,7 @@ def audio_state(vid, pid):
                  else 'unknown' if not kept.get('src') else 'current')
         out.append({'itemId': iid, 'reportHeading': _clean(it.get('headline')), 'reportText': _clean(it.get('text')),
                     'heading': sc.get('heading') or '', 'body': sc.get('body') or '', 'edited': bool((kept or {}).get('edited')),
-                    'state': state, 'tone': (r.get('tones') or {}).get(iid) or '', 'voice': vo.get('url') or '',
+                    'state': state, 'good': iid in good, 'tone': (r.get('tones') or {}).get(iid) or '', 'voice': vo.get('url') or '',
                     'picPrompt': (r.get('picPrompts') or {}).get(iid) or '',
                     'pics': [{**x, 'at': (lambda t: t[0] if t else None)(place_pic(vo, x['mention'])) if vo else None}
                              for x in (r.get('addPics') or {}).get(iid) or []], 'dur': vo.get('dur'), 'voiceHeading': vo.get('heading') or '',
@@ -4579,6 +5151,11 @@ def audio_state(vid, pid):
                     # What the scene plan shows on this point and the tone it rated (BUG-2117, BUG-2115).
                     'scene': scenes.brief(r, iid), 'autoTone': (r.get('autoTones') or {}).get(iid) or ''})
     w = r.get('welcome') or {}
+    if not (w.get('body') or '').strip() and out:
+        try:
+            w = welcome_draft(vid, pid)
+        except Exception as e:
+            log.warning('intro draft for %s/%s failed: %s', vid, pid, e)
     return {'lang': lang, 'runId': r['runId'], 'points': out, 'settings': settings_diff(r), 'tones': list(tts.TONES),
             # Point 0: the welcome the operator records on camera, played before the first clip; its teleprompter text.
             'welcome': {'itemId': WELCOME, 'heading': w.get('heading') or '', 'body': w.get('body') or ''},
@@ -4638,6 +5215,8 @@ def set_point_tone(vid, pid, iid, tone):
         raise ReportShortError('That point is not in this short.')
     if tone and tone not in tts.TONES:
         raise ReportShortError(f'Unknown tone: {tone}')
+    lessons.log_edit('tone', (r.get('tones') or {}).get(iid) or (r.get('autoTones') or {}).get(iid) or 'settings default', tone or 'settings default',
+                     vid, pid, iid, context=script(r['runId'], iid, r.get('lang') or r.get('language')).get('heading') or '')
     tones = {k: v for k, v in (r.get('tones') or {}).items() if k != iid}
     if tone:
         tones[iid] = tone
@@ -4652,6 +5231,52 @@ def _point(vid, pid, iid):
     return r
 
 
+# Every narration picture carries its credit, drawn small at the bottom while it shows (Nishad, 2026-12-04): Commons
+# pictures name their author and licence, a pasted link its website. Kept per picture file as setting `credit:<url>`.
+def set_credit(url, text):
+    text = ' '.join(re.sub(r'<[^>]+>', ' ', str(text or '')).split())[:140]
+    if text:
+        db.set_setting(f'credit:{url}', text)
+
+
+def pic_credit(url):
+    """The credit line for a picture; an older Commons picture without one is credited to Commons."""
+    have = db.get_setting(f'credit:{url}')
+    if have:
+        return str(have)
+    return 'Wikimedia Commons' if Path(str(url)).name.startswith('cm-') else ''
+
+
+def _commons_credit(meta):
+    meta = meta or {}
+    artist = ' '.join(re.sub(r'<[^>]+>', ' ', str((meta.get('Artist') or {}).get('value') or '')).split())[:60]
+    lic = str((meta.get('LicenseShortName') or {}).get('value') or '')
+    return ' · '.join(x for x in (artist, lic, 'Wikimedia Commons') if x)
+
+
+def credit_png(out, text, width):
+    """The credit line as a transparent strip: small light text with a soft shadow, right-aligned. None without text."""
+    from PIL import Image, ImageDraw, ImageFilter, ImageFont
+    text = ' '.join(str(text or '').split())
+    if not text:
+        return None
+    size = max(14, round(width * 0.02))
+    f = shorts._font_file('NotoSansMalayalam-Bold') or shorts._font_file(BODY_FONT)
+    font = ImageFont.truetype(str(f), size) if f else ImageFont.load_default()
+    label = f'Image: {text}'
+    h = round(size * 1.8)
+    im = Image.new('RGBA', (width, h), (0, 0, 0, 0))
+    d = ImageDraw.Draw(im)
+    w = d.textlength(label, font=font)
+    x, y = max(8, width - w - round(width * 0.04)), round(size * 0.3)
+    shadow = Image.new('RGBA', im.size, (0, 0, 0, 0))
+    ImageDraw.Draw(shadow).text((x + 2, y + 2), label, font=font, fill=(0, 0, 0, 230))
+    im = Image.alpha_composite(im, shadow.filter(ImageFilter.GaussianBlur(2)))
+    ImageDraw.Draw(im).text((x, y), label, font=font, fill=(235, 235, 235, 235))
+    im.save(out)
+    return out
+
+
 def _commons(query, n=6):
     """Up to `n` pictures from Wikimedia Commons for `query`, fetched into media/pics (900 px JPEG) → [{url, title}]."""
     import requests
@@ -4664,7 +5289,7 @@ def _commons(query, n=6):
         try:
             r = requests.get('https://commons.wikimedia.org/w/api.php', headers={'User-Agent': WIKI_UA}, timeout=20, params={
                 'action': 'query', 'generator': 'search', 'gsrsearch': f'{query} filetype:bitmap', 'gsrnamespace': 6, 'gsrlimit': n + 4,
-                'prop': 'imageinfo', 'iiprop': 'url|mime', 'iiurlwidth': 900, 'format': 'json'})
+                'prop': 'imageinfo', 'iiprop': 'url|mime|extmetadata', 'iiextmetadatafilter': 'Artist|LicenseShortName', 'iiurlwidth': 900, 'format': 'json'})
             if r.status_code == 200 and 'json' in (r.headers.get('content-type') or ''):
                 j = r.json()
                 break
@@ -4689,6 +5314,7 @@ def _commons(query, n=6):
         except Exception as e:
             log.info('commons picture %s failed: %s', src, e)
             continue
+        set_credit(f'/media/pics/{f.name}', _commons_credit(ii.get('extmetadata')))
         out.append({'url': f'/media/pics/{f.name}', 'title': re.sub(r'^File:|\.\w+$', '', pg.get('title') or '')})
         if len(out) >= n:
             break
@@ -4698,6 +5324,8 @@ def _commons(query, n=6):
 def _candidates(query):
     """The Wikipedia article's own picture first (logos and portraits live there, not on Commons), then Commons."""
     lead = wiki_picture(query)
+    if lead and not db.get_setting(f'credit:{lead["url"]}'):
+        set_credit(lead['url'], 'Wikipedia')
     return ([{'url': lead['url'], 'title': f"{lead['title']} (Wikipedia)"}] if lead else []) + [c for c in _commons(query) if not lead or c['url'] != lead['url']]
 
 
@@ -4719,7 +5347,8 @@ def _url_picture(url):
     if m and ('wikimedia.org' in u.netloc or 'wikipedia.org' in u.netloc):
         title = m.group(1).replace('_', ' ')
         j = requests.get('https://commons.wikimedia.org/w/api.php', headers=hdr, timeout=20, params={
-            'action': 'query', 'titles': title, 'prop': 'imageinfo', 'iiprop': 'url', 'iiurlwidth': 1200, 'format': 'json'}).json()
+            'action': 'query', 'titles': title, 'prop': 'imageinfo', 'iiprop': 'url|extmetadata', 'iiextmetadatafilter': 'Artist|LicenseShortName',
+            'iiurlwidth': 1200, 'format': 'json'}).json()
         ii = next(((pg.get('imageinfo') or [{}])[0] for pg in ((j.get('query') or {}).get('pages') or {}).values()), {})
         src = ii.get('thumburl') or ii.get('url')
         if not src:
@@ -4727,7 +5356,11 @@ def _url_picture(url):
     r = requests.get(src, headers=hdr, timeout=40)
     if r.status_code != 200:
         raise ReportShortError(f'That link answered HTTP {r.status_code}.')
+    site = ''
     if 'html' in (r.headers.get('content-type') or ''):
+        sn = (re.search(r'''<meta[^>]+property=["']og:site_name["'][^>]+content=["']([^"']+)''', r.text)
+              or re.search(r'''<meta[^>]+content=["']([^"']+)["'][^>]+property=["']og:site_name''', r.text))
+        site = sn.group(1) if sn else ''
         og = (re.search(r'''<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)''', r.text)
               or re.search(r'''<meta[^>]+content=["']([^"']+)["'][^>]+property=["']og:image''', r.text))
         if not og:
@@ -4742,6 +5375,7 @@ def _url_picture(url):
     f = shorts.PICS / f'url-{hashlib.sha1(url.encode("utf-8")).hexdigest()[:16]}.jpg'
     im.save(f, 'JPEG', quality=90)
     name = title or Path(unquote(urlparse(src).path)).name or u.netloc
+    set_credit(f'/media/pics/{f.name}', _commons_credit(ii.get('extmetadata')) if title else (site or u.netloc.removeprefix('www.')))
     return {'url': f'/media/pics/{f.name}', 'title': re.sub(r'^File:|\.\w+$', '', name)[:120]}
 
 
@@ -4750,8 +5384,6 @@ def picture_search(vid, pid, iid, prompt):
     at which spoken word each picture goes; Commons is searched and the results come back to be picked from. The
     prompt is kept on the short. Nothing is added until the operator picks."""
     prompt = ' '.join(str(prompt or '').split())
-    if not prompt:
-        raise ReportShortError('Type what pictures to show.')
     r = _point(vid, pid, iid)
     lang = r.get('lang') or r.get('language')
     sc = script(r['runId'], iid, lang)
@@ -4773,15 +5405,24 @@ def picture_search(vid, pid, iid, prompt):
     asked = URL_RE.sub(_link, prompt)
     if not linked and failed and not URL_RE.sub('', prompt).strip():
         raise ReportShortError(failed[0])
+    # An empty box (Nishad, 2026-12-04): Gemini reads the narration itself and picks what a viewer should SEE — a citation
+    # is no picture (a journal's figures are not on Commons), so it is turned into the thing the study is about.
+    want = ('The operator asks: "' + asked + '". ' if asked else
+            'Nobody said what to show: choose it from the narration — the concrete things a viewer should SEE while it is said '
+            '(an anatomical diagram, an organism, a named person, a place, an object, a historical photograph). A study or '
+            'paper named in it is not a picture: show what the study is about instead (e.g. "vertebrate and octopus eye '
+            'diagram", not the journal). ')
     raw = shorts._ask(
-        'A narrated video card gets pictures on screen while the voice speaks. The operator asks: "' + asked + '". '
+        'A narrated video card gets pictures on screen while the voice speaks. ' + want +
         'The narration (in ' + str(lang) + '): "' + text[:3000] + '". For each picture asked for, give "query": a short English '
         'search for Wikimedia Commons that finds that exact thing (a named person, logo, building, document, object), and '
         '"mention": the word of the narration, copied exactly as it is written there (one word, the first word of the phrase), '
         'when the picture should appear. If the operator names the moment, use it; otherwise the first time the thing is '
         'spoken about. A "[picture: …]" in the request is a picture already chosen: give it as its own item with "query" '
-        'set to that bracket text exactly. At most 4. Respond ONLY with JSON {"pictures":[{"query":"...","mention":"..."}]}', 0.2)
-    asks = [x for x in raw.get('pictures') or [] if isinstance(x, dict) and x.get('query')][:4]
+        'set to that bracket text exactly. At most 4.' + lessons.pick_hints() + ' Respond ONLY with JSON {"pictures":[{"query":"...","mention":"..."}]}', 0.2)
+    # Gemini sometimes answers with the bare list instead of {"pictures": [...]} (2026-12-04, after the picture hints joined the prompt).
+    items = raw if isinstance(raw, list) else (raw.get('pictures') if isinstance(raw, dict) else None) or []
+    asks = [x for x in items if isinstance(x, dict) and x.get('query')][:4]
     for k in linked:   # a linked picture Gemini left out still comes back, to be placed by hand
         if not any(str(x.get('query')) == k for x in asks):
             asks.append({'query': k, 'mention': ''})
@@ -4799,17 +5440,64 @@ def picture_search(vid, pid, iid, prompt):
             cands = []
             failed.append(str(e))
         out.append({'query': str(x['query'])[:120], 'mention': mention,
-                    'spoken': mention_time(vo.get('words') or [], mention) is not None if vo else None,
+                    'spoken': mention_time(body_words(vo), mention) is not None if vo else None,
                     'candidates': cands})
     if failed and not any(x['candidates'] for x in out):
         raise ReportShortError(failed[0])
     cur = _point(vid, pid, iid)
-    shorts.save_plan(vid, pid, report={**cur, 'picPrompts': {**(cur.get('picPrompts') or {}), iid: prompt}})
+    if prompt:
+        shorts.save_plan(vid, pid, report={**cur, 'picPrompts': {**(cur.get('picPrompts') or {}), iid: prompt}})
     return {'results': out}
 
 
-def picture_pick(vid, pid, iid, url, title, mention):
+def picture_paste(vid, pid, iid, image):
+    """A picture pasted from the clipboard (Nishad, 2026-12-04): saved into media/pics, then one Gemini look at it with
+    the narration gives its title, the BODY word it belongs at, and any credit printed on it. Returned like a search
+    result, to be clicked onto the card."""
+    import base64
+    from PIL import Image
+    head, _, b64 = str(image or '').partition(',')
+    if not head.startswith('data:image/') or not b64:
+        raise ReportShortError('The clipboard holds no picture.')
+    raw_bytes = base64.b64decode(b64)
+    try:
+        im = Image.open(io.BytesIO(raw_bytes)).convert('RGB')
+    except Exception:
+        raise ReportShortError('That is not a picture.')
+    im.thumbnail((PIC_PX, PIC_PX) if isinstance(PIC_PX, int) else (1200, 1200))
+    shorts.PICS.mkdir(parents=True, exist_ok=True)
+    f = shorts.PICS / f'paste-{hashlib.sha1(raw_bytes).hexdigest()[:16]}.jpg'
+    im.save(f, 'JPEG', quality=90)
+    url = f'/media/pics/{f.name}'
+    r = _point(vid, pid, iid)
+    sc = script(r['runId'], iid, r.get('lang') or r.get('language'))
+    buf = io.BytesIO()
+    im.save(buf, 'JPEG', quality=85)
+    try:
+        got = shorts._ask('This picture will be shown on a narrated video card while the voice reads the BODY below. Give "title": a '
+                          'short English description of the picture; "mention": the one word of the BODY, copied exactly as written there, '
+                          'at which it should appear (where the body first speaks about what the picture shows — never a word of the heading); '
+                          '"credit": the author, artist or website printed on the picture as a credit or watermark, else "". '
+                          'Respond ONLY with JSON {"title":"","mention":"","credit":""}.\n\nHEADING: ' + (sc.get('heading') or '')
+                          + '\nBODY: ' + (sc.get('body') or '')[:3000], 0.1, images=(buf.getvalue(),))
+    except Exception as e:
+        log.warning('pasted picture look failed: %s', e)
+        got = {}
+    if isinstance(got, list):
+        got = next((x for x in got if isinstance(x, dict)), {})
+    title = ' '.join(str(got.get('title') or 'Pasted picture').split())[:120]
+    mention = ' '.join(str(got.get('mention') or '').split()[:1])
+    credit = ' '.join(str(got.get('credit') or '').split())[:140]
+    vo = next((v_ for x, v_ in zip(r.get('itemIds') or [r['itemId']], r.get('voices') or []) if x == iid), {})
+    return {'query': f'Pasted: {title}', 'mention': mention, 'credit': credit,
+            'spoken': mention_time(body_words(vo), mention) is not None if vo and mention else None,
+            'candidates': [{'url': url, 'title': title}]}
+
+
+def picture_pick(vid, pid, iid, url, title, mention, credit=None):
     """A picked search result goes on the point's card at `mention` from the next remake on."""
+    if credit is not None and str(credit).strip():
+        set_credit(str(url or ''), credit)
     if not shorts.pic_path(str(url or '')):
         raise ReportShortError('That picture is not on disk.')
     mention = ' '.join(str(mention or '').split()[:1])
@@ -4819,6 +5507,9 @@ def picture_pick(vid, pid, iid, url, title, mention):
     have = [x for x in (r.get('addPics') or {}).get(iid) or [] if x.get('url') != url]
     asked = {**(r.get('addPics') or {}), iid: have + [{'url': url, 'title': str(title or '')[:120], 'mention': mention}]}
     shorts.save_plan(vid, pid, report={**r, 'addPics': asked})
+    body = script(r['runId'], iid, r.get('lang') or r.get('language')).get('body') or ''
+    at = body.find(mention)
+    lessons.remember_pick(body[max(0, at - 60): at + 60] if at >= 0 else mention, title, (r.get('picPrompts') or {}).get(iid) or '')
     return audio_state(vid, pid)
 
 
@@ -4832,7 +5523,12 @@ def scene_plan(vid, pid, force=False):
 
 def scene_edit(vid, pid, iid, kind=None, query=None):
     """The Audio step's change to one scene's visual: its kind and what to look for; found again at once."""
+    old = next((x for x in (scenes.current(shorts.get_plan(db.get_video(vid), pid)['report']) or {}).get('scenes') or [] if x['itemId'] == iid), {})
     p = scenes.edit(vid, pid, iid, kind, query)
+    new = next((x for x in p['scenes'] if x['itemId'] == iid), {})
+    lessons.log_edit('scene visual', f'{old.get("kind") or ""}: {old.get("query") or old.get("study") or old.get("data") or ""}',
+                     f'{new.get("kind") or ""}: {new.get("query") or new.get("study") or new.get("data") or ""}', vid, pid, iid,
+                     context=old.get('reason') or '')
     s = next(x for x in p['scenes'] if x['itemId'] == iid)
     if s['kind'] in scenes.VISUAL:
         r = shorts.get_plan(db.get_video(vid), pid)['report']
@@ -4842,10 +5538,125 @@ def scene_edit(vid, pid, iid, kind=None, query=None):
     return audio_state(vid, pid)
 
 
+SCENE_LOGS = {}   # (video, plan) → {running, lines: [[time, text]]}: what Find all visuals is doing, read back by the Audio step
+
+
 def scenes_find(vid, pid):
-    """Every visual of the plan found now (the render does it too), so the Audio step can show them before rendering."""
-    scenes.resolve_all(vid, pid)
+    """Every visual of the plan found now (the render does it too), so the Audio step can show them before rendering.
+    Each step goes to SCENE_LOGS, so the panel shows it again after the operator changed tab (Nishad, 2026-12-04)."""
+    st = {'running': True, 'lines': [], 'at': time.time()}
+    SCENE_LOGS[(int(vid), int(pid))] = st
+    say = lambda m: st['lines'].append([time.time(), str(m)])
+    say('Started: looking up every visual scene that changed')
+    try:
+        p = scenes.resolve_all(vid, pid, progress=say)
+        vis = [s for s in p['scenes'] if s['kind'] in scenes.VISUAL]
+        ok_ = sum(1 for s in vis if (s.get('asset') or {}).get('url') or (s.get('asset') or {}).get('clip'))
+        say(f'Done: {ok_} of {len(vis)} visuals ready')
+    except Exception as e:
+        say(f'Failed: {e}')
+        raise
+    finally:
+        st['running'] = False
     return audio_state(vid, pid)
+
+
+def scenes_log(vid, pid):
+    return SCENE_LOGS.get((int(vid), int(pid))) or {'running': False, 'lines': []}
+
+
+# ── review of each point in the Mini App (BUG-2131) ──────────────────────────────────────────────────────────────────
+# Debunk voices every point and finds every visual (the voice stage itself, which the render then reuses by cache), and
+# each point waits for the owner's OK or Redo. A Redo note may change what is said, what is shown, or both. Review
+# never blocks a render: the wizard warns about points not yet OK'd and asks once (Nishad, 2026-12-04).
+
+REDO_RULES = """You correct ONE point of a debunk video, following the owner's note. The point has a narration (heading +
+body, read aloud) and one visual shown with it. Return JSON only:
+{"heading": string or null, "body": string or null, "kind": "picture"|"incident"|"study"|"chart"|"text" or null,
+ "query": string or null, "reply": string}
+- heading/body: the FULL corrected text, only when the note asks to change what is said; otherwise null. Keep the
+  language, the length and the voice of the original. English terms stay in English letters. Never add a bracketed meaning.
+- kind/query: only when the note is about what is shown; otherwise null. query is what to look for — picture: the search
+  for the picture; incident: the event and the country; study: the study as cited (authors, year, title); chart: the
+  figures to chart and their source. text means no visual (the text scrolls).
+- reply: one short sentence telling the owner what you changed."""
+
+
+def review_ids(r):
+    return r.get('itemIds') or [r['itemId']]
+
+
+def unreviewed(r):
+    """Points not yet OK'd, counted only on a short that was sent for review."""
+    rv = r.get('review')
+    return 0 if not rv else sum(1 for iid in review_ids(r) if (rv.get(iid) or {}).get('state') != 'ok')
+
+
+def prepare_review(vid, pid, progress=lambda m: None):
+    """After Debunk: every point voiced, every visual found, every point waiting for review."""
+    _stage_voice(db.get_video(vid), pid, progress)
+    r = shorts.get_plan(db.get_video(vid), pid)['report']
+    shorts.patch_report(vid, pid, review={iid: {'state': 'pending', 'at': time.time()} for iid in review_ids(r)})
+
+
+def review_state(vid, pid):
+    st = audio_state(vid, pid)
+    r = shorts.get_plan(db.get_video(vid), pid)['report']
+    rv = r.get('review') or {}
+    for pt in st['points']:
+        pt['review'] = rv.get(pt['itemId']) or {'state': 'pending'}
+    return {**st, 'title': (r.get('package') or {}).get('title') or '', 'unreviewed': unreviewed(r)}
+
+
+def review_ok(vid, pid, iid, ok=True):
+    r = _point(vid, pid, iid)
+    rv = dict(r.get('review') or {})
+    rv[iid] = {**(rv.get(iid) or {}), 'state': 'ok' if ok else 'pending', 'at': time.time()}
+    shorts.patch_report(vid, pid, review=rv)
+    return review_state(vid, pid)
+
+
+def _review_mark(vid, pid, iid, **fields):
+    r = shorts.get_plan(db.get_video(vid), pid)['report']
+    rv = dict(r.get('review') or {})
+    rv[iid] = {**(rv.get(iid) or {}), **fields, 'at': time.time()}
+    shorts.patch_report(vid, pid, review=rv)
+
+
+def review_redo(vid, pid, iid, note):
+    """The owner's correction, applied in the background: one Gemini call reads the note against the point, the script
+    and/or the visual change, the point is voiced again, and it comes back for review."""
+    note = ' '.join(str(note or '').split())[:2000]
+    if not note:
+        raise ReportShortError('Say what to correct.')
+    _point(vid, pid, iid)
+    _review_mark(vid, pid, iid, state='redoing', note=note, reply='', error='')
+    threading.Thread(target=_redo, args=(vid, pid, iid, note), daemon=True).start()
+    return review_state(vid, pid)
+
+
+def _redo(vid, pid, iid, note):
+    try:
+        r = shorts.get_plan(db.get_video(vid), pid)['report']
+        lang = r.get('lang') or r.get('language')
+        sc = script(r['runId'], iid, lang)
+        s = scenes.brief(r, iid) or {}
+        pics = ', '.join(f'{x.get("title")} (at "{x.get("mention")}")' for x in (r.get('addPics') or {}).get(iid) or [])
+        got = shorts._ask(f'{REDO_RULES}\n\nLANGUAGE: {lang}\nHEADING: {sc.get("heading") or ""}\nBODY: {sc.get("body") or ""}\n'
+                          f'VISUAL: {s.get("kind") or "text"} — {s.get("look") or ""} ({s.get("reason") or ""})\n'
+                          f'PICTURES: {pics or "none"}\n\nOWNER\'S NOTE: {note}', 0.2)
+        if got.get('heading') or got.get('body'):
+            set_point_script(vid, pid, iid, got.get('heading') or sc.get('heading') or '', got.get('body') or sc.get('body') or '')
+            scenes.plan(vid, pid)
+        if got.get('kind') in scenes.KINDS or got.get('query'):
+            scene_edit(vid, pid, iid, got.get('kind') if got.get('kind') in scenes.KINDS else None, got.get('query'))
+        else:
+            scenes.resolve_all(vid, pid)
+        vo = sample_voice(vid, pid, iid)
+        _review_mark(vid, pid, iid, state='pending', reply=str(got.get('reply') or 'Done.')[:400], voice=vo['url'])
+    except Exception as e:
+        log.warning('review redo %s/%s %s failed: %s', vid, pid, iid, e)
+        _review_mark(vid, pid, iid, state='failed', error=str(e)[:300])
 
 
 def picture_remove(vid, pid, iid, url):
@@ -4855,16 +5666,52 @@ def picture_remove(vid, pid, iid, url):
     return audio_state(vid, pid)
 
 
+def welcome_draft(vid, pid):
+    """Point 0's teleprompter text written from the short's own content, so every short has an intro ready whether
+    Nishad records it or not (Nishad, 2026-12-04, P51). Kept as an automatic draft until he edits it."""
+    import usage
+    p = shorts.get_plan(db.get_video(vid), pid)
+    r = p['report']
+    lang = r.get('lang') or r.get('language') or 'Malayalam'
+    v = db.get_video(vid) or {}
+    pts = []
+    for n, iid in enumerate(r.get('itemIds') or [r['itemId']], 1):
+        sc = script(r['runId'], iid, lang)
+        pts.append(f'{n}. {sc.get("heading") or ""} — {(sc.get("body") or "")[:220]}')
+    raw = shorts._ask(
+        f'Write the reminder notes Nishad Kaippally glances at while he improvises the intro of a Kaipps Cafe debunk video '
+        f'to camera. He speaks freely; the notes only remind him of each point (Nishad, 2026-12-04). In {lang}; English names '
+        'and technical terms in English letters. 4–6 bullets, each a short fragment of 3–8 words, never a full sentence: whose '
+        'video and what it is about, then the two or three most striking claims checked below (the claim, not the answer), '
+        'then what the viewer will see. No greeting bullet (he welcomes them himself). Never invent a claim that is not in the '
+        f'points.{usage.prompt_block()}\n\nThe video: {v.get("title") or ""}\nThe speaker: '
+        f'{next((g.get("speaker") for g in p.get("groups") or [] if g.get("speaker")), "")}\n\nThe points checked:\n' + '\n'.join(pts) +
+        '\n\nRespond ONLY with JSON {"bullets":["...","..."]}', 0.5)
+    items = raw.get('bullets') if isinstance(raw, dict) else raw
+    bullets = [' '.join(str(x).lstrip('•-* ').split()) for x in items or [] if str(x).strip()][:6]
+    if not bullets:
+        raise ReportShortError('Gemini wrote no intro notes.')
+    if lang == 'Malayalam':
+        bullets = malayalam_only(*bullets)
+    body = '\n'.join(f'• {usage.apply(x)}' for x in bullets)
+    w = {'heading': '', 'body': body, 'auto': True}   # no heading: spoken straight to camera; its chapter is "Intro"
+    shorts.patch_report(vid, pid, welcome=w)
+    return w
+
+
 def set_point_script(vid, pid, iid, heading, body):
     """The Audio step's edit: the point's script in the short's language, marked edited by hand."""
     r = shorts.get_plan(db.get_video(vid), pid)['report']
     if iid == WELCOME:
-        w = {'heading': ' '.join(str(heading or '').split())[:300], 'body': str(body or '').strip()[:12000]}
+        w = {'heading': '', 'body': str(body or '').strip()[:12000]}   # the intro has no title (Nishad, 2026-12-04)
         shorts.patch_report(vid, pid, welcome=w)
         return w
     if iid not in (r.get('itemIds') or [r['itemId']]):
         raise ReportShortError('That point is not in this short.')
-    return set_script(r['runId'], iid, heading, body, r.get('lang') or r.get('language'))
+    lang = r.get('lang') or r.get('language')
+    was = script(r['runId'], iid, lang)
+    lessons.log_edit('narration', f'{was.get("heading") or ""}\n{was.get("body") or ""}', f'{heading or ""}\n{body or ""}', vid, pid, iid, lang or '')
+    return set_script(r['runId'], iid, heading, body, lang)
 
 
 def refresh_scripts(vid, pid, ids=None, include_edited=False):
@@ -4909,24 +5756,38 @@ def wizard_state(vid, pid):
     take_new = take_new or (bool(rr) and (_stat(wf) if wf else None) != rr.get('welcome'))
     stale = bool(rr) and bool(srows) and (son != bool(r.get('scoreFor')) or
                                           (son and [list(x) for x in srows] != (r.get('scoreVoice') or {}).get('rows')))
-    return {'package': package_state(vid, pid), 'thumbs': thumb_brief(r['runId'], r['itemId'], r.get('lang') or r.get('language')),
+    blur_now = privacy.blur_on(p, db.get_video(vid))
+    blur_new = render_blur_changed(p, rr, db.get_video(vid))
+    # A render from before its cost was kept: the draft's AI spend since the render before it.
+    rlist = p.get('renders') or []
+    hist = []
+    for i, x in enumerate(rlist):
+        usd = x.get('usd')
+        if usd is None and x.get('at'):
+            prev = rlist[i + 1].get('at') if i + 1 < len(rlist) else 0
+            usd = round(db.cost_since(vid, pid, prev or 0) - db.cost_since(vid, pid, x['at']), 4)
+        hist.append({'at': x.get('at'), 'length': x.get('length'), 'usd': usd, 'videoUsd': x.get('videoUsd'), 'estimated': x.get('usd') is None})
+    return {'renders': hist, 'blur': blur_now, 'blurDefault': privacy.wanted((db.get_video(vid) or {}).get('url')), 'blurChanged': blur_new,
+            'package': package_state(vid, pid), 'thumbs': thumb_brief(r['runId'], r['itemId'], r.get('lang') or r.get('language')),
             'score': {'on': son, 'available': bool(srows), 'rows': [list(x) for x in srows], 'stale': stale},
             # The project (the video's record) and short numbers, so the wizard's title names the short (BUG-2075).
             'project': r.get('recordId'), 'sid': r.get('sid'), 'lookChanged': look_new, 'mapChanged': map_new,
+            # Points not yet OK'd in the Mini App review (BUG-2131): the render warns, never blocks.
+            'unreviewed': unreviewed(r), 'reviewing': bool(r.get('review')),
             # Each picture's own change time, for the page to put on its address: a picture rewritten under the same name then
             # shows at once (BUG-2078).
             'sendsAt': {k: int(f.stat().st_mtime) if (f := _media(u)) and f.exists() else 0 for k, u in upload_thumbs(r).items()},
             # The newest render, shown in the last step for review before anything goes up (BUG-2046).
             'video': (rr or {}).get('url') or '', 'renderedAt': (rr or {}).get('at') or 0, 'reviewed': reviewed_ok(p),
             'sends': upload_thumbs(r),
-            'rendered': bool(rr), 'needsRender': not rr or stale or look_new or map_new or take_new or r.get('plug') != PLUG_V or r.get('plugText', plug_line(lang)) != plug_line(lang),
+            'rendered': bool(rr), 'needsRender': not rr or stale or blur_new or look_new or map_new or take_new or r.get('plug') != PLUG_V or r.get('plugText', plug_line(lang)) != plug_line(lang),
             # The closing line changed in Settings since the voices were made: the wizard offers the render again.
             'plugChanged': bool(rr) and r.get('plugText', plug_line(lang)) != plug_line(lang), 'state': q.get('state') or ('done' if rr else ''),
             'busy': busy, 'error': q.get('error') or '', 'youtube': r.get('publish') or {}, 'instagram': r.get('instagram') or {}}
 
 
 def preflight(vid, pid, keep_settings=None):
-    """What the next render will do, before anything is spent (GAP-18): the planned length against the ten-minute floor,
+    """What the next render will do, before anything is spent (GAP-18): the planned length against the 6–15 minute range,
     per point what is redone (translate, lengthen, latinise, voice), the clips still to transcribe, a call count and a
     dollar estimate from the ledger's recent means, and what blocks the render (no title, no thumbnail)."""
     p = shorts.get_plan(db.get_video(vid), pid)
@@ -4948,7 +5809,7 @@ def preflight(vid, pid, keep_settings=None):
         translate = bool(sc.get('untranslated'))
         body = sc.get('body') or ''
         n = len(body.split())
-        fit = not sc.get('edited') and (translate or not (0.9 * words <= n <= 1.5 * words))
+        fit = not sc.get('edited') and (translate or n > 1.1 * words)
         latin = lang == 'Malayalam' and sc.get('latin') != 2
         vo = voices[k] if k < len(voices) else {}
         text_same = bool(vo) and vo.get('body') == body and vo.get('heading') == (sc.get('heading') or '')
@@ -4960,7 +5821,7 @@ def preflight(vid, pid, keep_settings=None):
         calls['fit once'] += 2 if fit else 0      # measured: it usually goes round twice to reach the length
         calls['latin ask'] += latin
         tts_chars += round(target * 6.5) if revoice else 0
-        points.append({'itemId': iid, 'translate': translate, 'lengthen': fit, 'latinise': latin, 'voice': revoice, 'pictures': pics,
+        points.append({'itemId': iid, 'heading': sc.get('heading') or '', 'translate': translate, 'lengthen': fit, 'latinise': latin, 'voice': revoice, 'pictures': pics,
                        'words': target})
     clips = sum(s['range'][1] - s['range'][0] for s in p.get('segments') or [])
     inserts = sum(float(g.get('dur') or 0) for g in p.get('groups') or [] if g.get('insert'))
@@ -4974,15 +5835,15 @@ def preflight(vid, pid, keep_settings=None):
         per = means.get('Voice-over (speech)')
         usd += (per[0] if per else 0) * sum(1 for x in points if x['voice'])
     rr = (p.get('renders') or [None])[0]
-    nothing = bool(rr) and not any(x['voice'] for x in points) and not subs
+    blur_new = render_blur_changed(p, rr, db.get_video(vid))
+    nothing = bool(rr) and not any(x['voice'] for x in points) and not subs and not blur_new
     pk = r.get('package') or {}
-    sends = upload_thumbs(r)
-    blocking = [m for ok, m in ((bool((pk.get('title') or '').strip()), 'Choose a title first (wizard step 1).'),
-                                (bool(sends['youtube']), 'Make the thumbnails first (wizard step 2).')) if not ok]
-    return {'plannedSec': round(planned), 'floorSec': int(MIN_VIDEO), 'underFloor': planned < MIN_VIDEO - 5, 'points': points,
+    # Title, thumbnails and description are written from the render now (Nishad, 2026-12-04): nothing blocks it.
+    blocking = []
+    return {'plannedSec': round(planned), 'floorSec': int(MIN_VIDEO), 'maxSec': int(MAX_VIDEO), 'underFloor': planned < MIN_VIDEO - 5, 'points': points,
             'clipsToTranscribe': subs, 'calls': {k: v for k, v in calls.items() if v}, 'voices': sum(1 for x in points if x['voice']),
             'ttsChars': tts_chars, 'usd': round(usd, 2), 'keepSettings': keep, 'voiceSettingsChanged': voice_changed,
-            'nothingChanged': nothing, 'blocking': blocking}
+            'nothingChanged': nothing, 'blurChanged': blur_new, 'blocking': blocking}
 
 
 def set_score(vid, pid, on):
@@ -5030,6 +5891,12 @@ def rerender(vid, pid, keep_settings=None):
 def _save_package(vid, pid, **fields):
     p = shorts.get_plan(db.get_video(vid), pid)
     r = p['report']
+    if (r.get('lang') or r.get('language')) == 'Malayalam':
+        keys = [k for k in ('title', 'description') if isinstance(fields.get(k), str)]
+        if fields.get('titles'):
+            fields['titles'] = malayalam_only(*fields['titles'])
+        for k, v in zip(keys, malayalam_only(*(fields[k] for k in keys))):
+            fields[k] = v
     shorts.save_plan(vid, pid, report={**r, 'package': {**(r.get('package') or {}), **fields}})
 
 
@@ -5043,7 +5910,8 @@ def package_titles(vid, pid):
         '"ഇരട്ടത്താപ്പ്"). Each at most 70 '
         'characters, each from a different angle: (1) the verdict stated plainly, (2) a curiosity hook that makes people want to '
         'watch, (3) a sharp short quote or contrast from the video. Name the speaker in at least one. No hashtags, no emojis, no '
-        'clickbait that the video does not deliver. Respond ONLY with JSON {"titles":["...","...","..."]}.\n\n'
+        'clickbait that the video does not deliver. Respond ONLY with JSON {"titles":["...","...","..."]}.'
+        + lessons.guidance_text() + lessons.title_examples(lang) + '\n\n'
         f'Original video: {rec.get("title") or ""}\nWhat the short shows:\n{ctx}', 0.7)
     titles = [' '.join(str(t).split())[:100] for t in raw.get('titles') or [] if str(t).strip()][:3]
     if not titles:
@@ -5068,7 +5936,7 @@ def package_description(vid, pid, title=None):
         'a predatory journal, an unnamed "research shows" — add one more short paragraph headed (in the same language) "Why this '
         'evidence is not enough": the study as the video cites it, what tier it is, and that a human health claim needs randomised '
         'controlled trials and a systematic review of them (tier-one evidence). Leave that paragraph out when nothing of the kind was cited. '
-        'Respond ONLY with JSON {"description":"...","hashtags":["#...","#..."]}.\n\n'
+        'Respond ONLY with JSON {"description":"...","hashtags":["#...","#..."]}.' + lessons.guidance_text() + '\n\n'
         f'Original video: {rec.get("title") or ""} ({rec.get("url") or ""})\nWhat the short shows:\n{ctx}', 0.6)
     desc = str(raw.get('description') or '').strip()
     if not desc:
@@ -5085,6 +5953,9 @@ def package_description(vid, pid, title=None):
     r1 = shorts.get_plan(db.get_video(vid), pid)['report']
     desc += _ref_lines(refs, lang, r1.get('mentions'), r1.get('mentionLinks'))
     desc += '\n\n' + DISCLAIMER.get(lang, DISCLAIMER['English'])
+    ch = chapters_text(r1.get('chapters'))
+    if ch:
+        desc = desc.replace('\n\n', '\n\n' + ch + '\n\n', 1) if '\n\n' in desc else desc + '\n\n' + ch
     tags = _tags(raw.get('hashtags') or [])   # the full video is never a Short (2026-12-03); the teaser adds #Shorts
     _save_package(vid, pid, title=title, description=desc, hashtags=tags)
     return package_state(vid, pid)
@@ -5102,6 +5973,11 @@ def _tags(tags, short=False):
 
 def save_package(vid, pid, title=None, description=None, hashtags=None, titles=None):
     """The operator's edits, then the package (and the video) into the project folder."""
+    pk0 = (shorts.get_plan(db.get_video(vid), pid)['report'].get('package') or {})
+    if title is not None and ' '.join(str(title).split()) not in (pk0.get('titles') or []):
+        lessons.log_edit('title', ' | '.join(pk0.get('titles') or []) or pk0.get('title') or '', title, vid, pid, context='the AI suggested the titles in BEFORE')
+    if description is not None:
+        lessons.log_edit('description', pk0.get('description') or '', description, vid, pid)
     fields = {}
     if title is not None:
         fields['title'] = ' '.join(str(title).split())[:100]
@@ -5198,7 +6074,7 @@ def _listing(r):
     title = pk['title'].strip()
     if tag:
         title = title.replace(f'[{tag}]', '').strip()
-    return {'title': title[:100], 'description': '\n\n'.join(x for x in (desc, ' '.join(tags), tag) if x),
+    return {'title': yt_text(title)[:100], 'description': yt_text('\n\n'.join(x for x in (desc, ' '.join(tags), tag) if x), 5000),
             'tags': [t.lstrip('#') for t in tags], 'sourceTag': tag,
             'thumbnailPath': str(thumb) if thumb and thumb.exists() else None}
 
@@ -5363,3 +6239,71 @@ def publish_status(vid, pid):
         except ReportShortError:
             pub['stale'] = False
     return pub
+
+
+def mark_good(vid, pid, iid, good):
+    """A point marked Good (iid set) keeps its final narration as an example; iid '' marks the whole video: every point
+    and its title (Nishad, 2026-12-04)."""
+    p = shorts.get_plan(db.get_video(vid), pid)
+    r = p['report']
+    lang = r.get('lang') or r.get('language') or ''
+    tags = {g.get('itemId'): g.get('tag') for g in _groups(p) if not g.get('insert')}
+    ids = [iid] if iid else (r.get('itemIds') or [r['itemId']])
+    for x in ids:
+        sc = script(r['runId'], x, lang)
+        lessons.mark_good(vid, pid, x, good, lang, sc.get('heading') or '', sc.get('body') or '', tags.get(x) or '')
+    if not iid:
+        lessons.mark_good(vid, pid, '', good, lang, title=(r.get('package') or {}).get('title') or p.get('title') or '')
+    return lessons.state(vid, pid)
+
+
+def render_blur_changed(p, rr, v):
+    """Was the pixelation switched since the render `rr`? A render from before it was recorded counts as made with the
+    source's default (2026-12-04: P50's switch went unseen)."""
+    if not rr:
+        return False
+    return bool(rr.get('blur', privacy.wanted((v or {}).get('url')))) != privacy.blur_on(p, v)
+
+
+def set_blur(vid, pid, on):
+    """The short's own pixelation switch (faces, phone numbers, handles, links, addresses in the source clips; BUG-1999),
+    on the Screenplay step (Nishad, 2026-12-04). Takes effect at the next render: the clips are made again."""
+    shorts.save_plan(vid, pid, blur=bool(on))
+    return wizard_state(vid, pid)
+
+
+def thumb_sets(vid, pid):
+    """Every thumbnail set made for this draft, newest first (Nishad, 2026-12-04: a picker in the Telegram Mini App after
+    the wrong set went up): [{vertical, landscape, at, inUse}], each picture a /media URL ('' when a shape is missing)."""
+    r = shorts.get_plan(db.get_video(vid), pid)['report']
+    tag = _iid_tag('+'.join(ids_of(r['itemId'])))
+    use = {r.get('thumb'), r.get('thumbH')}
+    seen, out = set(), []
+    for f in sorted(THUMBS.glob(f'r{r["runId"]}-{tag}-*.jpg'), key=lambda x: x.stat().st_mtime, reverse=True):
+        stem = f.stem
+        if stem in seen or stem.endswith('.base'):
+            continue
+        pair = _pair_of(stem)
+        seen.update({stem, pair})
+        shapes = {('16:9' if '-h-' in s else '9:16'): f'/media/thumbs/{s}.jpg' for s in (stem, pair) if s and (THUMBS / f'{s}.jpg').is_file()}
+        out.append({'vertical': shapes.get('9:16', ''), 'landscape': shapes.get('16:9', ''), 'at': int(f.stat().st_mtime),
+                    'inUse': bool(use & set(shapes.values()))})
+    pub = (r.get('publish') or {}).get('videoId') or ''
+    return {'sets': out[:24], 'onYouTube': pub}
+
+
+def thumb_pick(vid, pid, vertical='', landscape=''):
+    """A set from thumb_sets becomes the short's thumbnails; a video already on YouTube gets the new thumbnail there at
+    once (title and description re-sent as they are)."""
+    for aspect, url in (('9:16', vertical), ('16:9', landscape)):
+        if url:
+            thumb_use(vid, pid, aspect, url)
+    r = shorts.get_plan(db.get_video(vid), pid)['report']
+    note = ''
+    if (r.get('publish') or {}).get('videoId'):
+        try:
+            publish_update(vid, pid)
+            note = 'The YouTube thumbnail was replaced.'
+        except Exception as e:
+            note = f'Chosen, but YouTube was not updated: {e}'
+    return {**thumb_sets(vid, pid), 'note': note}

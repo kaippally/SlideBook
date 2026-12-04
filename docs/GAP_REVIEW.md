@@ -737,7 +737,7 @@ because the window is easier to build once the steps behind its tabs exist.
 - Do not remove a cache key or bump a version constant without reading RENDER_PIPELINE §8.
 - Do not change a Malayalam text rule without a `tests/test_pure.py` case first.
 - Do not make anything public: `PRIVACIES`, `reviewed_ok`, `confirmed` stay.
-- Do not "fix" the ten-minute floor by shortening narrations. It was asked for on 2026-12-02 and confirmed for every
+- **Superseded 2026-12-04:** there is no ten-minute floor any more. A full video runs 6–15 minutes and one without enough content is a Short; narration is never lengthened to reach a length (`MAX_VIDEO` only caps it). Do not bring the floor back.
   video on 2026-12-03. GAP-10 is about showing it before the spend, not undoing it.
 - Do not reintroduce anything automatic beyond transcription and the virality score: no fact-check, report, book,
   thumbnail, comment read or ranking without the operator's button (§9.1 item 1).
@@ -753,7 +753,7 @@ item: **one window, with progressive tabs** (GAP-25).
 | # | Question | Answer (his words, tidied) | Settles |
 |---|---|---|---|
 | 1 | Which window opens first? | **The video editor** (today's Videos window). | GAP-01 → folded into GAP-25 |
-| 2 | Is every video 10 minutes, or does a ≤ 3:00 Short still exist? | **Every video is at least 10 minutes.** Shorts do not get enough views or revenue. | GAP-10 |
+| 2 | Is every video 10 minutes, or does a ≤ 3:00 Short still exist? | **Every video is at least 10 minutes.** Shorts do not get enough views or revenue. **Changed 2026-12-04: 6–15 minutes, never padded; not enough content = a Short.** | GAP-10 |
 | 3 | Thumbnail lettering? | **Drop the text-drawn-into-the-image process.** Gemini makes the picture only; the text is rendered **over** it as an editable layer, styled with StudioMate's Thumbnail Maker tools so it looks decent. | GAP-12 |
 | 4 | Who owns thumbnail creation? | **The wizard.** | GAP-09 |
 | 5 | Reception from comments? | It evaluates **the source video being considered for a reaction, never the generated shorts.** A **button on the video, after transcription** — not automatic. | GAP-15 |

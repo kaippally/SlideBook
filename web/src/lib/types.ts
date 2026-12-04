@@ -153,6 +153,8 @@ export interface VideoItem {
   transcriptState: 'none' | 'ready' | 'failed';
   transcribing: string;
   created_at: number;
+  virality?: number | null;
+  recordId?: number | null;
 }
 
 export interface ShortPanel { zoom: number; x: number; y: number }

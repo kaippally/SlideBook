@@ -376,6 +376,44 @@ def _gemini_usd(table, r):
             + r['tout_audio'] * p['out_audio'] + r['tout_image'] * p['out_image']) / 1e6
 
 
+def cost_since(vid, pid, since):
+    """The AI spent on one draft since `since` (a render: its voices, transcripts, searches, scene work)."""
+    table = prices()
+    with _lock:
+        rows = [dict(r) for r in _con.execute("SELECT * FROM activity WHERE kind='ai' AND ok=1 AND vid=? AND pid=? AND at>=?", (vid, pid, since)).fetchall()]
+    return round(sum(_gemini_usd(table, r) for r in rows), 4)
+
+
+def draft_log(vid, pid, run=None, item=None, after=0, limit=400):
+    """One draft's render, step by step, oldest first (Nishad, 2026-12-04: 'no way of knowing what is going on'): every
+    stage and step, and every AI call with its price and how the price was worked out."""
+    table = prices()
+    with _lock:
+        rows = [dict(r) for r in _con.execute('SELECT * FROM activity WHERE id > ? AND ((vid = ? AND pid = ?) OR (run = ? AND item = ?)) '
+                                              'ORDER BY id DESC LIMIT ?', (after, vid, pid, run, item, limit)).fetchall()]
+    out = []
+    for r in reversed(rows):
+        x = {k: r.get(k) for k in ('id', 'at', 'kind', 'label', 'model', 'ok', 'error', 'ms')}
+        x['label'] = LABEL_NAMES.get(r['label'], r['label'])
+        if r['kind'] == 'ai':
+            usd = _gemini_usd(table, r) if r['ok'] else 0.0
+            x['usd'] = round(usd, 5)
+            if r.get('usd'):
+                x['how'] = 'priced by the service itself'
+            else:
+                p = _rate(table, r['model'])
+                parts = [f"{max(0, r['tin'] - r['tin_audio']):,} text in × ${p['in']}/M", f"{max(0, r['tout'] - r['tout_audio'] - r['tout_image']):,} out × ${p['out']}/M"]
+                if r['tin_audio']:
+                    parts.append(f"{r['tin_audio']:,} audio in × ${p['in_audio']}/M")
+                if r['tout_audio']:
+                    parts.append(f"{r['tout_audio']:,} audio out × ${p['out_audio']}/M")
+                if r['tout_image']:
+                    parts.append(f"{r['tout_image']:,} image out × ${p['out_image']}/M")
+                x['how'] = ' + '.join(parts)
+        out.append(x)
+    return {'rows': out, 'usd': round(sum(x.get('usd') or 0 for x in out), 4)}
+
+
 def mean_cost(labels, last=60):
     """{label: (mean USD per call, calls seen)} over the newest successful calls of each purpose — the pre-flight's
     estimate (GAP-18). A purpose never seen is left out."""
@@ -661,6 +699,12 @@ def latest_record(vkey):
     with _lock:
         r = _con.execute('SELECT * FROM records WHERE vkey=? ORDER BY version DESC LIMIT 1', (vkey,)).fetchone()
     return _record(r) if r else None
+
+
+def latest_record_id(vkey):
+    with _lock:
+        r = _con.execute('SELECT id FROM records WHERE vkey=? ORDER BY version DESC LIMIT 1', (vkey,)).fetchone()
+    return r['id'] if r else None
 
 
 def get_record(record_id, full=True):

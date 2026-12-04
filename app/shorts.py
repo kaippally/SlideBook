@@ -14,7 +14,7 @@ import analysis
 import core
 import db
 import videos
-from paths import DATA, FONTS, MEDIA, SFX, USER_SFX, tool
+from paths import DATA, FONTS, MEDIA, SFX, USER_SFX, tool, venc, run as paths_run
 
 log = logging.getLogger('slidebook.shorts')
 NO_WINDOW = videos.NO_WINDOW
@@ -491,13 +491,14 @@ _working = False
 
 def requeue_interrupted_plans():
     """At startup: a short left mid-stage by a restart (pictures, voice, subtitles, framing, rendering) goes back to
-    'waiting' and is worked again from the top — every stage caches what it made, so the cost is minutes, not money."""
+    'waiting' and picks up at the stage it was cut off in (`resume`, BUG-2149): the stages before it finished, and a
+    restart changes none of their inputs. A Render press still starts from the top."""
     n = 0
     for v in db.list_videos():
         for p in v.get('plans') or []:
             q = p.get('queue') or {}
             if q.get('state') in ('pictures', 'voice', 'subtitles', 'framing', 'rendering'):
-                save_plan(v['id'], p['id'], queue={**q, 'state': 'waiting', 'error': ''})
+                save_plan(v['id'], p['id'], queue={**q, 'state': 'waiting', 'error': '', 'resume': q['state']})
                 n += 1
     return n
 
@@ -637,8 +638,8 @@ def telegram_file(src, length=None):
     out = src.with_name(f'{src.stem}-tg.mp4')
     part = src.with_name(f'{src.stem}-tg.part.mp4')
     vk = max(200, int(46 * 1024 * 1024 * 8 / max(1.0, length or 60) / 1000) - 96)
-    subprocess.run([tool('ffmpeg'), '-y', '-v', 'error', '-i', str(src), '-map', '0:v:0', '-map', '0:a?',
-                    '-c:v', 'libx264', '-preset', 'veryfast', '-b:v', f'{vk}k', '-maxrate', f'{vk}k', '-bufsize', f'{vk * 2}k',
+    # On the GPU at a constant bitrate (BUG-2150): NVENC's default VBR overshot the size target by half.
+    paths_run([tool('ffmpeg'), '-y', '-v', 'error', '-i', str(src), '-map', '0:v:0', '-map', '0:a?', *venc(bitrate=f'{vk}k'),
                     '-vf', "scale='if(gt(ih,iw),min(720,iw),-2)':'if(gt(ih,iw),-2,min(720,ih))'",
                     '-c:a', 'aac', '-b:a', '96k', '-movflags', '+faststart', str(part)],
                    check=True, capture_output=True, creationflags=NO_WINDOW)

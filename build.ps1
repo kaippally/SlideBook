@@ -24,11 +24,22 @@ $built = Get-Date -Format 'yyyy-MM-dd HH:mm'
 
 # Never restart under a running render or analysis: wait for the queue to go quiet.
 $busyStates = 'waiting','ready','voice','subtitles','framing','rendering','pictures'
+# A slow answer is NOT "nothing running" (BUG-2146): under a render, at BelowNormal priority, SlideBook took longer than the
+# old 3 s and the build restarted it mid-render (S76, 2026-12-04). Only a SlideBook that has not answered for two minutes
+# straight — really down — is restarted without waiting.
+$fails = 0
 while ($true) {
   try {
-    $vids = Invoke-RestMethod http://127.0.0.1:8780/api/videos -TimeoutSec 3
-    $jobs = Invoke-RestMethod http://127.0.0.1:8780/api/jobs -TimeoutSec 3
-  } catch { break }
+    $vids = Invoke-RestMethod http://127.0.0.1:8780/api/videos -TimeoutSec 30
+    $jobs = Invoke-RestMethod http://127.0.0.1:8780/api/jobs -TimeoutSec 30
+    $fails = 0
+  } catch {
+    $fails++
+    if ($fails -ge 4) { "SlideBook has not answered for two minutes: restarting it."; break }
+    "SlideBook did not answer (try $fails of 4) — waiting, not restarting..."
+    Start-Sleep -Seconds 15
+    continue
+  }
   $renders = @($vids | ForEach-Object { $_.plans } | Where-Object { $_.queue -and $busyStates -contains $_.queue.state }).Count
   $running = @($jobs | Where-Object { $_.status -in 'running','pending' -or $_.options.chaining }).Count   # a desktop debunk's report + draft run after its job is done (BUG-2058)
   $copying = @(Get-ChildItem "$PSScriptRoot\data\media\shorts" -Filter '*.part.mp4' -ErrorAction SilentlyContinue |

@@ -94,6 +94,23 @@ export function Prompter() {
     return () => { window.clearInterval(t); window.removeEventListener('beforeunload', save); };
   }, []);
 
+  // The heartbeat that makes this the ONE teleprompter (BUG-2132): Record video on any page reuses this window, and a
+  // different point asked for elsewhere is switched to here — never while recording.
+  const recRef = useRef(false);
+  recRef.current = recAt !== null && !stopped;
+  useEffect(() => {
+    const beat = () => void api<{ want: { base: string; item: string; n: string } | null }>('/api/prompter/alive', { method: 'PUT', json: { base, item: itemId, n, recording: recRef.current } })
+      .then(r => {
+        if (!r.want || recRef.current) return;
+        const u = new URL(location.href);
+        u.searchParams.set('base', r.want.base); u.searchParams.set('item', r.want.item); u.searchParams.set('n', r.want.n);
+        location.replace(u.toString());
+      }).catch(() => {});
+    beat();
+    const t = window.setInterval(beat, 2000);
+    return () => window.clearInterval(t);
+  }, [base, itemId, n]);
+
   // The microphones by name: the labels only appear once the page has been allowed one.
   useEffect(() => {
     void (async () => {

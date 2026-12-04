@@ -4,7 +4,7 @@ import { Dialog, attempt, notify } from './Dialog';
 import { TakeRecorder } from './TakeRecorder';
 
 // One point rendered alone at 540x960 — its clips, card, pictures, map and (on the last point) the progress report,
-// with its voice-over and no music, outro or watermark (BUG-2123). The real render reuses the voice it makes.
+// with its voice-over and no music, outro or watermark (BUG-2121). The real render reuses the voice it makes.
 
 interface Preview { state: 'working' | 'done' | 'error'; step?: string; url?: string; at?: number; error?: string; dur?: number }
 const btn = 'px-2.5 py-1 rounded border text-[11px] disabled:opacity-40';
@@ -50,13 +50,12 @@ export function PointPreview({ base, itemId, n, dirty, save }: { base: string; i
 }
 
 // Point 0: the welcome the operator records on camera; played before the first clip once approved and ticked.
-export function WelcomePoint({ base, heading: h0, body: b0, onSaved }: { base: string; heading: string; body: string; onSaved: () => void }) {
-  const [heading, setHeading] = useState(h0);
+export function WelcomePoint({ base, body: b0, onSaved }: { base: string; heading?: string; body: string; onSaved: () => void }) {
   const [body, setBody] = useState(b0);
-  useEffect(() => { setHeading(h0); setBody(b0); }, [h0, b0]);
-  const dirty = heading !== h0 || body !== b0;
+  useEffect(() => { setBody(b0); }, [b0]);
+  const dirty = body !== b0;
   const save = async () => {
-    const r = await attempt(api(`${base}/audio/script`, { method: 'PUT', json: { itemId: 'welcome', heading, body } }), 'Save the welcome');
+    const r = await attempt(api(`${base}/audio/script`, { method: 'PUT', json: { itemId: 'welcome', heading: '', body } }), 'Save the welcome');
     if (r) onSaved();
     return r;
   };
@@ -64,8 +63,6 @@ export function WelcomePoint({ base, heading: h0, body: b0, onSaved }: { base: s
     <div className="rounded border border-slate-800 p-2 flex flex-col gap-1.5 text-[11px]">
       <span className="text-[12px] text-slate-200">Point 0 — Welcome</span>
       <span className="text-[10px] text-slate-500">Your own welcome on camera, played before the clip being reacted to. Write what the teleprompter shows, record it, approve the take and tick “Recorded clip”. Without a take the short starts with the first clip.</span>
-      <input value={heading} onChange={e => setHeading(e.target.value)} placeholder="Heading on the teleprompter, e.g. Welcome back"
-        className="w-full bg-[#0d1117] border border-slate-700 rounded px-2 py-1 text-[12px] font-semibold text-slate-100" />
       <textarea value={body} onChange={e => setBody(e.target.value)} rows={3} placeholder="What you will say"
         className="w-full bg-[#0d1117] border border-slate-700 rounded px-2 py-1 text-[12px] text-slate-200" />
       <div className="flex gap-1.5 items-center">

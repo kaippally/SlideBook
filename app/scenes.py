@@ -14,23 +14,31 @@ import random
 import re
 import shutil
 import subprocess
+import threading
 import time
 
 import analysis
 import db
 import shorts
-from paths import FONTS, MEDIA, tool
+from paths import FONTS, MEDIA, tool, venc
 
 log = logging.getLogger('slidebook.scenes')
 NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 W, H = shorts.W, shorts.H
 FPS = 30
 OUT = MEDIA / 'inserts'
-PLAN_V = 1
+PLAN_V = 3   # 3: every showable thing a scene names is a beat of its own, one focused call per scene (BUG-2136)
+BEAT_V = 1
 VISUAL = ('picture', 'incident', 'study', 'chart')
 KINDS = (*VISUAL, 'text')
 PAPER_S, CHART_S, INCIDENT_S = 4.5, 6.0, 5.0
-TONE_BANDS = {1: ('plain', 'deadpan'), 2: ('sarcastic', 'mocking'), 3: ('angry', 'angry sarcastic')}
+# Beats (BUG-2136): the showable things a scene names, each shown at its word. A page screenshot holds a little longer
+# than a picture so its highlighted sentence can be read; two visuals never start closer than MIN_GAP seconds.
+BEAT_KINDS = ('picture', 'document', 'news', 'study', 'chart')
+PAGE_S, MIN_GAP, MAX_BEATS = 5.0, 4.0, 10
+# The body is said with force (Nishad, 2026-12-03): no plain or deadpan point any more.
+# Sarcastic, never angry (Nishad, 2026-12-04): the harsher the point, the drier the delivery.
+TONE_BANDS = {1: ('sarcastic', 'deadpan'), 2: ('sarcastic', 'deadpan'), 3: ('sarcastic', 'deadpan')}
 GOLD = (255, 210, 31)
 UA = 'SlideBook/0.1 (studio tool; local)'
 
@@ -86,6 +94,7 @@ most explanatory scenes, 2 for the pointed or sarcastic middle, 3 for its harshe
 
 For every scene give "mention": the FIRST word of the words the visual illustrates, copied exactly as written in the
 script (any script, any ending), and "reason": one short English sentence saying why this visual fits.
+
 Respond ONLY with JSON {"scenes":[{"scene":1,"value":0,"intensity":1,"kind":"picture","mention":"...","query":"...",
 "study":"","data":"","country":"","event":"","reason":"..."}]}, one entry per scene, in order.'''
 
@@ -151,13 +160,67 @@ def make_plan(r, keep=None):
     old = {s['itemId']: s for s in (keep or {}).get('scenes') or []}
     for i, s in enumerate(scenes):
         o = old.get(s['itemId'])
-        if o and o.get('edited') and o.get('src') == s['src']:
+        # A point whose text did not change keeps its scene as it was — kind, search and the visual already found — so a
+        # correction to one point re-plans only that point (Nishad, 2026-12-04), not the visuals of the others.
+        if o and o.get('src') == s['src']:
             scenes[i] = {**o, 'scene': s['scene']}
+        # A corrected point keeps the visual it had (P50 point 4 lost its Fleming paper cut to a text scroll when its text
+        # was corrected, 2026-12-04): same kind, search and visual, now counted as made from the new text.
+        elif o and o.get('kind') in VISUAL:
+            scenes[i] = {**o, 'scene': s['scene'], 'src': s['src']}
+    # The beats: one focused call per scene whose text changed (a call over all of them at once named one thing per
+    # scene and filled the rest with stock scenes). The whole script goes along as context; several run at once.
+    from concurrent.futures import ThreadPoolExecutor
+    about = ' '.join(f'{h}' for _, h, _ in texts)[:1500]
+    redo = [s for s in scenes if not (s.get('bv') == BEAT_V and (old.get(s['itemId']) or {}).get('src') == s['src'] and 'beats' in s)]
+    by = {iid: (h, b) for iid, h, b in texts}
+    with ThreadPoolExecutor(6) as ex:
+        for s, beats in zip(redo, ex.map(lambda s: plan_beats(about, *by[s['itemId']]), redo)):
+            s['beats'], s['bv'] = beats, BEAT_V
     prev = ''
     for s in scenes:
         s['tone'] = auto_tone(s['itemId'], s['intensity'], prev)
         prev = s['tone']
     return {'v': PLAN_V, 'src': _src(texts), 'at': time.time(), 'scenes': scenes}
+
+
+BEAT_RULES = """You list what a narrated debunk video should SHOW while one passage of its narration is read. The viewer must
+almost never look at a blank screen, so list EVERY real, showable thing the passage names, in the order spoken. A
+40-second passage usually names 3 to 8 such things. One entry per thing:
+- "document": a law, an Act, an article or section of a constitution or code, a court ruling, a government order, an
+  official report or treaty. "doc": its full official name with country and year, e.g. "Constitution of India, Article
+  21A", "The Citizenship Act, 1955 (India)", "Right of Children to Free and Compulsory Education Act, 2009 (India)".
+- "news": a dated real event, or a claim about what happened somewhere. "event" and "country".
+- "picture": a NAMED real person, place, building, institution, organism or object. "query": an English search phrase
+  for Wikimedia Commons naming it exactly.
+- "study": a named study, survey or report. "study": how it is cited. "chart": a statistic. "data": what to chart.
+Never: a figure of speech, a generic stock scene (a classroom, a microphone, a family, children studying, a crowd), the
+speaker being criticised, a thing only implied. A thing named twice is one entry, at its first mention.
+"mention": the first word of it, copied EXACTLY as written in the passage (any script, with its ending).
+Respond ONLY with JSON {"beats":[{"kind":"document","mention":"","doc":"","query":"","event":"","country":"","study":"","data":""}]}."""
+
+
+def plan_beats(about, heading, body):
+    try:
+        raw = shorts._ask(f'{BEAT_RULES}\n\nWHAT THE VIDEO IS ABOUT: {about}\n\nPASSAGE HEADING: {heading}\nPASSAGE: {body}', 0.2)
+    except Exception as e:
+        log.warning('beats for %r failed: %s', heading[:40], e)
+        return []
+    return [b for b in _beats(raw.get('beats') if isinstance(raw, dict) else raw) if b['mention'] in body]
+
+
+def _beats(raw):
+    out, seen = [], set()
+    for b in raw or []:
+        if not isinstance(b, dict) or b.get('kind') not in BEAT_KINDS or not str(b.get('mention') or '').strip():
+            continue
+        b = {k: ' '.join(str(b.get(k) or '').split())[:300] for k in ('kind', 'mention', 'doc', 'query', 'event', 'country', 'study', 'data')}
+        what = (b['kind'], (b['doc'] or b['query'] or b['event'] or b['study'] or b['data']).lower())
+        if what in seen:
+            continue
+        seen.add(what)
+        out.append(b)
+    return out[:MAX_BEATS]
 
 
 def current(r):
@@ -218,7 +281,14 @@ def brief(r, iid):
     return {'scene': s['scene'], 'kind': s['kind'], 'suggested': s.get('suggested'), 'value': s.get('value'),
             'intensity': s.get('intensity'), 'look': look.get(s['kind']) or s.get('query') or '', 'reason': s.get('reason') or '',
             'mention': s.get('mention') or '', 'edited': bool(s.get('edited')), 'stale': scene_of(r, iid) is None,
-            'url': a.get('url') or '', 'clip': a.get('clip') or '', 'title': a.get('title') or '', 'error': a.get('error') or ''}
+            'url': a.get('url') or '', 'clip': a.get('clip') or '', 'clipPreview': preview_of(a.get('clip')) if a.get('clip') else '',
+            'title': a.get('title') or '', 'error': a.get('error') or '',
+            # Every other showable thing the point names, each shown at its word (BUG-2136).
+            'beats': [{'kind': b['kind'], 'mention': b.get('mention') or '', 'what': b.get('doc') or b.get('query') or b.get('event') or b.get('study') or b.get('data') or '',
+                       'url': (b.get('asset') or {}).get('url') or '', 'clip': (b.get('asset') or {}).get('clip') or '',
+                       'clipPreview': preview_of((b.get('asset') or {}).get('clip')) if (b.get('asset') or {}).get('clip') else '',
+                       'title': (b.get('asset') or {}).get('title') or '', 'page': (b.get('asset') or {}).get('page') or '',
+                       'error': (b.get('asset') or {}).get('error') or ''} for b in s.get('beats') or []]}
 
 
 def scene_of(r, iid):
@@ -241,8 +311,21 @@ def _grounded(prompt):
     return json.loads(shorts._escape_stray_quotes(analysis._strip(r.text or '')) or '{}')
 
 
+# Wikimedia answers parallel lookups with an error page instead of JSON (BUG-2136): one request at a time, retried once.
+_WIKI = threading.Lock()
+
+
 def _commons(query, n=5):
     """Wikimedia Commons photographs for `query`: [(title, url)] at up to 1600 px."""
+    with _WIKI:
+        out = _commons_once(query, n)
+        if out is None:
+            time.sleep(2)
+            out = _commons_once(query, n)
+    return out or []
+
+
+def _commons_once(query, n):
     import requests
     try:
         j = requests.get('https://commons.wikimedia.org/w/api.php', headers={'User-Agent': UA}, timeout=20, params={
@@ -250,7 +333,7 @@ def _commons(query, n=5):
             'prop': 'imageinfo', 'iiprop': 'url|mime', 'iiurlwidth': 1600, 'format': 'json'}).json()
     except Exception as e:
         log.info('commons search %r failed: %s', query, e)
-        return []
+        return None
     pages = sorted(((j.get('query') or {}).get('pages') or {}).values(), key=lambda p: p.get('index', 99))
     out = []
     for pg in pages:
@@ -295,7 +378,8 @@ def find_picture(query, scene_text, tries=6):
     → {url, title} saved under media/pics, or None."""
     rs = _rs()
     cands = []
-    lead = rs.wiki_picture(query)
+    with _WIKI:
+        lead = rs.wiki_picture(query)
     if lead:
         cands.append((lead['title'], None, shorts.pic_path(lead['url'])))
     cands += [(t, u, None) for t, u in _commons(query)]
@@ -316,25 +400,43 @@ def find_picture(query, scene_text, tries=6):
     return None
 
 
+# A failed lookup is kept (not retried at every render) once it failed under the current finders; one that failed under
+# older ones is tried again (BUG-2136: the first run's made-up addresses and refused government sites).
+TRIED_V = 2
+
+
+def _cached(s, key):
+    a = s.get('asset') or {}
+    return a.get('key') == key and (bool(a.get('url') or a.get('clip')) or (bool(a.get('error')) and a.get('tried') == TRIED_V))
+
+
+def _key(s):
+    return _h(s['kind'], s.get('query'), s.get('study'), s.get('data'), s.get('country'), s.get('event'), s.get('doc'))
+
+
 def resolve(s, text):
     """The scene's visual, found and drawn: a still (`url`) for a picture or an incident, a clip (`clip`, `dur`) for a
     study or a chart. Kept on the scene by what it was made from, so an unchanged scene is never looked up again."""
-    key = _h(s['kind'], s.get('query'), s.get('study'), s.get('data'), s.get('country'), s.get('event'))
-    if (s.get('asset') or {}).get('key') == key:
+    key = _key(s)
+    if _cached(s, key):
         return s['asset']
     a = {'key': key}
     try:
         if s['kind'] == 'picture' and s.get('query'):
-            a.update(find_picture(s['query'], text) or {})
+            a.update(find_picture(s['query'], text) or {'error': 'no picture that shows it', 'tried': TRIED_V})
         elif s['kind'] == 'incident':
             a.update(_incident(s, text))
         elif s['kind'] == 'study':
             a.update(_study(s, text))
         elif s['kind'] == 'chart':
             a.update(_chart(s, text))
+        elif s['kind'] == 'document':
+            a.update(_document(s, text))
+        elif s['kind'] == 'news':
+            a.update(_news(s, text))
     except Exception as e:
         log.warning('scene %s (%s) visual failed: %s', s.get('scene'), s['kind'], e)
-        a['error'] = str(e)[:200]
+        a['error'], a['tried'] = str(e)[:200], TRIED_V
     s['asset'] = a
     return a
 
@@ -345,10 +447,23 @@ def resolve_all(vid, pid, progress=None):
     r = shorts.get_plan(db.get_video(vid), pid)['report']
     texts = {iid: f'{h}\n{b}' for iid, h, b in scene_texts(r)}
     todo = [s for s in p['scenes'] if s['kind'] in VISUAL]
-    for k, s in enumerate(todo, 1):
+    todo += [{**b, 'scene': s['scene'], 'itemId': s['itemId'], '_beat': b} for s in p['scenes'] for b in s.get('beats') or []]
+    # Four at a time (BUG-2136): seventy beats one by one took most of an hour. Each worker has its own browser.
+    from concurrent.futures import ThreadPoolExecutor
+    kept_ = [_cached(s, _key(s)) for s in todo]
+    with ThreadPoolExecutor(4) as ex:
+        found = list(ex.map(lambda s: resolve(s, texts.get(s['itemId'], '')), todo))
+    for k, (s, a, kept) in enumerate(zip(todo, found, kept_), 1):
+        if s.get('_beat') is not None:
+            s['_beat']['asset'] = a
+        if progress and kept:
+            what = a.get('title') or s.get('query') or s.get('study') or ''
+            progress(f'Scene {s["scene"]} ({s["kind"]}): already found{" — " + what if what else ""}, reused')
+            continue
         if progress:
-            progress(f'Finding the visual for scene {s["scene"]} ({k} of {len(todo)})')
-        resolve(s, texts.get(s['itemId'], ''))
+            what = a.get('title') or s.get('query') or s.get('study') or s.get('event') or ''
+            progress(f'Scene {s["scene"]} ({s["kind"]}): ' + (f'failed — {a["error"]}' if a.get('error') else
+                     f'found{" — " + what if what else ""}' if a.get('url') or a.get('clip') else 'nothing found'))
     shorts.patch_report(vid, pid, scenes=p)
     return p
 
@@ -369,7 +484,7 @@ def attach(s, vo, mine):
         resolve(s, ' '.join(x for x in (vo.get('heading'), vo.get('body')) if x))
     a = (s or {}).get('asset') or {}
     if s and s['kind'] in VISUAL and (a.get('url') or a.get('clip')):
-        at = rs.mention_time(vo.get('words') or [], s.get('mention') or '')
+        at = rs.mention_time(rs.body_words(vo), s.get('mention') or '')
         at = (at if at is not None else dur / 3) + rs.LEAD
         hold = float(a.get('dur') or (INCIDENT_S if s['kind'] == 'incident' else rs.PIC_HOLD))
         a_, b_ = round(at, 3), round(min(at + hold, dur + rs.LEAD), 3)
@@ -379,8 +494,172 @@ def attach(s, vo, mine):
                 clips.append({'url': a['clip'], 'from': a_, 'to': b_, 'kind': s['kind']})
             elif a.get('url') and shorts.pic_path(a['url']) and free:
                 pics.append({'url': a['url'], 'title': a.get('title') or '', 'mention': s.get('mention') or '', 'from': a_, 'to': b_})
+    # Every beat the scene names, at its word: never on top of another visual and never starting closer than MIN_GAP
+    # to one (BUG-2136). The hand-picked pictures and the scene's own visual came first and keep their places.
+    for b in (s or {}).get('beats') or []:
+        a = b.get('asset') or {}
+        if not (a.get('url') or a.get('clip')):
+            continue
+        at = rs.mention_time(rs.body_words(vo), b.get('mention') or '')
+        if at is None:
+            continue
+        at += rs.LEAD
+        hold = float(a.get('dur') or (PAGE_S if b['kind'] in ('document', 'news') else rs.PIC_HOLD))
+        a_, b_ = round(at, 3), round(min(at + hold, dur + rs.LEAD), 3)
+        taken = pics + clips
+        if b_ - a_ < 1.0 or any(a_ < q['to'] and b_ > q['from'] for q in taken) or any(abs(a_ - q['from']) < MIN_GAP for q in taken):
+            continue
+        if a.get('clip'):
+            clips.append({'url': a['clip'], 'from': a_, 'to': b_, 'kind': b['kind']})
+        elif shorts.pic_path(a['url']):
+            pics.append({'url': a['url'], 'title': a.get('title') or '', 'mention': b.get('mention') or '', 'from': a_, 'to': b_})
     pics.sort(key=lambda q: q['from'])
+    clips.sort(key=lambda q: q['from'])
     return pics, clips
+
+
+# ── page screenshots: laws and news reports (BUG-2136) ───────────────────────
+
+_MARK_JS = r'''(quote) => {
+  const norm = t => t.replace(/\s+/g, ' ').trim().toLowerCase();
+  const words = norm(quote).split(' ').filter(Boolean);
+  if (!words.length) return false;
+  const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+  for (let n = 8; n >= 3; n--) {
+    const needle = words.slice(0, Math.min(n, words.length)).join(' ');
+    walker.currentNode = document.body;
+    let node;
+    while ((node = walker.nextNode())) {
+      const i = node.nodeValue.replace(/\s+/g, ' ').toLowerCase().indexOf(needle);
+      if (i < 0 || !node.parentElement || node.parentElement.offsetParent === null) continue;
+      const el = node.parentElement.closest('p,li,td,blockquote,section,div') || node.parentElement;
+      el.style.background = 'rgba(255,210,31,.55)'; el.style.color = '#000'; el.style.outline = '6px solid rgba(255,210,31,.9)';
+      el.scrollIntoView({ block: 'center' });
+      return true;
+    }
+  }
+  return false;
+}'''
+
+
+def page_shot(url, quote, name):
+    """The page at `url` in a headless Chromium, its cookie banner dismissed, the paragraph holding `quote` highlighted in
+    the channel's gold and scrolled to the middle: a 1080x1060 JPEG (wider than tall, so the render shows it whole, never cropped) in media/pics. The browser is always closed."""
+    from playwright.sync_api import sync_playwright
+    shorts.PICS.mkdir(parents=True, exist_ok=True)
+    f = shorts.PICS / f'{name}-{_h(url, quote)}.jpg'
+    if f.exists():
+        return f, True
+    with sync_playwright() as pw:
+        b = pw.chromium.launch()
+        try:
+            pg = b.new_page(viewport={'width': 1080, 'height': 1060}, locale='en-IN',
+                            user_agent='Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36')
+            resp = pg.goto(url, wait_until='domcontentloaded', timeout=40_000)
+            if resp is None or resp.status >= 400:
+                raise ValueError(f'the page answered {resp.status if resp else "nothing"}')
+            pg.wait_for_timeout(2500)
+            if 'access denied' in (pg.title() or '').lower():
+                raise ValueError('the page refused the visit')
+            for label in ('Accept all', 'Accept All', 'Accept', 'I agree', 'Agree', 'Got it', 'OK'):
+                btn = pg.get_by_role('button', name=label, exact=True)
+                if btn.count():
+                    try:
+                        btn.first.click(timeout=2000)
+                        break
+                    except Exception:
+                        pass
+            found = bool(quote) and bool(pg.evaluate(_MARK_JS, quote))
+            pg.wait_for_timeout(400)
+            pg.screenshot(path=str(f), type='jpeg', quality=88)
+        finally:
+            b.close()
+    return f, found
+
+
+# Sites that answer every automated browser with "Access Denied" (tested 2026-12-04): never tried.
+BLOCKED = ('indiacode.nic.in', 'legislative.gov.in')
+
+
+def _shot(text, ask, name, what):
+    """The page Google Search found for `ask`, screenshotted. The address Gemini writes is often made up (half of the
+    first run's pages were 404), so the search's own result pages are tried after it, in order, until one opens."""
+    from google.genai import types
+    client = analysis.gemini_client()
+    r = client.models.generate_content(model=analysis.DEFAULT_MODEL, config={'temperature': 0.0, 'tools': [types.Tool(google_search=types.GoogleSearch())]},
+                                       contents=ask + '\nGive the page\'s exact address, its title, and "quote": ONE sentence copied word '
+                                       'for word from that page that says what the narration refers to (at most 30 words, in the page\'s '
+                                       'own language). Respond ONLY with JSON {"url":"","title":"","quote":""}.\n\nIn this narration: ' + text[:1500])
+    try:
+        got = json.loads(shorts._escape_stray_quotes(analysis._strip(r.text or '')) or '{}')
+    except ValueError:
+        got = {}
+    meta = r.candidates[0].grounding_metadata if r.candidates else None
+    urls = [str(got.get('url') or '').strip()] + [c.web.uri for c in (getattr(meta, 'grounding_chunks', None) or []) if getattr(c, 'web', None)]
+    urls = [u for u in dict.fromkeys(urls) if u.startswith('http') and not any(d in u for d in BLOCKED)]
+    why = 'no page found'
+    for url in urls[:5]:
+        try:
+            f, found = page_shot(url, str(got.get('quote') or ''), name)
+        except Exception as e:
+            why = str(e)[:120]
+            continue
+        # A page whose quoted sentence was not on it must show the thing itself: a made-up indiankanoon number opened an
+        # unrelated Gujarat High Court case for the Citizenship Act (BUG-2136).
+        if not found:
+            from PIL import Image
+            ok, note = _shows(Image.open(f).convert('RGB'), f'a web page with the text of, or a report on: {what}', text)
+            if not ok:
+                f.unlink(missing_ok=True)
+                why = f'wrong page ({note[:80]})'
+                continue
+        return {'url': f'/media/pics/{f.name}', 'title': ' '.join(str(got.get('title') or '').split())[:160], 'page': url,
+                'quote': str(got.get('quote') or '')[:300], 'marked': found, 'dur': PAGE_S}
+    raise ValueError(why)
+
+
+def _wiki_shot(query, name):
+    """The Wikipedia article Wikipedia's own search names for `query`, screenshotted: the fallback when no page the web
+    search offered was the right one (four Indian Acts on the first verified run, BUG-2136). Never a made-up address."""
+    import requests
+    with _WIKI:
+        try:
+            j = requests.get('https://en.wikipedia.org/w/api.php', headers={'User-Agent': UA}, timeout=20,
+                             params={'action': 'opensearch', 'search': query, 'limit': 1, 'namespace': 0, 'format': 'json'}).json()
+        except Exception as e:
+            raise ValueError(f'wikipedia search failed: {e}')
+    if len(j) < 4 or not j[3]:
+        raise ValueError('no page found')
+    f, _ = page_shot(j[3][0], '', name)
+    return {'url': f'/media/pics/{f.name}', 'title': j[1][0], 'page': j[3][0], 'quote': '', 'marked': False, 'dur': PAGE_S}
+
+
+def _document(s, text):
+    try:
+        return _document_web(s, text)
+    except ValueError:
+        return _wiki_shot(re.sub(r'\s*\([^)]*\)', '', s.get('doc') or s.get('query') or ''), 'doc')
+
+
+def _document_web(s, text):
+    return _shot(text, 'Find the online text of this document: ' + (s.get('doc') or s.get('query') or '') + ', on a page anyone '
+                 'can open. For India: indiankanoon.org for an Act, a section or a ruling; constitutionofindia.net for an article '
+                 'of the Constitution; prsindia.org. Elsewhere the government\'s or court\'s own site. Else the Wikipedia article '
+                 'on it. Never indiacode.nic.in or legislative.gov.in (they refuse visitors). The page must show the article or '
+                 'section the narration means.', 'doc', s.get('doc') or s.get('query') or '')
+
+
+def _news(s, text):
+    try:
+        return _news_web(s, text)
+    except ValueError:
+        return _wiki_shot(s.get('event') or s.get('query') or '', 'news')
+
+
+def _news_web(s, text):
+    return _shot(text, f'Find ONE real news report of this: {s.get("event") or s.get("query") or ""} ({s.get("country") or ""}), '
+                 'from a known outlet (Reuters, AP, BBC, Al Jazeera, The Hindu, the Indian Express, the Guardian, NYT), the page '
+                 'of the article itself.', 'news', f'a news report on {s.get("event") or s.get("query") or ""}')
 
 
 # ── drawing ──────────────────────────────────────────────────────────────────
@@ -414,6 +693,26 @@ def _encode(frames_dir, out):
     out.parent.mkdir(parents=True, exist_ok=True)
     subprocess.run([tool('ffmpeg'), '-y', '-loglevel', 'error', '-framerate', str(FPS), '-i', str(frames_dir / '%04d.png'),
                     '-c:v', 'png', '-pix_fmt', 'rgba', str(out)], check=True, creationflags=NO_WINDOW)
+
+
+def preview_of(clip_url):
+    """A browser-playable copy of a scene clip for the Audio step's preview (Nishad, 2026-12-04: none played): the clip is
+    PNG-in-MOV with transparency for the render's overlay, which no browser decodes. H.264 over the app's dark background,
+    540 wide, made once next to the clip. '' when it cannot be made."""
+    if not str(clip_url or '').startswith('/media/'):
+        return ''
+    src = MEDIA / clip_url[len('/media/'):]
+    out = src.with_name(f'{src.stem}.preview.mp4')
+    if not out.exists() and src.exists():
+        try:
+            subprocess.run([tool('ffmpeg'), '-y', '-loglevel', 'error', '-i', str(src), '-filter_complex',
+                            'color=c=0x0d1117:s=540x960:r=30[bg];[0:v]scale=540:-2[fg];[bg][fg]overlay=(W-w)/2:(H-h)/2:shortest=1,format=yuv420p',
+                            *venc(24), '-movflags', '+faststart', '-an', str(out)],
+                           check=True, creationflags=NO_WINDOW, timeout=120)
+        except Exception as e:
+            log.warning('scene preview of %s failed: %s', src.name, e)
+            return ''
+    return f'/media/{out.relative_to(MEDIA).as_posix()}' if out.exists() else ''
 
 
 def _frames(name, dur, draw):

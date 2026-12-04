@@ -517,10 +517,12 @@ class Stages:
                     ('virality', 'Scoring the virality', 10)],
         'link-debunk': [('read', 'Reading the link', 2), ('download', 'Downloading the video', 6), ('transcribe', 'Transcribing', 30),
                         ('virality', 'Scoring the virality', 4), ('analyse', 'Claude is fact-checking', 30),
-                        ('report', 'Claude is writing the report', 25), ('pick', 'Picking the points', 3)],
+                        ('report', 'Claude is writing the report', 25), ('pick', 'Picking the points', 3),
+                        ('visuals', 'Voicing every point and finding its visuals', 12)],
         'link-book': [('read', 'Reading the link', 2), ('download', 'Downloading the video', 8), ('transcribe', 'Transcribing', 45),
                       ('virality', 'Scoring the virality', 5), ('analyse', 'Claude is analysing', 35), ('book', 'Making the slide book', 5)],
-        'debunk': [('analyse', 'Claude is fact-checking', 50), ('report', 'Claude is writing the report', 45), ('pick', 'Picking the points', 5)],
+        'debunk': [('analyse', 'Claude is fact-checking', 40), ('report', 'Claude is writing the report', 35), ('pick', 'Picking the points', 5),
+                   ('visuals', 'Voicing every point and finding its visuals', 20)],
         'book': [('analyse', 'Claude is analysing', 90), ('book', 'Making the slide book', 10)],
         'transcribe': [('read', 'Reading the link', 5), ('download', 'Downloading the video', 15), ('transcribe', 'Transcribing', 80)],
         'reanalyse': [('analyse', 'Claude is analysing', 100)],
@@ -691,7 +693,18 @@ def _debunk_job(rec, opts, crit, stages):
     dd = report_shorts.debunk(rep['id'], chat, count=d.get('count'), ids=d.get('ids') or None,
                               blur=d.get('blur') if isinstance(d.get('blur'), bool) else None, parts=d.get('parts') or None)
     drafts = [{'videoId': s['videoId'], 'planId': s['planId'], 'count': s['count'], 'headlines': s['headlines']} for s in dd['shorts']]
-    return {'step': f'✓ Draft ready — {dd["total"]} points' + (f' in {len(drafts)} episodes' if len(drafts) > 1 else '') + '. Open it in the wizard.',
+    # Every point voiced and every visual found now, so each point can be reviewed in the Mini App (BUG-2131). A draft
+    # that fails here is still a draft: the render does the same stage again.
+    for k, x in enumerate(dd['shorts'], 1):
+        tag = f'draft {k} of {len(drafts)}: ' if len(drafts) > 1 else ''
+        try:
+            report_shorts.prepare_review(x['videoId'], x['planId'], lambda m, tag=tag: stages('visuals', tag + str(m)))
+            relay.post_sync({'type': 'slidebook-review', 'videoId': x['videoId'], 'planId': x['planId'], 'points': x['count'],
+                             'title': x['headlines'][0] if x['headlines'] else '', **({'chatId': chat} if chat else {})})
+        except Exception as e:
+            log.warning('review prep of %s/%s failed: %s', x['videoId'], x['planId'], e)
+            stages('visuals', f'{tag}failed — {e}', 1)
+    return {'step': f'✓ Draft ready — {dd["total"]} points' + (f' in {len(drafts)} episodes' if len(drafts) > 1 else '') + ', voiced with their visuals. Review each point in the Mini App.',
             'options': {'recordId': rec['id'], 'analysisRun': run['id'], 'reportRun': rep['id'], 'drafts': drafts,
                         **({'series': dd['series']} if dd.get('series') else {})}}, None
 

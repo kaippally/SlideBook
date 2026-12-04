@@ -4,8 +4,8 @@ Workflow: OBS records the operator reading the point off the teleprompter → St
 cache → **Review** (pressed) cuts the take at its pauses and has Gemini hear every clip against the numbered script:
 fillers, false starts, repeats and asides are dropped and the best attempt of each line kept, with a verdict (a line
 never said well = re-record the point) → the operator checks the edit in an instant preview on the cache and changes
-any pick → **Approve** cuts the final edit from the original and burns in the subtitles, in the script's spelling, plus
-an SRT. One take per point: a new recording replaces the old."""
+any pick → **Approve** cuts the final edit from the original and burns in the subtitles heard from the cut edit's own audio
+(never the script), plus an SRT. One take per point: a new recording replaces the old."""
 import json
 import logging
 import re
@@ -20,7 +20,7 @@ import requests
 import analysis
 import db
 import shorts
-from paths import MEDIA, tool, run as paths_run
+from paths import MEDIA, tool, venc, run as paths_run
 
 log = logging.getLogger('takes')
 OBS_API = 'http://127.0.0.1:4015'
@@ -118,8 +118,19 @@ def obs_ready():
     return {'ok': True}
 
 
+_REC_LOCK = threading.Lock()
+
+
 def start(vid, pid, iid, heading=''):
+    """Once per take, whichever window asks (BUG-2132): a second start for the take already recording is a no-op."""
+    with _REC_LOCK:
+        return _start(vid, pid, iid, heading)
+
+
+def _start(vid, pid, iid, heading):
     r, n = _report(vid, pid, iid)
+    if (r.get('recording') or {}).get('itemId') == iid:
+        return state(vid, pid)
     obs_ready()
     # Only what Windows forbids in a file name goes; Malayalam vowel signs are not \w and must stay.
     head = re.sub(r'[\\/:*?"<>|%\x00-\x1f]+', ' ', str(heading or '')).split()
@@ -130,7 +141,15 @@ def start(vid, pid, iid, heading=''):
 
 
 def stop(vid, pid, iid, script=''):
-    _report(vid, pid, iid)
+    """Once: a stop for a take that is not recording (a second window, the teleprompter's close beacon) is a no-op."""
+    with _REC_LOCK:
+        return _stop(vid, pid, iid, script)
+
+
+def _stop(vid, pid, iid, script):
+    r, _ = _report(vid, pid, iid)
+    if (r.get('recording') or {}).get('itemId') != iid:
+        return state(vid, pid)
     j = _obs('POST', '/api/obs/record', {'action': 'stop'})
     shorts.patch_report(vid, pid, recording=None)
     src = j.get('outputPath')
@@ -186,14 +205,28 @@ def _save(vid, pid, iid):
     _ff(['-i', str(src), '-c', 'copy', '-movflags', '+faststart', str(video)], 'The recording could not be copied in')
     _set(vid, pid, iid, video=_url(video), dur=analysis._media_seconds(video), state='caching')
     _cache(vid, pid, iid)
+    _autocut_after_save(vid, pid, iid)
+
+
+_CACHE_LOCKS, _CACHE_GUARD = {}, threading.Lock()
 
 
 def _cache(vid, pid, iid):
+    """One review cache per take at a time: Autocut pressed while the save was still making it ran a second ffmpeg onto
+    the same file, the two interleaved, and the review heard silence (BUG-2132). The file is written under a temporary
+    name and renamed when whole, and a caller that waited for the lock finds it made and stops."""
     video, proxy = _file(vid, pid, iid, '.mp4'), _file(vid, pid, iid, '.proxy.mp4')
-    # Small, quick to decode, a keyframe every half second so the preview's jumps land at once.
-    _ff(['-i', str(video), '-vf', 'scale=-2:540', '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '28', '-g', '15',
-         '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-b:a', '96k', '-movflags', '+faststart', str(proxy)], 'The review cache could not be made')
-    _set(vid, pid, iid, proxy=_url(proxy), state='ready', error='')
+    with _CACHE_GUARD:
+        lock = _CACHE_LOCKS.setdefault((vid, pid, iid), threading.Lock())
+    with lock:
+        if _take(vid, pid, iid).get('proxy') and proxy.is_file():
+            return
+        tmp = proxy.with_name(proxy.name.replace('.proxy.mp4', '.proxy-part.mp4'))
+        # Small, quick to decode, a keyframe every half second so the preview's jumps land at once.
+        _ff(['-i', str(video), '-vf', 'scale=-2:540', *venc(28), '-g', '15',
+             '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-b:a', '96k', '-movflags', '+faststart', str(tmp)], 'The review cache could not be made')
+        tmp.replace(proxy)
+        _set(vid, pid, iid, proxy=_url(proxy), state='ready', error='')
 
 
 def _ff(args, what, cwd=None):
@@ -205,12 +238,28 @@ def _ff(args, what, cwd=None):
 # ── review ────────────────────────────────────────────────────────────────────
 
 def review(vid, pid, iid):
-    t = _take(vid, pid, iid)
-    if not t.get('video'):
-        raise TakeError('The take is still being saved.')
-    _set(vid, pid, iid, state='reviewing' if t.get('proxy') else 'caching', error='')
+    """Autocut once per take, whichever window asks (BUG-2132): while one runs, another press is a no-op; pressed while
+    the take is still being saved or cached, it is remembered and starts when the cache is made."""
+    with db._lock:
+        t = _take(vid, pid, iid)
+        if t.get('state') in ('reviewing',) or (t.get('state') in ('saving', 'caching') and t.get('autocut')):
+            return state(vid, pid)
+        if t.get('state') in ('saving', 'caching'):
+            _set(vid, pid, iid, autocut=True)
+            return state(vid, pid)
+        if not t.get('video'):
+            raise TakeError('The take is still being saved.')
+        _set(vid, pid, iid, state='reviewing' if t.get('proxy') else 'caching', autocut=True, error='')
     _spawn(_review, vid, pid, iid)
     return state(vid, pid)
+
+
+def _autocut_after_save(vid, pid, iid):
+    with db._lock:
+        if not _take(vid, pid, iid).get('autocut'):
+            return
+        _set(vid, pid, iid, state='reviewing')
+    _review(vid, pid, iid)
 
 
 def _review(vid, pid, iid):
@@ -224,7 +273,7 @@ def _review(vid, pid, iid):
     clips, ai = hear(proxy, islands(env), sents)
     clips = [{**c, **_snap(env, c)} for c in clips]
     _set(vid, pid, iid, clips=clips, sentences=sents, ai=ai, verdict=verdict(clips, sents, ai),
-         segs=[[a, b] for a, b, _ in segments(clips, t.get('dur'))], state='reviewed', error='')
+         segs=[[a, b] for a, b, _ in segments(clips, t.get('dur'))], state='reviewed', autocut=False, error='')
 
 
 def set_use(vid, pid, iid, use):
@@ -323,9 +372,11 @@ def hear(video, spans, sents):
             parts += [f'Clip {k} ({b - a:.1f} s long, after a {pause:.1f} s pause):', _audio_part(video, a, b, work / f'c{k:03d}.m4a')]
         numbered = '\n'.join(f'S{i}: {s}' for i, s in enumerate(sents, 1)) or '(no script)'
         prompt = (
-            'You are the editor of a presenter\'s camera take. The presenter reads the script below off a teleprompter, line by line. '
-            'When he makes a mistake he pauses about a second and reads THE SAME LINE again from its beginning, as many times as it '
-            'takes, and only then moves to the next line. So a line is typically: attempt, pause, attempt, pause, final attempt. '
+            'You are the editor of a presenter\'s camera take. The script below is only his guide: he decides what to say, and he '
+            'often leaves it to improvise — an example, an analogy, a joke, a whole argument of his own. Everything he says TO THE '
+            'VIEWERS is content, scripted or not (Nishad, 2026-12-04: "I decide what to say"). '
+            'When he makes a mistake he pauses about a second and says THE SAME THING again from its beginning, as many times as it '
+            'takes, and only then moves on. So a passage is typically: attempt, pause, attempt, pause, final attempt. '
             'The take was cut at its pauses into the numbered audio clips above, in the order they were spoken; one attempt can span '
             'several clips when he pauses inside a line.\n\nSCRIPT, numbered by line:\n'
             f'{numbered}\n\nFor EVERY clip give:\n'
@@ -333,8 +384,10 @@ def hear(video, spans, sents):
             'Malayalam letters, English words in English letters, as the script writes them). Where it departs from the script, '
             'write what was said in the same style — never in romanised Malayalam.\n'
             '- "sentences": the script line numbers the clip speaks, wholly or partly ([] for none).\n'
-            '- "kind": "script" (reads the script), "filler" (um, uh, ah, hmm, a breath, a sigh, a hesitation word, throat clearing, '
-            'a curse at himself), "aside" (talking to himself or to someone off camera, counting in).\n'
+            '- "kind": "script" (anything said to the viewers — read from the script OR improvised; an improvised passage is '
+            '"script", never "aside"), "filler" (um, uh, ah, hmm, a breath, a sigh, a hesitation word, throat clearing, '
+            'a curse at himself), "aside" (ONLY speech not meant for the viewers: talking to someone off camera, muttering to '
+            'himself about the take, counting in).\n'
             '- "from" / "to" (optional, seconds into the clip): when one clip holds a filler or a slip and a clean reading with no '
             'pause between them, where the clean part starts and/or ends. Leave them out otherwise.\n'
             '- "reason": a few English words, e.g. "stumbles on biomarker", "clean", "filler".\n\n'
@@ -365,9 +418,11 @@ def _audio_part(video, a, b, f):
     return types.Part.from_bytes(data=f.read_bytes(), mime_type='audio/mp4')
 
 
-def heard_words(edit, script):
-    """The cut edit heard again (BUG-2101): what was actually said, improvisations included, so the subtitles follow the
-    voice and not the script. Each phrase between pauses is timed to the voice; its words share that time by letters."""
+def heard_words(edit, first=''):
+    """The cut edit heard again (BUG-2101): what was actually said, so the subtitles follow the voice. The script is never
+    sent (Nishad, 2026-12-04: "my video will not be exactly as per the script"), so nothing of it can leak into the
+    subtitles. Each phrase between pauses is timed to the voice; its words share that time by letters."""
+    import usage
     spans = islands(envelope(edit))
     if not spans:
         return []
@@ -376,12 +431,13 @@ def heard_words(edit, script):
         parts = []
         for k, (a, b) in enumerate(spans, 1):
             parts += [f'Clip {k}:', _audio_part(edit, a, b, work / f'h{k:03d}.m4a')]
-        prompt = ("These numbered audio clips are a presenter's finished take, in order. He read from the script below but may "
-                  'have added, changed or dropped words. For EVERY clip write exactly what is said, word for word, nothing added '
-                  "and nothing corrected. Where his words are the script's, use the script's spelling exactly (Malayalam in "
-                  'Malayalam letters, English words in English letters, as the script writes them); words he improvised are '
-                  'written in the same style, never in romanised Malayalam. Leave out fillers (um, uh, ah).\n\nSCRIPT:\n'
-                  f'{script or "(no script)"}\n\nRespond ONLY with JSON: {{"clips":[{{"clip":1,"text":""}}]}}')
+        prompt = ("These numbered audio clips are a presenter's finished take, in order. For EVERY clip write exactly what is "
+                  'said, word for word, nothing added, nothing dropped and nothing corrected. Malayalam in Malayalam letters; English '
+                  'words he says in English letters (as an English word is normally spelled); never romanised Malayalam. Leave out '
+                  f'fillers (um, uh, ah).{usage.prompt_block()}'
+                  + (f'\n\nA FIRST LISTEN to the same recording before it was cut (it can be wrong, and it is not a script: '
+                     f'write what you hear): {first}' if first else '')
+                  + '\n\nRespond ONLY with JSON: {"clips":[{"clip":1,"text":""}]}')
         client = analysis.gemini_client()   # held: a client nobody references is closed mid-request
         r = client.models.generate_content(model=analysis.DEFAULT_MODEL, contents=[*parts, prompt],
                                            config={'temperature': 0.1, 'response_mime_type': 'application/json', 'response_schema': HEARD_SCHEMA})
@@ -469,19 +525,29 @@ def last_attempts(clips, sents):
     """The presenter's way of working: a fumbled phrase is said again, and the LAST reading stays. Every clip is placed
     in the script by its words; a clip that starts at or before where the kept reading had got to is a new attempt,
     and the kept reading is dropped from that word on — trimmed when the new attempt starts midway through a clip. A
-    line read in several phrases keeps all of them; a phrase doubled inside one clip keeps its second reading; fillers,
-    asides and anything not in the script never stay."""
+    line read in several phrases keeps all of them; a phrase doubled inside one clip keeps its second reading; fillers
+    and asides never stay. He improvises (Nishad, 2026-12-04: "my video will not be exactly as per the script"): a clean
+    clip the script does not have STAYS, unless the next spoken clip starts the same words again (then the later one does)."""
     words = script_words(sents)
     kept, tries = [], {}
+    spoken = [c for c in clips if c['kind'] == 'script']
     for c in clips:
         c['keep'], c['pos'] = False, None
         if c['kind'] != 'script':
             continue
         pos = place(c, words)
         if not pos:
-            c['reason'] = c['reason'] or 'not in the script'
+            nxt = next((d for d in spoken if d['a'] > c['a']), None)
+            if nxt and _restarts(c, nxt):
+                c['reason'] = 'false start'
+                continue
+            c['keep'], c['reason'] = True, 'improvised'
             continue
         toks = c['text'].split()
+        # One word ("ആ", "so") is a hesitation, never a new reading: it must not throw away the line before it.
+        if len([t for t in toks if _norm(t)]) < 2 and kept and _first_pos(pos) <= _last(kept[-1]):
+            c['reason'] = 'hesitation'
+            continue
         c['pos'] = pos
         c['script'] = ' '.join(words[x][0] if x is not None else t for t, x in zip(toks, pos))
         # A phrase said twice in one breath: its opening words come round again, or the clip goes back in the script
@@ -514,6 +580,18 @@ def last_attempts(clips, sents):
     return clips
 
 
+def _first_pos(pos):
+    return next(x for x in pos if x is not None)
+
+
+def _restarts(c, nxt):
+    """The next clip says this clip's opening words again: this one was a false start or a fumbled reading."""
+    a, b = [_norm(w) for w in c['text'].split()], [_norm(w) for w in nxt['text'].split()]
+    a, b = [w for w in a if w], [w for w in b if w]
+    k = min(len(a), 3)
+    return bool(k) and len(b) >= k and all(_again(a[i], b[i]) for i in range(k))
+
+
 def _first(c):
     return next(x for x in c['pos'][c.get('w0') or 0:c.get('w1') or None] if x is not None)
 
@@ -537,25 +615,9 @@ def _num(v):
 
 
 def verdict(clips, sents, ai):
-    """A re-record when part of a line is never read in the kept clips, or a kept clip says something else than the
-    script — the edit can hide neither."""
-    words = script_words(sents)
-    covered = {x for c in clips if c['keep'] and c.get('pos') for x in c['pos'][c.get('w0') or 0:c.get('w1') or None] if x is not None}
-    bad = []
-    for ln in range(1, len(sents) + 1):
-        idx = [i for i, w in enumerate(words) if w[2] == ln]
-        if idx and sum(i in covered for i in idx) < 0.7 * len(idx):
-            bad.append((ln, 'not read in full'))
-    for c in clips:
-        if c['keep'] and c.get('pos'):
-            part = c['pos'][c.get('w0') or 0:c.get('w1') or None]
-            if len(part) >= 3 and sum(x is None for x in part) > 0.3 * len(part):
-                ln = words[_first(c)][2]
-                if ln not in {b[0] for b in bad}:
-                    bad.append((ln, 'said differently'))
-    bad.sort()
-    return {'retake': bool(bad), 'missing': [ln for ln, _ in bad],
-            'lines': [f'{why}: {sents[ln - 1]}' for ln, why in bad if 0 < ln <= len(sents)], 'notes': ai.get('notes') or ''}
+    """Never a judgement against the script: Nishad decides what to say (2026-12-04, "forget about the missing lines").
+    Only Gemini's notes on the take are passed on."""
+    return {'retake': False, 'missing': [], 'lines': [], 'notes': ai.get('notes') or ''}
 
 
 def segments(clips, dur):
@@ -594,7 +656,7 @@ def _final(vid, pid, iid):
     _cut(video, segs, edit)
     _set(vid, pid, iid, edit=_url(edit), editDur=round(sum(b - a for a, b, _ in segs), 2), state='hearing')
     try:
-        words, heard = heard_words(edit, t.get('script') or ''), True
+        words, heard = heard_words(edit, ' '.join(c['text'] for _, _, c in segs)), True
     except Exception:
         log.exception('take: hearing the edit failed; subtitling from the review instead')
         words, heard = [], False
@@ -605,14 +667,15 @@ def _final(vid, pid, iid):
     srt, subbed = _file(vid, pid, iid, '.srt'), _file(vid, pid, iid, '.subs.mp4')
     srt.write_text(_srt(groups), encoding='utf-8')
     _burn(edit, groups, subbed)
-    _set(vid, pid, iid, srt=_url(srt), subbed=_url(subbed), approved=[[a, b] for a, b, _ in segs], state='done', error='')
+    _set(vid, pid, iid, said=' '.join(w for _, _, w in words), srt=_url(srt), subbed=_url(subbed), approved=[[a, b] for a, b, _ in segs], state='done', error='')
 
 
 def edit_words(segs):
-    """The kept clips' words on the edit's clock, each clip's time shared out by letters."""
+    """The kept clips' words on the edit's clock, as the review HEARD them (never the script), each clip's time shared out
+    by letters. Only when hearing the cut edit fails."""
     words, at = [], 0.0
     for a, b, c in segs:
-        ws = (c.get('script') or c['text']).split()[c.get('w0') or 0:c.get('w1') or None]
+        ws = c['text'].split()[c.get('w0') or 0:c.get('w1') or None]
         s0 = max(0.0, c['a'] + (c.get('from') or 0) - a)
         s1 = min(b - a, (c['a'] + c['to'] if c.get('to') else c['b']) - a)
         words += _spread(at + s0, at + s1, ws)
@@ -631,8 +694,8 @@ def _cut(video, segs, out):
     work = shorts.fresh_work(f'cut-{out.stem[:40]}')
     try:
         (work / 'graph.txt').write_text(''.join(chains) + ''.join(labels) + f'concat=n={len(segs)}:v=1:a=1[v][a]', encoding='utf-8')
-        _ff(['-i', str(video), '-filter_complex_script', 'graph.txt', '-map', '[v]', '-map', '[a]', '-c:v', 'libx264', '-preset', 'veryfast',
-             '-crf', '18', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-b:a', '192k', '-movflags', '+faststart', str(out)],
+        _ff(['-i', str(video), '-filter_complex_script', 'graph.txt', '-map', '[v]', '-map', '[a]', *venc(18),
+             '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-b:a', '192k', '-movflags', '+faststart', str(out)],
             'The edit could not be cut', cwd=str(work))
     finally:
         shutil.rmtree(work, ignore_errors=True)
@@ -679,8 +742,8 @@ def _burn(video, groups, out):
         if f:
             shutil.copy2(f, work / f.name)
         (work / 'subs.ass').write_text('\n'.join(rows) + '\n', encoding='utf-8')
-        _ff(['-i', str(video), '-vf', 'ass=filename=subs.ass:fontsdir=.:shaping=complex', '-c:v', 'libx264', '-preset', 'veryfast',
-             '-crf', '20', '-pix_fmt', 'yuv420p', '-c:a', 'copy', '-movflags', '+faststart', str(out)],
+        _ff(['-i', str(video), '-vf', 'ass=filename=subs.ass:fontsdir=.:shaping=complex', *venc(20),
+             '-pix_fmt', 'yuv420p', '-c:a', 'copy', '-movflags', '+faststart', str(out)],
             'The subtitles could not be burned in', cwd=str(work))
     finally:
         shutil.rmtree(work, ignore_errors=True)

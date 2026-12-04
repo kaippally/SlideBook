@@ -1,4 +1,4 @@
-"""A low-resolution preview of one point of a report short (Nishad, 2026-12-03, BUG-2123).
+"""A low-resolution preview of one point of a report short (Nishad, 2026-12-03, BUG-2121).
 
 Preview on a point voices it exactly as the render will (so the render reuses the file), finds its pictures and map,
 transcribes and frames only its clips, then renders that point alone at 540x960 — clips, card, pictures, map, and the
