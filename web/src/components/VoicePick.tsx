@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 import { api } from '../lib/api';
 import { attempt, notify } from './Dialog';
 
-// The voice of every narration, chosen in the Audio step (BUG-2085): the engine, and the English and Malayalam voices by
+// The voices of every narration, in Settings → Voice (moved out of the wizard, Nishad 2026-12-05; BUG-2085): the engine, and the English and Malayalam voices by
 // NAME — with ElevenLabs, the account's own voices (your clones among them) as well as the premade ones. Saved as the
 // default for every future video; a short picks it up at its next remake.
 
@@ -26,13 +26,6 @@ export function VoicePick({ onChanged }: { onChanged: () => void }) {
     }),
   ]).catch(() => {});
   useEffect(() => { void load(); }, []);
-  const pickEngine = async (e: string) => {
-    if (await attempt(api('/api/settings', { method: 'PUT', json: { ttsProvider: e } }), 'Voice engine')) {
-      await load();
-      notify(`Voices come from ${e === 'elevenlabs' ? 'ElevenLabs' : 'Gemini'} now — pick the English and Malayalam voices.`);
-      onChanged();
-    }
-  };
   const pickVoice = async (key: 'voice' | 'voiceMl', v: string) => {
     if (key === 'voice') setEn(v); else setMl(v);
     if (await attempt(api('/api/short-defaults', { method: 'PUT', json: { [key]: v } }), 'Voice')) onChanged();
@@ -52,13 +45,7 @@ export function VoicePick({ onChanged }: { onChanged: () => void }) {
   const opts = voices.map(v => <option key={v.id} value={v.id}>{v.name.trim()}{v.labels ? ` — ${v.labels}` : ''}</option>);
   return (
     <div className="rounded border border-slate-800 p-2 flex flex-wrap items-center gap-x-4 gap-y-1.5 text-[11px] text-slate-300">
-      <span className="text-[10px] uppercase tracking-wider text-slate-500 w-full">The voice — default for every future video</span>
-      <label className="flex items-center gap-1.5">Engine
-        <select value={engine} onChange={e => void pickEngine(e.target.value)} className={field}>
-          <option value="gemini">Gemini</option>
-          <option value="elevenlabs" disabled={!hasKey}>ElevenLabs{hasKey ? '' : ' (no key in Settings)'}</option>
-        </select>
-      </label>
+      <span className="text-[10px] uppercase tracking-wider text-slate-500 w-full">Who reads — the voices for every future video</span>
       <label className="flex items-center gap-1.5">English voice
         <select value={known(en) ? en : ''} onChange={e => void pickVoice('voice', e.target.value)} className={`${field} max-w-[260px]`}>
           {!known(en) && <option value="">— pick a voice —</option>}

@@ -479,7 +479,7 @@ def last_request(vkey):
 
 def job_summary(j):
     return j and {'id': j['id'], 'status': j['status'], 'step': j['step'], 'error': j['error'], 'nextAt': j['next_at'],
-                  'createdAt': j['created_at'], 'origin': j['origin']}
+                  'createdAt': j['created_at'], 'origin': j['origin'], 'debunk': bool((j['options'] or {}).get('debunk'))}
 
 
 # "Claude: You've hit your weekly limit · resets Nov 28, 4:30am (Asia/Kolkata)". Not a failure: the request
@@ -645,8 +645,8 @@ def write_report(rec, request, base, language):
     import usage
     rep = reasoning.write_report(rec, request, base['result'] if base else None, language)
     reasoning.add_frames(rec, rep['report'], db.new_id('r'))
-    if language == 'Malayalam':
-        rep['report'] = usage.apply_report(rep['report'])   # Nishad's words, enforced on exact matches (BUG-2036)
+    # Nishad's words, enforced on exact matches (BUG-2036), and Muhammed without titles in any language (2026-12-05).
+    rep['report'] = usage.apply_report(rep['report']) if language == 'Malayalam' else usage.prophet_report(rep['report'])
     return db.add_run(rec['vkey'], rec['id'], 'report', request, rep['model'], json.dumps(rep['report'], ensure_ascii=False),
                       {**rep['usage'], 'cost': rep['cost'], 'language': language}, base_run=base['id'] if base else None)
 
@@ -657,9 +657,12 @@ def report_language(rec):
     return analysis.lang_for(None, rec.get('lang') or '')
 
 
-def _analysis_for(rec, opts, crit, stages):
-    """The record's newest analysis, else a new one by Claude (single speaker: claims and fallacies; a debate: all)."""
-    run = latest_analysis(rec)
+def _analysis_for(rec, opts, crit, stages, fresh=False):
+    """The record's newest analysis, else a new one by Claude (single speaker: claims and fallacies; a debate: all).
+    `fresh`: always a new one, with the video's remembered request fields (a restarted debunk)."""
+    run = None if fresh else latest_analysis(rec)
+    if fresh:
+        opts = {**last_request(rec['vkey']), **opts}
     if run:
         stages('analyse', f'reusing the fact-check of {time.strftime("%d %b", time.localtime(run["created_at"]))}', 1)
         return run
@@ -678,10 +681,13 @@ def _debunk_job(rec, opts, crit, stages):
     import report_shorts
     d = opts['debunk'] if isinstance(opts.get('debunk'), dict) else {}
     chat = (opts.get('notify') or {}).get('chatId') or d.get('chatId')
-    run = _analysis_for(rec, opts, crit, stages)
+    # Restart (Nishad, 2026-12-05: old videos debunked again to see how the pipeline has improved): a new fact-check
+    # and a new report instead of the stored ones; the old drafts and videos stay.
+    fresh = bool(d.get('fresh'))
+    run = _analysis_for(rec, opts, crit, stages, fresh)
     lang = report_language(rec)
-    rep = next((r for r in db.list_runs(rec['vkey'], 'report')
-                if r.get('base_run') == run['id'] and (r.get('usage') or {}).get('language') == lang), None)
+    rep = None if fresh else next((r for r in db.list_runs(rec['vkey'], 'report')
+                                   if r.get('base_run') == run['id'] and (r.get('usage') or {}).get('language') == lang), None)
     if rep:
         stages('report', f'reusing the {lang} report', 1)
     else:
@@ -707,6 +713,24 @@ def _debunk_job(rec, opts, crit, stages):
     return {'step': f'✓ Draft ready — {dd["total"]} points' + (f' in {len(drafts)} episodes' if len(drafts) > 1 else '') + ', voiced with their visuals. Review each point in the Mini App.',
             'options': {'recordId': rec['id'], 'analysisRun': run['id'], 'reportRun': rep['id'], 'drafts': drafts,
                         **({'series': dd['series']} if dd.get('series') else {})}}, None
+
+
+def debunk_point_usd(last=8):
+    """The mean AI spend per point of the newest debunks that prepared their points (voices and visuals) → USD, or
+    None when there is none to go by. The restart's confirmation quotes it."""
+    per = []
+    for j in db.list_jobs(300):
+        o = j['options'] or {}
+        if not (o.get('debunk') and j['status'] == 'done' and o.get('drafts')):
+            continue
+        usd = sum(db.cost_since(x['videoId'], x['planId'], j['created_at']) - db.cost_since(x['videoId'], x['planId'], j['updated_at'] + 1)
+                  for x in o['drafts'])
+        n = sum(x.get('count') or 0 for x in o['drafts'])
+        if usd > 0 and n:
+            per.append(usd / n)
+        if len(per) >= last:
+            break
+    return round(sum(per) / len(per), 3) if per else None
 
 
 def book_cards(rec, run):

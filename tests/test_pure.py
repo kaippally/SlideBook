@@ -293,19 +293,33 @@ class ReportLanguage(unittest.TestCase):
         self.assertEqual(core.report_language({'lang': ''}), 'English')
 
 
-class TeaserCard(unittest.TestCase):
-    """The teaser's end card points to the full video, in the short's language, on two lines plus the handle."""
-    def test_malayalam_card(self):
-        import report_shorts as rs
-        ass = rs.teaser_card('Malayalam', 1080, 1920, 170.0)
-        line = ass[-1]
-        self.assertTrue(line.startswith('Dialogue: 0,0:02:50.00,'))
-        self.assertIn('മുഴുവൻ വീഡിയോ\\NYouTube-ൽ കാണൂ', line)
-        self.assertIn('{\\rB}@kaippscafe', line)
+class NativePlaceNames(unittest.TestCase):
+    """Kerala and India in Malayalam text are Malayalam words (Nishad, 2026-12-05: "Kerala-യിൽ അല്ല കേരളത്തിൽ ആണ് ശരി")."""
+    def test_inflected(self):
+        import usage
+        for a, b in [('Kerala-യിൽ', 'കേരളത്തിൽ'), ('Kerala-ൽ', 'കേരളത്തിൽ'), ('Kerala-യിലെ', 'കേരളത്തിലെ'), ('Kerala-യുടെ', 'കേരളത്തിന്റെ'),
+                     ('Kerala-യെ', 'കേരളത്തെ'), ('India-യിൽ', 'ഇന്ത്യയിൽ'), ('Kerala ഒരു', 'കേരളം ഒരു')]:
+            self.assertEqual(usage.native(a), b)
 
-    def test_under_three_minutes(self):
-        import report_shorts as rs
-        self.assertLess(rs.TEASER_MAX + rs.TEASER_END, 180)
+    def test_english_left_alone(self):
+        import usage
+        for t in ('Make in India campaign', 'kerala.gov.in', 'Indian', 'Kerala-based', '#Kerala'):
+            self.assertEqual(usage.native(t), t)
+
+
+class MuhammedNoTitles(unittest.TestCase):
+    """The Islamic prophet is "Muhammed" with no title (Nishad's standing rule, 2026-12-05); quotes stay as spoken."""
+    def test_titles_dropped(self):
+        import usage
+        for a, b in [('പ്രവാചകൻ മുഹമ്മദ് പറഞ്ഞു', 'Muhammed പറഞ്ഞു'), ('മുഹമ്മദ് നബിയുടെ ഭാര്യ', 'Muhammed-ന്റെ ഭാര്യ'),
+                     ('പ്രവാചകന്റെ ഭൂനയം', 'Muhammed-ന്റെ ഭൂനയം'), ('നബി (സ) പറഞ്ഞു', 'Muhammed പറഞ്ഞു'),
+                     ('the Prophet Muhammad (PBUH) said', 'Muhammed said')]:
+            self.assertEqual(usage.prophet(a), b)
+
+    def test_left_alone(self):
+        import usage
+        for t in ("'മുഹമ്മദ് നബി സ്ത്രീവിമോചകൻ' എന്നാണ് വാദം", 'പ്രവാചകന്മാർ', 'വൈക്കം മുഹമ്മദ് ബഷീർ', 'Muhammad Ali Jinnah', "Ibn Sa'd"):
+            self.assertEqual(usage.prophet(t), t)
 
 
 if __name__ == '__main__':

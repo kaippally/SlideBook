@@ -231,20 +231,7 @@ export function ShortDefaultsPanel({ runId, itemId, lang, onLang, onPreview, onM
         </Section>
 
         <Section title={provider === 'elevenlabs' ? 'AI voice — ElevenLabs' : 'AI voice — Gemini'}>
-          <Row label="Voice">
-            <select value={d.voice} onChange={e => patch({ voice: e.target.value })} className={field}>
-              {!voices.some(v => v.id === d.voice) && <option value={d.voice}>{voices.length ? `${d.voice} (not in this account — the first voice is used)` : d.voice}</option>}
-              {voices.map(v => <option key={v.id} value={v.id} title={v.labels}>{v.name}{v.labels ? ` — ${v.labels}` : ''}</option>)}
-            </select>
-          </Row>
-          {voices.some(v => v.premade) && <p className="text-[10px] text-slate-500">ElevenLabs&apos; standard voices: the key cannot read the account&apos;s own list (give it the <b>Voices: read</b> permission in ElevenLabs → API keys to see those).</p>}
-          <Row label="മലയാളം">
-            <select value={d.voiceMl || ''} onChange={e => patch({ voiceMl: e.target.value })} className={field} title="The voice for a Malayalam voice-over; English keeps the voice above">
-              <option value="">Same voice</option>
-              {d.voiceMl && !voices.some(v => v.id === d.voiceMl) && <option value={d.voiceMl}>{d.voiceMl} (not in this account yet — the voice above is used)</option>}
-              {voices.map(v => <option key={v.id} value={v.id} title={v.labels}>{v.name}{v.labels ? ` — ${v.labels}` : ''}</option>)}
-            </select>
-          </Row>
+          <p className="text-[10px] text-slate-500">Who reads (English, Malayalam and the titles) is chosen in <b>Settings → Voice</b>.</p>
           <Row label="Tone">
             <select value={d.tone || 'plain'} onChange={e => patch({ tone: e.target.value })} className={field} title="How ElevenLabs v3/v4 delivers the script (an audio tag it acts, not reads). Gemini ignores it.">
               {['angry sarcastic', 'sarcastic', 'mocking', 'deadpan', 'angry', 'plain'].map(t => <option key={t} value={t}>{t}</option>)}

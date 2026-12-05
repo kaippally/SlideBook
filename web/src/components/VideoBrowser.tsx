@@ -495,12 +495,13 @@ export function VideoBrowser() {
           <span className="mx-1 text-slate-700">|</span>
           {TABS.slice(9).map(t => tabBtn(t))}
           <div className="ml-auto flex items-center gap-1.5 px-2">
-            {isWizard && p && p.drafts.length > 1 && (
+            {isWizard && p && p.drafts.length > 1 && (<>
+              <span className="text-[10px] uppercase tracking-wider text-slate-500">Draft {p.drafts.findIndex(d => d.planId === draft?.planId) + 1} of {p.drafts.length}</span>
               <select value={draft?.planId ?? ''} onChange={e => setDraftId(Number(e.target.value))} title="Which draft of this video the wizard works on"
                 className="max-w-[260px] bg-[#0d1117] border border-slate-700 rounded px-1 py-0.5 text-[11px]">
                 {p.drafts.map(d => <option key={d.planId} value={d.planId}>{d.series ? `Ep ${d.series.n}/${d.series.of} · ` : ''}{d.sid ? `S${d.sid} · ` : ''}{d.title || 'Draft'}</option>)}
               </select>
-            )}
+            </>)}
             <button onClick={() => openWindow('/help', 'SlideBook Help', 900, 900)} className="px-2 py-0.5 rounded border border-slate-700 text-[11px] text-slate-300 hover:border-slate-500" title="Help — the same guide the Telegram app shows">? Help</button>
             <button onClick={() => setSettingsOpen(true)} className="px-2 py-0.5 rounded border border-slate-700 text-[11px] text-slate-300 hover:border-slate-500" title="Settings">⚙</button>
           </div>

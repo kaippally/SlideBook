@@ -1,0 +1,277 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Teaser motion</title>
+<style>
+  :root { --bg:#07090d; --line:#1d2633; --text:#d7dee8; --dim:#7d8a9c; --accent:#f5b301; --in:#10b981; --out:#f43f5e; }
+  * { box-sizing:border-box; }
+  body { margin:0; height:100vh; overflow:hidden; color:var(--text); font:13px/1.35 "Segoe UI", system-ui, sans-serif;
+         background:radial-gradient(1200px 700px at 30% 20%, #111a26 0%, var(--bg) 60%); display:flex; flex-direction:column; }
+  .strip { display:flex; gap:6px; overflow-x:auto; padding:12px 16px 8px; border-bottom:1px solid var(--line); flex:0 0 auto; }
+  .strip .a { flex:0 0 auto; width:48px; aspect-ratio:9/16; border-radius:6px; border:2px solid transparent; background-size:cover;
+              background-position:center; cursor:grab; position:relative; opacity:.7; transition:opacity .15s, transform .15s; }
+  .strip .a.sel { border-color:var(--accent); opacity:1; }
+  .strip .a.over { transform:translateX(6px); border-left-color:var(--accent); }
+  .strip .a.own::after { content:''; position:absolute; right:3px; top:3px; width:7px; height:7px; border-radius:50%; background:#e879f9; }
+  .strip .a i { position:absolute; left:3px; bottom:2px; font-style:normal; font-size:9px; color:#fff; text-shadow:0 1px 2px #000; }
+  main { flex:1; min-height:0; display:flex; align-items:center; justify-content:center; gap:22px; padding:14px; }
+  #stage { position:relative; height:100%; max-height:calc(100vh - 120px); aspect-ratio:9/16; border-radius:14px; overflow:hidden;
+           background:#000; box-shadow:0 30px 80px rgba(0,0,0,.6), 0 0 0 1px #1f2a38; cursor:move; touch-action:none; user-select:none; }
+  #bg { position:absolute; inset:-40px; background-size:cover; background-position:center; filter:blur(18px) brightness(.35); }
+  .world { position:absolute; inset:0; perspective:var(--persp, 1400px); perspective-origin:50% 50%; transform-style:preserve-3d; pointer-events:none; }
+  .mirror { position:absolute; inset:0; overflow:hidden; pointer-events:none; }
+  .card { position:absolute; left:0; top:0; width:100%; height:100%; background-size:cover; background-position:center;
+          transform-origin:50% 50%; backface-visibility:visible; box-shadow:0 20px 50px rgba(0,0,0,.55); will-change:transform, opacity; }
+  .card.refl { box-shadow:none; }
+  .ghost { position:absolute; left:0; top:0; width:100%; height:100%; transform-origin:50% 50%; border:3px dashed; pointer-events:none; }
+  .ghost.in { border-color:var(--in); } .ghost.out { border-color:var(--out); }
+  .sel { outline:3px solid var(--accent); }
+  .h { position:absolute; width:18px; height:18px; background:var(--accent); margin:-9px 0 0 -9px; }
+  .knob { position:absolute; left:50%; top:-60px; width:22px; height:22px; margin-left:-11px; border-radius:50%; background:var(--accent); }
+  .stem { position:absolute; left:50%; top:-40px; width:2px; height:40px; margin-left:-1px; background:var(--accent); }
+  .endcard { position:absolute; inset:0; width:100%; height:100%; object-fit:cover; background-size:cover; background-position:center; opacity:0; z-index:15; pointer-events:none; transition:opacity .4s; }
+  .surf { position:absolute; left:0; right:0; height:0; border-top:2px dashed #ef4444; z-index:20; cursor:ns-resize; }
+  .surf::before { content:''; position:absolute; left:0; right:0; top:-10px; height:20px; }
+  .surf span { position:absolute; right:8px; top:-20px; font-size:10px; letter-spacing:.1em; text-transform:uppercase; color:#fca5a5; background:#1a0909; padding:1px 6px; border-radius:4px; }
+  .ctl { display:flex; flex-direction:column; gap:14px; width:230px; }
+  .big { font:700 22px/1 "Segoe UI", system-ui; letter-spacing:.08em; padding:16px 0; border-radius:12px; cursor:pointer; background:#0d131b; }
+  .big.in { color:#bff5df; border:2px solid var(--in); }
+  .big.in.on { background:var(--in); color:#04120c; }
+  .big.out.on { background:var(--out); color:#1a0509; }
+  .big.out { color:#ffd0d8; border:2px solid var(--out); }
+  .big.pv { color:#ffe6a3; border:2px solid var(--accent); font-size:16px; }
+  .big:active { transform:scale(.98); }
+  .k { display:flex; flex-direction:column; gap:4px; color:var(--dim); font-size:11px; letter-spacing:.1em; text-transform:uppercase; }
+  .k input[type=range] { accent-color:var(--accent); width:100%; }
+  .k b { color:var(--text); font-weight:600; letter-spacing:0; text-transform:none; font-variant-numeric:tabular-nums; }
+  label.c { color:var(--dim); display:flex; gap:6px; align-items:center; }
+  .hint { color:var(--dim); font-size:11px; line-height:1.55; }
+  .hint b { color:var(--text); }
+  .note { position:fixed; right:18px; bottom:18px; background:#0f1a12; border:1px solid var(--in); color:#bff5df; padding:8px 12px; border-radius:8px; opacity:0; transition:opacity .2s; }
+</style>
+</head>
+<body>
+<div class="strip" id="strip"></div>
+<main>
+  <div id="stage"><div id="bg"></div><div class="mirror" id="mirror"><div class="world" id="mworld"></div></div><div class="world" id="world"></div><div class="endcard" id="endthumb"></div><video class="endcard" id="outro" playsinline preload="auto"></video><div class="surf" id="surf" data-surf="1"><span data-surf="1">surface</span></div></div>
+  <div class="ctl">
+    <button class="big in" id="in">IN</button>
+    <button class="big out" id="out">OUT</button>
+    <button class="big pv" id="pv">▶ Preview</button>
+    <div class="k">Speed <b id="spv"></b><input type="range" id="speed" min="0.25" max="3" step="0.05"></div>
+    <div class="k">Perspective <b id="ppv"></b><input type="range" id="persp" min="400" max="4000" step="50"></div>
+    <label class="c"><input type="checkbox" id="one"> this asset only</label>
+    <label class="c"><input type="checkbox" id="refl"> surface reflection</label>
+    <label class="c"><input type="checkbox" id="rand"> random start position for every asset</label>
+    <div class="hint"><b>Drag</b> to move · <b>corner</b> to size · <b>knob</b> to turn (Shift = 15° steps)<br>
+      <b>Ctrl + drag</b> to tumble in 3D (sideways = turn around, up/down = tip over)<br>
+      <b>Shift + wheel</b> to push it nearer or further<br>
+      <b>IN</b> shows and edits where it starts, <b>OUT</b> where it ends — every change is saved. Drag the strip to reorder.</div>
+  </div>
+</main>
+<div class="note" id="note"></div>
+<script>
+const pid = new URLSearchParams(location.search).get('pid') || '1796348474617';
+const surf = document.getElementById('surf'), stage = document.getElementById('stage'), world = document.getElementById('world'), mworld = document.getElementById('mworld'), mirror = document.getElementById('mirror');
+const P0 = { x: 0, y: 0, a: 0, s: 60, rx: 0, ry: 0, z: 0 };
+const DEF = { speed: 1, gap: 0.95, life: 1.9, accel: 2.2, persp: 1400, order: null, random: false, seed: 1,
+  all: { start: { ...P0, x: -10, y: 8, a: -30, s: 30 }, end: { ...P0, s: 120 } }, per: {},
+  reflect: { on: false, surface: 78, opacity: 50, feather: 67, distance: 0, blur: 2 } };
+let M = structuredClone(DEF), assets = [], order = [], sel = 0, pose = { ...P0 }, preview = null;
+const full = p => ({ ...P0, ...p });
+const mot = i => { const m = M.per[i] || M.all; return { start: full(m.start), end: full(M.all.end) }; };
+const save = async () => { M.order = order; await fetch(`/api/motion/${pid}`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(M) }); };
+function note(t) { const n = document.getElementById('note'); n.textContent = t; n.style.opacity = 1; setTimeout(() => n.style.opacity = 0, 1800); }
+
+// One transform string for a pose — the same order the render will use: place, push in depth, tumble, turn, size.
+// Depth is in 960-tall frame units, so the page and the 1920 render agree whatever the window size.
+const tf = p => `translate(${p.x}%, ${p.y}%) translateZ(${p.z * stage.clientHeight / 960}px) rotateX(${p.rx}deg) rotateY(${p.ry}deg) rotate(${p.a}deg) scale(${p.s / 100})`;
+
+// ── the strip ───────────────────────────────────────────────────────────────
+let dragFrom = null;
+function strip() {
+  const s = document.getElementById('strip'); s.innerHTML = '';
+  order.forEach((i, k) => {
+    const d = document.createElement('div'); d.className = 'a' + (i === sel ? ' sel' : '') + (M.per[i] ? ' own' : '');
+    d.style.backgroundImage = `url("${assets[i].url}")`; d.draggable = true;
+    d.innerHTML = `<i>${k + 1}${assets[i].kind === 'clip' ? ' ▶' : ''}</i>`;
+    d.onclick = () => { sel = i; strip(); pick(edit); };
+    d.ondragstart = () => { dragFrom = k; };
+    d.ondragover = e => { e.preventDefault(); d.classList.add('over'); };
+    d.ondragleave = () => d.classList.remove('over');
+    d.ondrop = e => { e.preventDefault(); const [x] = order.splice(dragFrom, 1); order.splice(k, 0, x); strip(); save(); note('Order saved'); };
+    s.appendChild(d);
+  });
+}
+
+// ── IN / OUT / Preview ──────────────────────────────────────────────────────
+// IN and OUT pick which end the canvas shows and edits (Nishad, 2026-12-05): the object on the canvas IS that state,
+// and every change to it is saved at once. OUT is one place for every asset; IN can be an asset's own.
+let edit = 'start';
+function pick(which) {
+  edit = which; pose = { ...mot(sel)[which] };
+  document.getElementById('in').classList.toggle('on', which === 'start');
+  document.getElementById('out').classList.toggle('on', which === 'end');
+}
+function commit() {
+  if (edit === 'end') { M.all.end = { ...pose }; for (const k in M.per) M.per[k].end = { ...pose }; }
+  else if (document.getElementById('one').checked) { M.per[sel] = M.per[sel] || structuredClone(M.all); M.per[sel].start = { ...pose }; }
+  else M.all.start = { ...pose };
+  strip(); save();
+}
+let wheelT = 0;
+document.getElementById('in').onclick = () => pick('start');
+document.getElementById('out').onclick = () => pick('end');
+const pv = document.getElementById('pv');
+// The ending (Nishad, 2026-12-05): when the last asset is gone, the vertical thumbnail with the closing voice; half a
+// second later the outro fades in, ducked under the voice.
+const voice = new Audio(), outro = document.getElementById('outro'), endthumb = document.getElementById('endthumb');
+function endReset() { voice.pause(); voice.currentTime = 0; outro.pause(); outro.currentTime = 0; outro.style.opacity = 0; endthumb.style.opacity = 0; }
+const setPreview = on => { preview = on ? { t0: performance.now(), phase: 0 } : null; pv.textContent = on ? '■ Stop' : '▶ Preview'; if (!on) endReset(); };
+pv.onclick = () => setPreview(!preview);
+// Random start: every asset leaves from its own place around the IN pose (a fixed shuffle per seed, so the render
+// gets the same places); ticking it again deals a new shuffle.
+document.getElementById('rand').onchange = e => { M.random = e.target.checked; if (M.random) M.seed = Math.floor(Math.random() * 1e9); save(); };
+function rnd(i, k) { let h = (M.seed ^ (i * 374761393) ^ (k * 668265263)) >>> 0; h = Math.imul(h ^ (h >>> 13), 1274126177) >>> 0; return ((h ^ (h >>> 16)) >>> 0) / 4294967296 * 2 - 1; }
+const sp = document.getElementById('speed'), spv = document.getElementById('spv');
+sp.oninput = () => { M.speed = +sp.value; spv.textContent = M.speed.toFixed(2) + '×'; save(); };
+const pp = document.getElementById('persp'), ppv = document.getElementById('ppv');
+pp.oninput = () => { M.persp = +pp.value; ppv.textContent = M.persp + ' px'; applyPersp(); save(); };
+function applyPersp() { const px = M.persp * stage.clientHeight / 960; world.style.setProperty('--persp', px + 'px'); mworld.style.setProperty('--persp', px + 'px'); }
+document.getElementById('refl').onchange = e => { M.reflect.on = e.target.checked; save(); };
+
+// ── drawing ─────────────────────────────────────────────────────────────────
+// Cards are kept and reused by asset; the reflection is the Slides look — the same card mirrored across the surface
+// line, feathered from the surface down over Feather %, dimmed to Opacity %, softened by Blur.
+const cards = {}, refls = {}, outs = {}, routs = {};
+function el(map, host, i, cls) {
+  if (!map[i]) { const d = document.createElement('div'); d.className = cls; d.style.backgroundImage = `url("${assets[i].url}")`; host.appendChild(d); map[i] = d; }
+  return map[i];
+}
+let editBits = null;
+function editLayer() {
+  if (editBits) return editBits;
+  const gi = document.createElement('div'); gi.className = 'ghost in';
+  const go = document.createElement('div'); go.className = 'ghost out';
+  const box = document.createElement('div'); box.className = 'ghost'; box.style.border = '3px solid var(--accent)';
+  for (const [l, t] of [[0, 0], [100, 0], [100, 100], [0, 100]]) { const h = document.createElement('div'); h.className = 'h'; h.style.left = l + '%'; h.style.top = t + '%'; h.dataset.corner = 1; box.appendChild(h); }
+  const stem = document.createElement('div'); stem.className = 'stem'; const knob = document.createElement('div'); knob.className = 'knob'; knob.dataset.knob = 1;
+  box.appendChild(stem); box.appendChild(knob);
+  world.append(gi, go, box);
+  return editBits = { gi, go, box };
+}
+const lerp = (p, q, e) => p + (q - p) * e;
+function startOf(i) { const s = mot(i).start; return M.random ? { ...s, x: s.x + rnd(i, 1) * 35, y: s.y + rnd(i, 2) * 28, a: s.a + rnd(i, 3) * 20 } : s; }
+function at(i, u) { const m = mot(i), st = startOf(i), e = Math.pow(u, M.accel), o = {}; for (const k in P0) o[k] = lerp(st[k], m.end[k], e); return o; }
+function show(map, i, p, alpha, z) { const c = map[i]; c.style.display = 'block'; c.style.transform = tf(p); c.style.opacity = alpha; c.style.zIndex = z; }
+function frame(now) {
+  const R = M.reflect, live = [];
+  mirror.style.display = R.on ? 'block' : 'none';
+  if (R.on) {
+    const Y = R.surface / 100 * stage.clientHeight;
+    mirror.style.clipPath = `inset(${Y}px 0 0 0)`;
+    mworld.style.transform = `translateY(${2 * Y + R.distance}px) scaleY(-1)`;
+    mworld.style.transformOrigin = '0 0';
+    mworld.style.filter = R.blur ? `blur(${R.blur * stage.clientHeight / 960}px)` : '';
+    // The mask lives in the mirrored layer's own space, where the surface is at Y and what it reflects lies ABOVE Y:
+    // brightest at the surface, gone Feather % of the frame further from it.
+    const a = R.opacity / 100, fpx = Math.max(1, R.feather) / 100 * stage.clientHeight;
+    const m = `linear-gradient(to bottom, transparent ${Y - fpx}px, rgba(0,0,0,${a}) ${Y}px)`;
+    mworld.style.webkitMaskImage = m; mworld.style.maskImage = m;
+  }
+  if (preview) {
+    const t = (now - preview.t0) / 1000 * M.speed;
+    order.forEach((i, k) => { const u = (t - k * M.gap) / M.life; if (u >= 0 && u < 1) live.push([i, u, k]); });
+    const tm = ((order.length - 1) * M.gap + M.life) / M.speed, real = (now - preview.t0) / 1000;
+    // Ends on the full thumbnail; the voice 500 ms after it is in; the outro 500 ms before the voice ends, ducked.
+    if (real >= tm - 0.4 && preview.phase === 0) { preview.phase = 1; endthumb.style.opacity = 1; }
+    if (real >= tm + 0.5 && !preview.voiced) { preview.voiced = true; voice.currentTime = 0; voice.play().catch(() => {}); }
+    // The voice leads the outro by half a second; the outro is ducked while the voice speaks.
+    if (real >= tm + 0.5 + (voice.duration || 4.2) - 0.5 && preview.phase === 1) { preview.phase = 2; outro.currentTime = 0; outro.volume = 0.3; outro.style.opacity = 1; outro.play().catch(() => {}); }
+    if (preview.phase === 2) outro.volume = voice.ended || voice.paused ? 1 : 0.3;
+    if (preview.phase === 2 && outro.ended) setPreview(false);
+  }
+  const on = new Set();
+  if (preview) {
+    for (const [i, u, k] of live) {
+      const p = at(i, u), al = Math.min(1, u * M.life / M.speed / 0.15, (1 - u) / 0.06);   // IN fades in over 150 ms
+      el(cards, world, i, 'card'); show(cards, i, p, al, k); on.add(i);
+      if (R.on) { el(refls, mworld, i, 'card refl'); show(refls, i, p, al, k); }
+    }
+  } else {
+    // Two objects on the stage while editing: the asset at IN and at OUT. The selected state is solid and carries the
+    // handles; the other is see-through.
+    const inP = edit === 'start' ? pose : startOf(sel), outP = edit === 'end' ? pose : mot(sel).end;
+    const ain = edit === 'start' ? 1 : 0.45, aout = edit === 'end' ? 1 : 0.45;
+    el(cards, world, sel, 'card'); show(cards, sel, inP, ain, edit === 'start' ? 3 : 2); on.add(sel);
+    el(outs, world, sel, 'card'); show(outs, sel, outP, aout, edit === 'end' ? 3 : 2);
+    if (R.on) { el(refls, mworld, sel, 'card refl'); show(refls, sel, inP, ain, 2); el(routs, mworld, sel, 'card refl'); show(routs, sel, outP, aout, 2); }
+  }
+  for (const i in outs) if (preview || +i !== sel) outs[i].style.display = 'none';
+  for (const i in routs) if (preview || +i !== sel || !R.on) routs[i].style.display = 'none';
+  surf.style.display = R.on && !preview ? 'block' : 'none';
+  surf.style.top = (R.surface / 100 * stage.clientHeight) + 'px';
+  for (const i in cards) if (!on.has(+i)) cards[i].style.display = 'none';
+  for (const i in refls) if (!on.has(+i) || !R.on) refls[i].style.display = 'none';
+  const e = editLayer(), vis = preview ? 'none' : 'block';
+  e.gi.style.display = e.go.style.display = e.box.style.display = vis;
+  e.gi.style.display = e.go.style.display = 'none';
+  if (!preview) { e.box.style.transform = tf(pose); e.box.style.zIndex = 5; e.box.style.borderColor = edit === 'start' ? 'var(--in)' : 'var(--out)'; }
+  requestAnimationFrame(frame);
+}
+
+// ── the stage: move · size · turn · Ctrl tumble · Shift+wheel depth ──────────
+let drag = null;
+const centre = () => { const r = stage.getBoundingClientRect(); return [r.left + r.width * (0.5 + pose.x / 100), r.top + r.height * (0.5 + pose.y / 100)]; };
+stage.onpointerdown = e => {
+  if (preview || e.button !== 0) return;
+  const t = e.target, [cx, cy] = centre();
+  if (t.dataset.surf) drag = { kind: 'surface' };
+  else if (e.ctrlKey) drag = { kind: 'tumble', x0: e.clientX, y0: e.clientY, rx: pose.rx, ry: pose.ry };
+  else if (t.dataset.knob) drag = { kind: 'turn' };
+  else if (t.dataset.corner) drag = { kind: 'size', d0: Math.hypot(e.clientX - cx, e.clientY - cy), s0: pose.s };
+  else drag = { kind: 'move', x0: e.clientX, y0: e.clientY, p0: { ...pose } };
+  stage.setPointerCapture(e.pointerId);
+};
+stage.onpointermove = e => {
+  if (!drag) return;
+  const r = stage.getBoundingClientRect(), [cx, cy] = centre();
+  if (drag.kind === 'surface') { M.reflect.surface = Math.max(5, Math.min(100, (e.clientY - r.top) / r.height * 100)); return; }
+  if (drag.kind === 'move') { pose.x = drag.p0.x + (e.clientX - drag.x0) / r.width * 100; pose.y = drag.p0.y + (e.clientY - drag.y0) / r.height * 100; }
+  else if (drag.kind === 'size') pose.s = Math.max(5, drag.s0 * Math.hypot(e.clientX - cx, e.clientY - cy) / drag.d0);
+  else if (drag.kind === 'turn') { let a = Math.atan2(e.clientY - cy, e.clientX - cx) * 180 / Math.PI + 90; if (e.shiftKey) a = Math.round(a / 15) * 15; pose.a = ((a + 540) % 360) - 180; }
+  else {   // the Slides tumble: 0.5° per screen pixel, sideways → rotateY, up/down → rotateX, ±180
+    const cl = v => Math.round(Math.max(-180, Math.min(180, v)));
+    pose.ry = cl(drag.ry + (e.clientX - drag.x0) * 0.5); pose.rx = cl(drag.rx - (e.clientY - drag.y0) * 0.5);
+  }
+};
+stage.onpointerup = () => { if (drag) { if (drag.kind === 'surface') save(); else commit(); } drag = null; };
+stage.addEventListener('wheel', e => {
+  if (!e.shiftKey || preview) return;
+  e.preventDefault();
+  const step = e.deltaMode === 1 ? e.deltaY * 16 : (e.deltaY || e.deltaX);
+  pose.z = Math.round(Math.max(-4000, Math.min(1200, pose.z - step * 0.5)));
+  clearTimeout(wheelT); wheelT = setTimeout(commit, 300);
+}, { passive: false });
+window.addEventListener('resize', applyPersp);
+
+(async () => {
+  const r = await (await fetch(`/api/motion/${pid}`)).json();
+  assets = r.assets || [];
+  if (r.motion && r.motion.all) M = Object.assign(structuredClone(DEF), r.motion, { reflect: { ...DEF.reflect, ...(r.motion.reflect || {}) } });
+  M.gap = M.life / 2;   // the next asset leaves when the one before is halfway (Nishad, 2026-12-05)
+  order = Array.isArray(M.order) && M.order.length === assets.length ? M.order : assets.map((_, i) => i);
+  if (r.bg) document.getElementById('bg').style.backgroundImage = `url("${r.bg}")`;
+  if (r.thumb) endthumb.style.backgroundImage = `url("${r.thumb}")`;
+  if (r.voice) voice.src = r.voice;
+  if (r.outro) outro.src = r.outro;
+  sel = order[0] || 0; pick('start');
+  sp.value = M.speed; spv.textContent = M.speed.toFixed(2) + '×'; pp.value = M.persp; ppv.textContent = M.persp + ' px';
+  document.getElementById('refl').checked = M.reflect.on; document.getElementById('rand').checked = !!M.random;
+  applyPersp(); strip(); requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>

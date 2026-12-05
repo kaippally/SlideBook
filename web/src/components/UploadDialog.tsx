@@ -6,10 +6,8 @@ import { UNSAVED, useUnsaved } from '../lib/unsaved';
 import { DescriptionPicker } from './DescriptionPicker';
 import { ThumbStudio } from './ThumbStudio';
 import { CardLook, type CardSample } from './CardLook';
-import { VoicePick } from './VoicePick';
-import { VoiceSettings } from './VoiceSettings';
 import { pickImage } from '../lib/pickImage';
-import { Missing, ThumbSet } from './ThumbSet';
+import { Missing } from './ThumbSet';
 import { igError, instagramConnected, useInstagram, usePublish } from './PublishPanel';
 import { YoutubeSignIn, needsFacebookSignIn, needsSignIn } from './YoutubeSignIn';
 import { TakeRecorder } from './TakeRecorder';
@@ -28,7 +26,7 @@ import { CostBox, Est } from './AiCost';
 
 export interface Pkg { titles: string[]; title: string; description: string; hashtags: string[]; standard: string[]; lang: string; folder: string; file: string; video: string }
 interface Thumb { url: string; title: string; layered?: boolean; text?: string }
-interface Wiz { renders?: Array<{ at: number; length: number; usd: number | null; videoUsd?: number; estimated?: boolean }>; blur?: boolean; blurDefault?: boolean; blurChanged?: boolean; package: Pkg; thumbs: Record<'9:16' | '16:9', Thumb>; video?: string; renderedAt?: number; reviewed?: boolean; sends?: { youtube: string; instagram: string }; rendered: boolean; needsRender: boolean; plugChanged?: boolean; score?: { on: boolean; available: boolean; rows: [string, string, number][]; stale: boolean }; project?: number; sid?: number; lookChanged?: boolean; mapChanged?: boolean; unreviewed?: number; reviewing?: boolean; sendsAt?: { youtube: number; instagram: number }; state: string; busy: boolean; error: string }
+interface Wiz { renders?: Array<{ at: number; length: number; usd: number | null; videoUsd?: number; estimated?: boolean }>; blur?: boolean; blurDefault?: boolean; blurChanged?: boolean; clipSubs?: boolean; clipSubsChanged?: boolean; package: Pkg; thumbs: Record<'9:16' | '16:9', Thumb>; video?: string; renderedAt?: number; reviewed?: boolean; sends?: { youtube: string; instagram: string }; rendered: boolean; needsRender: boolean; plugChanged?: boolean; score?: { on: boolean; available: boolean; rows: [string, string, number][]; stale: boolean }; project?: number; sid?: number; lookChanged?: boolean; mapChanged?: boolean; unreviewed?: number; reviewing?: boolean; sendsAt?: { youtube: number; instagram: number }; state: string; busy: boolean; error: string }
 
 const field = 'w-full bg-[#0d1117] border border-slate-700 rounded px-2 py-1.5 text-[12px] text-slate-100';
 const btn = 'px-2.5 py-1 rounded border text-[11px] disabled:opacity-40';
@@ -50,6 +48,7 @@ async function confirmRebuild(w: Wiz, base: string) {
   const again = new Set<number>();
   if (w.lookChanged) lines.push('• Every part — the look (text sizes, highlight, badge or ding) changed.');
   if (w.blurChanged) lines.push('• Every clip — the pixelation was switched.');
+  if (w.clipSubsChanged) lines.push('• Every clip — the subtitles were switched.');
   (pf?.points ?? []).forEach((p, i) => {
     const what = [p.voice && 'new voice', p.translate && 'translated', p.lengthen && 'shortened to fit', p.pictures && 'scene planned again'].filter(Boolean);
     if (what.length) { again.add(i); lines.push(`• Point ${i + 1}${p.heading ? ` “${p.heading.slice(0, 40)}”` : ''} — ${what.join(', ')}; its card is made again.`); }
@@ -86,7 +85,6 @@ export function UploadDialog({ videoId, planId, onClose, inline, step: stepProp,
   const [busy, setBusy] = useState<'' | 'titles' | 'thumbs' | 'desc' | 'render' | 'save'>('');
   const [dirty, setDirty] = useState(false);
   const [studioKey, setStudioKey] = useState(0);
-  const [voiceOpen, setVoiceOpen] = useState(false);
   // Gemini or your own pictures; it opens on 'own' when the short's thumbnails are already your own uploads.
   const [thumbMode, setThumbMode] = useState<'gemini' | 'own' | null>(null);
   useEffect(() => {
@@ -251,12 +249,10 @@ export function UploadDialog({ videoId, planId, onClose, inline, step: stepProp,
 
   const extras = <>
         {/* Settings' "Voice — who reads the shorts", the same component, from inside the wizard (BUG-2090). */}
-        <button onClick={() => setVoiceOpen(true)} className="px-3 py-1 rounded text-xs border border-slate-600 text-slate-200 hover:border-slate-400">🎙 Voice settings</button>
         {wiz?.busy && <button onClick={() => void abort()} title="Stop the render now; Render the video makes it again"
           className="px-3 py-1 rounded text-xs font-semibold border border-rose-500 bg-rose-700 text-white hover:bg-rose-600">■ Abort render · {wiz.state}</button>}
       </>;
   const content = <>
-      {voiceOpen && <Dialog title="Voice — who reads the shorts" onClose={() => setVoiceOpen(false)} width="w-[640px]"><VoiceSettings onSaved={() => void load()} /></Dialog>}
       {!wiz ? <p className="text-slate-500">Loading…</p> : (
         <div className="flex flex-col gap-3 text-[12px] min-h-0">
           {!inline && <ol className="flex gap-1 text-[10px] uppercase tracking-wider">
@@ -394,41 +390,46 @@ export function UploadDialog({ videoId, planId, onClose, inline, step: stepProp,
           )}
 
           {step === 5 && (
-            <section className="flex flex-col gap-2 max-w-[760px]">
+            <section className="flex flex-col gap-3">
               {!isReviewed && <span className="text-amber-300">Watch the video in the Render step and press &quot;I watched it&quot; first.</span>}
-              {/* The set as it goes up (BUG-2061): the landscape (YouTube) over the vertical (the Reel's cover). */}
-              <div className="w-[220px]">
-                <ThumbSet
-                          wide={<figure className="flex flex-col gap-1">{wiz.sends?.youtube ? <img src={`${wiz.sends.youtube}?v=${wiz.sendsAt?.youtube ?? 0}`} alt="" className="w-full aspect-video object-cover rounded border border-slate-700" />
-                            : <Missing aspect="16:9" text="No thumbnail — YouTube picks a frame" />}<figcaption className="text-[10px] text-slate-400">YouTube thumbnail</figcaption></figure>}
-                          tall={<figure className="flex flex-col gap-1">{wiz.sends?.instagram ? <img src={`${wiz.sends.instagram}?v=${wiz.sendsAt?.instagram ?? 0}`} alt="" className="w-full aspect-[9/16] object-cover rounded border border-slate-700" />
-                            : <Missing aspect="9:16" text="No vertical thumbnail — Instagram picks a frame" />}<figcaption className="text-[10px] text-slate-400">Instagram cover</figcaption></figure>} />
-              </div>
-              <span className="mt-1 text-[10px] font-bold uppercase tracking-wider text-slate-400">Channels — the full video to YouTube, the teaser to Instagram and to YouTube Shorts</span>
-              <label className="flex items-center gap-2"><input type="checkbox" checked={toYt} onChange={e => setToYt(e.target.checked)} disabled={yt.done && !yt.pub.stale} />
-                <span>YouTube — the full video, <b>Private</b> (always; you make it public on YouTube yourself) — with the landscape thumbnail</span></label>
-              <label className="flex items-center gap-2"><input type="checkbox" checked={toIg} onChange={e => setToIg(e.target.checked)} disabled={ig.done} />
-                <span>Instagram Reels — <b>the teaser</b>, pointing to the full video — <b className="text-pink-300">Public the moment it is processed</b> — vertical cover
-                  {!teaser?.reviewed && <span className="text-amber-300"> · cut and watch the teaser below first</span>}</span></label>
-              {wiz.rendered && !wiz.needsRender && <TeaserBox base={base} youtubeDone={yt.done} onState={setTeaser} />}
-              <div className="mt-1 flex flex-col gap-1 rounded border border-slate-800 p-2">
-                <span className={`text-[11px] ${yt.done ? 'text-emerald-300' : 'text-slate-300'}`}>▶ {ytLabel}{yt.pub.url && <> · <a href={yt.pub.url} target="_blank" rel="noreferrer" className="underline">{yt.pub.url}</a></>}
-                  {(!yt.done || yt.pub.stale) && canSend && <button disabled={sending} onClick={() => void sendOnly('yt')} className="ml-2 px-2 py-0.5 rounded text-[10px] font-bold border border-red-500 text-red-100 hover:bg-red-500/15">{yt.done ? 'Update YouTube' : 'Upload to YouTube'}</button>}
-                  {/* YouTube cannot swap a video's file: a new render goes up by deleting the old video first (BUG-2081). */}
-                  {yt.done && <button disabled={sending || yt.busy || !canSend} onClick={() => void redoYt()}
-                    title={canSend ? 'Delete this video on YouTube and upload the current render in its place (Private)' : 'Render the new version and watch it first'}
-                    className="ml-2 px-2 py-0.5 rounded text-[10px] font-bold border border-rose-500 text-rose-100 hover:bg-rose-500/15 disabled:opacity-40">Delete on YouTube &amp; upload again</button>}</span>
-                {yt.error && !(yt.done && !yt.pub.stale) && (needsSignIn(yt.error) ? <YoutubeSignIn error={yt.error} retry={async () => { try { await api('/api/youtube/videos'); return true; } catch { return false; } }} auto onSignedIn={() => void (yt.done ? yt.update() : yt.start())} />
-                  : <span className="text-[11px] text-rose-300">{yt.error}</span>)}
-                {yt.pub.state === 'failed' && !yt.done && <span className="text-[11px] text-rose-300">{yt.pub.error}</span>}
-                <span className={`text-[11px] ${ig.done ? 'text-pink-200' : 'text-slate-300'}`}>📸 {igLabel}{ig.ig.permalink && <> · <a href={ig.ig.permalink} target="_blank" rel="noreferrer" className="underline">{ig.ig.permalink}</a></>}
-                  {/* The channel that still needs it gets its own button here too (BUG-2073), not only the one at the top. */}
-                  {!ig.done && canSend && <button disabled={sending || ig.busy} onClick={() => void sendOnly('ig')} className="ml-2 px-2 py-0.5 rounded text-[10px] font-bold border border-pink-500 text-pink-100 hover:bg-pink-500/15 disabled:opacity-50 disabled:cursor-wait">{ig.busy ? '⏳ Instagram is processing…' : 'Post to Instagram'}</button>}</span>
-                {ig.ig.note && !ig.done && <span className="text-[11px] text-amber-300">{ig.ig.note}</span>}
-                {!ig.done && igError(ig.ig, ig.error) && (needsFacebookSignIn(igError(ig.ig, ig.error))
-                  ? <YoutubeSignIn provider="facebook" error={igError(ig.ig, ig.error)} retry={instagramConnected} onSignedIn={() => void ig.postNow()} />
-                  : <span className="text-[11px] text-rose-300">{igError(ig.ig, ig.error)}</span>)}
-                {yt.done && ig.done && !yt.pub.stale && <span className="text-[11px] text-emerald-300">✓ Both channels are up and nothing changed — nothing to send.</span>}
+              {/* Two channels, two cards (Nishad, 2026-12-05): the full video to YouTube; the teaser to Instagram and YouTube Shorts. */}
+              <div className="grid grid-cols-[minmax(0,1fr)_minmax(0,1.15fr)] gap-3 items-start">
+                <div className="rounded-lg border border-slate-800 bg-slate-950/40 p-3 flex flex-col gap-2">
+                  <label className="flex items-center gap-2 text-[11px] font-bold uppercase tracking-wider text-slate-300">
+                    <input type="checkbox" checked={toYt} onChange={e => setToYt(e.target.checked)} disabled={yt.done && !yt.pub.stale} />
+                    Full video → YouTube <span className="ml-1 rounded bg-slate-800 px-1.5 py-0.5 text-[9px] text-slate-300">Private — you make it public</span></label>
+                  <div className="flex items-start gap-3">
+                    <div className="flex min-w-0 flex-col gap-1">
+                      <span className="text-[12px] font-semibold text-slate-100 line-clamp-2">{title || 'No title yet'}</span>
+                      <span className={`text-[11px] ${yt.done ? 'text-emerald-300' : 'text-slate-400'}`}>{ytLabel}</span>
+                      {yt.pub.url && <a href={yt.pub.url} target="_blank" rel="noreferrer" className="text-[11px] text-sky-300 underline">{yt.pub.url}</a>}
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    {(!yt.done || yt.pub.stale) && canSend && <button disabled={sending} onClick={() => void sendOnly('yt')} className={`${btn} border-red-500 text-red-100`}>{yt.done ? 'Update YouTube' : 'Upload to YouTube'}</button>}
+                    {/* YouTube cannot swap a video's file: a new render goes up by deleting the old video first (BUG-2081). */}
+                    {yt.done && <button disabled={sending || yt.busy || !canSend} onClick={() => void redoYt()}
+                      title={canSend ? 'Delete this video on YouTube and upload the current render in its place (Private)' : 'Render the new version and watch it first'}
+                      className={`${btn} border-rose-500 text-rose-100`}>Delete on YouTube &amp; upload again</button>}
+                  </div>
+                  {yt.error && !(yt.done && !yt.pub.stale) && (needsSignIn(yt.error) ? <YoutubeSignIn error={yt.error} retry={async () => { try { await api('/api/youtube/videos'); return true; } catch { return false; } }} auto onSignedIn={() => void (yt.done ? yt.update() : yt.start())} />
+                    : <span className="text-[11px] text-rose-300">{yt.error}</span>)}
+                  {yt.pub.state === 'failed' && !yt.done && <span className="text-[11px] text-rose-300">{yt.pub.error}</span>}
+                </div>
+                {wiz.rendered && !wiz.needsRender
+                  ? <TeaserCard base={base} planId={planId} youtubeDone={yt.done} onState={setTeaser}
+                      instagram={<>
+                        <label className="flex items-center gap-2 text-[11px]"><input type="checkbox" checked={toIg} onChange={e => setToIg(e.target.checked)} disabled={ig.done} />
+                          <span>Instagram Reel — <b className="text-pink-300">Public the moment it is processed</b></span></label>
+                        <span className={`text-[11px] ${ig.done ? 'text-pink-200' : 'text-slate-400'}`}>📸 {igLabel}{ig.ig.permalink && <> · <a href={ig.ig.permalink} target="_blank" rel="noreferrer" className="underline">{ig.ig.permalink}</a></>}</span>
+                        {!ig.done && canSend && <button disabled={sending || ig.busy || !teaser?.reviewed} onClick={() => void sendOnly('ig')} title={teaser?.reviewed ? 'Post the teaser as a Reel — public' : 'Watch the teaser first'}
+                          className={`${btn} self-start border-pink-500 text-pink-100`}>{ig.busy ? '⏳ Instagram is processing…' : 'Post to Instagram'}</button>}
+                        {ig.ig.note && !ig.done && <span className="text-[11px] text-amber-300">{ig.ig.note}</span>}
+                        {!ig.done && igError(ig.ig, ig.error) && (needsFacebookSignIn(igError(ig.ig, ig.error))
+                          ? <YoutubeSignIn provider="facebook" error={igError(ig.ig, ig.error)} retry={instagramConnected} onSignedIn={() => void ig.postNow()} />
+                          : <span className="text-[11px] text-rose-300">{igError(ig.ig, ig.error)}</span>)}
+                      </>} />
+                  : <div className="rounded-lg border border-slate-800 p-3 text-[11px] text-slate-500">The teaser is made from the render — render the video first.</div>}
               </div>
               <LessonsBox base={base} />
             </section>
@@ -444,7 +445,7 @@ export function UploadDialog({ videoId, planId, onClose, inline, step: stepProp,
   if (inline) return (
     <div className="flex flex-col h-full min-h-0 text-[12px]">
       <div className="flex items-center gap-2 px-3 py-1.5 border-b border-slate-800">
-        <span className="text-[11px] text-slate-400">{[wiz?.project && `P${wiz.project}`, wiz?.sid && `S${wiz.sid}`].filter(Boolean).join(' · ')} · step {step + 1} of {STEPS.length} — {STEPS[step]}</span>
+        <span className="text-[11px] text-slate-400">{[wiz?.project && `P${wiz.project}`, wiz?.sid && `S${wiz.sid}`].filter(Boolean).join(' · ')} · Tab {step + 5} · {STEPS[step]}</span>
         {extras}
         <button disabled={blocked || hideAccept} onClick={() => void next()}
           className="ml-auto px-3 py-1 rounded text-xs font-semibold border border-amber-500 bg-amber-600/30 text-amber-50 disabled:opacity-40">{nextLabel}</button>
@@ -466,11 +467,11 @@ export function UploadDialog({ videoId, planId, onClose, inline, step: stepProp,
 interface AudioPoint { itemId: string; reportHeading: string; reportText: string; heading: string; body: string; edited: boolean; state: 'report' | 'stale' | 'unknown' | 'current'; good?: boolean; tone: string; picPrompt: string; pics: Array<{ url: string; title: string; mention: string; at: number | null }>; voice: string; dur?: number; countries?: string[]; map?: boolean; scene?: SceneBrief | null; autoTone?: string; voiceReady?: boolean }
 // What the scene plan shows on a point (BUG-2117): one Gemini call over the whole script chose it.
 interface SceneBrief { scene: number; kind: SceneKind; suggested: string; value: number; intensity: number; look: string; reason: string; mention: string; edited: boolean; stale: boolean; url: string; clip: string; clipPreview?: string; title: string; error: string; beats?: Array<{ kind: string; mention: string; what: string; url: string; clip: string; clipPreview: string; title: string; page: string; error: string; i: number; paper?: { tag: string; title: string; text: string } | null }> }
-const BEAT_LABEL: Record<string, string> = { document: '📜 Law / document', news: '📰 News report', picture: '🖼 Picture', study: '📄 Study', chart: '📊 Chart' };
+const BEAT_LABEL: Record<string, string> = { document: '📜 Law / document', news: '📰 News report', picture: '🖼 Picture', study: '📄 Study', chart: '📊 Chart', timeline: '🕰 Timeline', datamap: '🗺 Data map' };
 // The kinds ＋ Add offers: the searched ones, and a law paper the operator types himself (no AI, BUG-2165).
 const ADD_KIND: Record<string, string> = { paper: '📜 Law paper (you type it)', ...BEAT_LABEL };
-type SceneKind = 'picture' | 'incident' | 'study' | 'chart' | 'text';
-const SCENE_KINDS: Array<[SceneKind, string]> = [['text', 'Text scroll'], ['picture', 'Picture'], ['incident', 'Incident + headline'], ['study', 'Study paper cut'], ['chart', 'Animated chart']];
+type SceneKind = 'picture' | 'incident' | 'study' | 'chart' | 'timeline' | 'text';
+const SCENE_KINDS: Array<[SceneKind, string]> = [['text', 'Text scroll'], ['picture', 'Picture'], ['incident', 'Incident + headline'], ['study', 'Study paper cut'], ['chart', 'Animated chart'], ['timeline', 'Timeline']];
 
 function AudioStep({ base, wiz, onWiz }: { base: string; wiz: Wiz; onWiz: (w: Wiz) => void }) {
   // One sound at a time (Nishad, 2026-12-04, BUG-2166): a voice or preview that starts pauses every other one playing. A
@@ -571,7 +572,6 @@ function AudioStep({ base, wiz, onWiz }: { base: string; wiz: Wiz; onWiz: (w: Wi
         </button>
         <button className={`${btn} border-slate-700 text-slate-300`} disabled={busy || wiz.busy} onClick={() => void remake(false)} title="New voices from the scripts as they are, with today's Settings, closing line and pronunciations; the video is rendered again">Remake with the scripts as they are</button>
       </div>
-      <VoicePick onChanged={() => void load()} />
       {/* The short's pixelation switch (BUG-1999), back on screen (Nishad, 2026-12-04). */}
       <label className="flex items-center gap-2 rounded border border-slate-800 p-2 text-[12px] text-slate-200"
         title="Faces, phone numbers, social handles, links, e-mail and address lines in the source clips are pixelated. Takes effect at the next render (the clips are made again).">
@@ -579,6 +579,13 @@ function AudioStep({ base, wiz, onWiz }: { base: string; wiz: Wiz; onWiz: (w: Wi
           onChange={e => void attempt(api<Wiz>(`${base}/blur`, { method: 'PUT', json: { on: e.target.checked } }), 'Pixelate').then(w => { if (w) onWiz(w); })} />
         Pixelate faces and personal details in the clips
         <span className="text-[11px] text-slate-500">{wiz.blurDefault ? '(on by default: the video is from Facebook or Instagram)' : '(off by default for this source)'}{wiz.blurChanged ? ' · changed since the last render — render again' : ''}</span>
+      </label>
+      <label className="flex items-center gap-2 rounded border border-slate-800 p-2 text-[12px] text-slate-200"
+        title="The spoken words written on the original video's clips. Off: the clips play with no subtitles; the narration's scrolling text stays. Takes effect at the next render (the clips are made again).">
+        <input type="checkbox" checked={wiz.clipSubs !== false} disabled={busy || wiz.busy}
+          onChange={e => void attempt(api<Wiz>(`${base}/clip-subs`, { method: 'PUT', json: { on: e.target.checked } }), 'Subtitles').then(w => { if (w) onWiz(w); })} />
+        Subtitles on the original video&apos;s clips
+        <span className="text-[11px] text-slate-500">(the narration&apos;s scrolling text stays either way){wiz.clipSubsChanged ? ' · changed since the last render — render again' : ''}</span>
       </label>
       <div className="rounded border border-slate-800 p-2 flex flex-col gap-1">
         <span className="text-[10px] uppercase tracking-wider text-slate-500">Taken from today&apos;s Settings on every remake{sets.some(x => x.changed) ? ' — changed since this short was made:' : ' — nothing changed since this short was made'}</span>
@@ -776,6 +783,7 @@ function AudioPointCard({ p, n, base, lang, tones, ticked, onTick, onSaved, onSa
               {busy === 'title' ? 'Voicing…' : '↻ New title take'}</button>
             <TakeRecorder base={base} itemId={p.itemId} n={n} dirty={dirty} save={save} />
             <PointPreview base={base} itemId={p.itemId} n={n} dirty={dirty} save={save} />
+            <PointPreview base={base} itemId={p.itemId} n={n} dirty={dirty} save={save} short />
             {/* A point marked Good becomes a worked example for future narrations in this language (lessons.py, 2026-12-04). */}
             <button className={`${btn} ${p.good ? 'border-amber-400 bg-amber-500/20 text-amber-100' : 'border-slate-700 text-slate-300'}`} disabled={!!busy || dirty}
               title={p.good ? 'Marked Good: its text is an example for future videos. Click to unmark.' : 'Mark this narration Good: future videos in this language are written to match it (save first)'}
@@ -898,11 +906,14 @@ function Preflight({ base, keep, onKeep, stamp }: { base: string; keep: boolean;
 export interface TeaserState {
   url: string; length: number; at: number; current: boolean; reviewed: boolean; fullOnYouTube: string;
   youtube: { state?: string; url?: string; error?: string; progress?: number };
+  build?: { pct?: number };
 }
 
-function TeaserBox({ base, youtubeDone, onState }: { base: string; youtubeDone: boolean; onState: (t: TeaserState | null) => void }) {
+function TeaserCard({ base, planId, youtubeDone, onState, instagram }: {
+  base: string; planId: number; youtubeDone: boolean; onState: (t: TeaserState | null) => void; instagram: ReactNode;
+}) {
   const [t, setT] = useState<TeaserState | null>(null);
-  const [busy, setBusy] = useState<'' | 'cut' | 'review' | 'yt'>('');
+  const [busy, setBusy] = useState<'' | 'build' | 'review' | 'yt'>('');
   const take = (x: TeaserState | null) => { setT(x); onState(x); };
   const load = () => api<TeaserState>(`${base}/teaser`).then(take).catch(() => {});
   useEffect(() => { void load(); }, [base, youtubeDone]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -911,34 +922,52 @@ function TeaserBox({ base, youtubeDone, onState }: { base: string; youtubeDone: 
     const id = window.setInterval(() => void load(), 5000);
     return () => window.clearInterval(id);
   }, [t?.youtube?.state]); // eslint-disable-line react-hooks/exhaustive-deps
-  const act = async (what: 'cut' | 'review' | 'yt') => {
-    setBusy(what);
-    const path = what === 'cut' ? `${base}/teaser` : what === 'review' ? `${base}/teaser/review` : `${base}/teaser/youtube`;
+  const [pct, setPct] = useState<number | null>(null);
+  // While it builds, the server's progress is read every second for the bar (Nishad, 2026-12-05).
+  useEffect(() => {
+    if (busy !== 'build') return;
+    const id = window.setInterval(() => void api<TeaserState>(`${base}/teaser`).then(x => setPct(x.build?.pct ?? null)).catch(() => {}), 1000);
+    return () => window.clearInterval(id);
+  }, [busy, base]);
+  const act = async (what: 'build' | 'review' | 'yt') => {
+    setBusy(what); if (what === 'build') setPct(0);
+    const path = what === 'build' ? `${base}/teaser/motion` : what === 'review' ? `${base}/teaser/review` : `${base}/teaser/youtube`;
     const r = await attempt(api<TeaserState>(path, { method: 'POST', json: what === 'review' ? { at: t?.at } : {} }),
-      what === 'cut' ? 'Cut the teaser' : what === 'review' ? 'Mark the teaser watched' : 'Upload the teaser Short');
+      what === 'build' ? 'Build the teaser' : what === 'review' ? 'Mark the teaser watched' : 'Upload the teaser Short');
     setBusy('');
     if (r) take(r);
   };
+  // The Animator (/cards/motion.html): set each asset's IN and the shared OUT; Build makes the teaser from them.
+  const animator = () => window.open(`/cards/motion.html?pid=${planId}`, `animator-${planId}`, 'width=1400,height=900');
   const ytState = t?.youtube?.state;
   return (
-    <div className="mt-1 rounded border border-slate-800 p-2 flex flex-col gap-1.5 text-[11px]">
-      <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400">The teaser — up to 3:00, to Instagram and YouTube Shorts</span>
+    <div className="rounded-lg border border-slate-800 bg-slate-950/40 p-3 flex flex-col gap-2">
+      <span className="text-[11px] font-bold uppercase tracking-wider text-slate-300">Teaser → Instagram Reel + YouTube Short{t?.length ? <span className="ml-2 font-normal normal-case text-slate-500 tabular-nums">{Math.round(t.length)} s</span> : null}</span>
       <div className="flex items-start gap-3">
-        {t?.url ? <video key={`${t.url}@${t.at}`} src={`${t.url}?v=${t.at}`} controls preload="metadata" className="h-[40vh] max-h-[460px] aspect-[9/16] bg-black rounded" />
-          : <Missing aspect="9:16" text="No teaser yet" />}
-        <div className="flex flex-col gap-1.5 max-w-[380px]">
-          <span className="text-slate-400">The opening of the full video, then five seconds of “Watch the full video on YouTube”. It is cut from the newest render, so cut it again after a new render.</span>
-          <button className={`${btn} self-start border-fuchsia-600 text-fuchsia-100`} disabled={!!busy} onClick={() => void act('cut')}>
-            {busy === 'cut' ? 'Cutting…' : t?.url ? (t.current ? 'Cut it again' : 'Cut it from the new render') : '✂ Cut the teaser'}</button>
-          {t?.url && t.current && (t.reviewed ? <span className="text-emerald-300">✓ Watched — Instagram can take it.</span>
-            : <button className={`${btn} self-start border-emerald-600 text-emerald-100`} disabled={!!busy} onClick={() => void act('review')}>✓ I watched the teaser — looks right</button>)}
-          {t?.url && t.current && (ytState === 'done' && t.youtube.url
-            ? <span className="text-emerald-300">▶ Teaser Short on YouTube (Private): <a className="underline" href={t.youtube.url} target="_blank" rel="noreferrer">{t.youtube.url}</a></span>
-            : ytState && ['uploading', 'verifying'].includes(ytState) ? <span className="text-sky-300 animate-pulse">⏳ Uploading the teaser Short…</span>
-            : <button className={`${btn} self-start border-red-500 text-red-100`} disabled={!!busy || !t.fullOnYouTube} onClick={() => void act('yt')}
-                title={t.fullOnYouTube ? 'Private, with the full video’s link at the top of its description and #Shorts' : 'Upload the full video to YouTube first: the Short links to it'}>
-                {busy === 'yt' ? 'Sending…' : 'Upload the teaser as a YouTube Short (Private)'}</button>)}
-          {ytState === 'failed' && <span className="text-rose-300">{t?.youtube.error}</span>}
+        {t?.url ? <video key={`${t.url}@${t.at}`} src={`${t.url}?v=${t.at}`} controls preload="metadata" className="h-[52vh] max-h-[560px] aspect-[9/16] bg-black rounded" />
+          : <Missing aspect="9:16" text="No teaser yet — set the motion in the Animator, then Build" />}
+        <div className="flex min-w-0 flex-col gap-2">
+          <div className="flex flex-wrap gap-2">
+            <button className={`${btn} border-sky-600 text-sky-100`} onClick={animator}>🎞 Animator</button>
+            <button className={`${btn} border-fuchsia-600 text-fuchsia-100`} disabled={!!busy} onClick={() => void act('build')}
+              title="Builds the teaser from the Animator's motion and the vertical thumbnail chosen in Tab 8 — no AI">{busy === 'build' ? 'Building…' : t?.url ? (t.current ? 'Build again' : 'Build from the new render') : 'Build the teaser'}</button>
+          </div>
+          {busy === 'build' && <div className="flex flex-col gap-1">
+            <div className="h-2 w-full overflow-hidden rounded bg-slate-800"><div className="h-full rounded bg-fuchsia-500 transition-all duration-500" style={{ width: `${pct ?? 0}%` }} /></div>
+            <span className="text-[10px] tabular-nums text-fuchsia-200">{pct ?? 0}% · {(pct ?? 0) < 20 ? 'loading the clips and pictures' : (pct ?? 0) < 90 ? 'drawing on the GPU' : 'mixing the sound'}</span>
+          </div>}
+          {t?.url && t.current && (t.reviewed ? <span className="text-[11px] text-emerald-300">✓ Watched</span>
+            : <button className={`${btn} self-start border-emerald-600 text-emerald-100`} disabled={!!busy} onClick={() => void act('review')}>✓ I watched the teaser</button>)}
+          <div className="mt-1 flex flex-col gap-1.5 border-t border-slate-800 pt-2">
+            {t?.url && t.current && (ytState === 'done' && t.youtube.url
+              ? <span className="text-[11px] text-emerald-300">▶ YouTube Short (Private): <a className="underline" href={t.youtube.url} target="_blank" rel="noreferrer">{t.youtube.url}</a></span>
+              : ytState && ['uploading', 'verifying'].includes(ytState) ? <span className="text-[11px] text-sky-300 animate-pulse">⏳ Uploading the Short…</span>
+              : <button className={`${btn} self-start border-red-500 text-red-100`} disabled={!!busy || !t.fullOnYouTube} onClick={() => void act('yt')}
+                  title={t.fullOnYouTube ? 'Private, with the full video’s link at the top of its description and #Shorts' : 'Upload the full video to YouTube first: the Short links to it'}>
+                  {busy === 'yt' ? 'Sending…' : 'Upload as a YouTube Short (Private)'}</button>)}
+            {ytState === 'failed' && <span className="text-[11px] text-rose-300">{t?.youtube.error}</span>}
+            {instagram}
+          </div>
         </div>
       </div>
     </div>
@@ -1003,7 +1032,7 @@ function SceneRow({ s, base, itemId, onSaved }: { s: SceneBrief; base: string; i
     setBusy(false);
     if (r) onSaved();
   };
-  const what = { picture: 'Search for', incident: 'Event', study: 'Study as cited', chart: 'Figures to chart', text: '' }[s.kind];
+  const what = { picture: 'Search for', incident: 'Event', study: 'Study as cited', chart: 'Figures to chart', timeline: 'Dates to line up', text: '' }[s.kind];
   return (
     <div className="flex flex-col gap-1 border-t border-slate-800 pt-1.5 text-[11px]">
       <div className="flex items-center gap-2 flex-wrap">

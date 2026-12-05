@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { VoiceSettings } from './VoiceSettings';
+import { VoicePick } from './VoicePick';
 import { createPortal } from 'react-dom';
 import { api } from '../lib/api';
 import { attempt, notify } from './Dialog';
@@ -86,7 +87,8 @@ export function SettingsDialog({ onClose, onSaved }: { onClose: () => void; onSa
               <h3 className="mt-2 text-[11px] font-bold uppercase tracking-wider text-slate-400">Gemini</h3>
               <input type="password" value={gemini} onChange={e => setGemini(e.target.value)} placeholder={s.hasGeminiKey ? 'Key saved — paste to replace' : 'Paste your Gemini API key'} className={field} />
               <h3 className="mt-2 text-[11px] font-bold uppercase tracking-wider text-slate-400">Voice — who reads the shorts</h3>
-              {/* The same component the upload wizard opens (BUG-2090); it saves with its own button. */}
+              {/* Everything about the voice lives here (Nishad, 2026-12-05): who reads (body, Malayalam, titles), the engine, key, closing line, pronunciations. */}
+              <VoicePick onChanged={() => {}} />
               <VoiceSettings />
               <h3 className="mt-2 text-[11px] font-bold uppercase tracking-wider text-slate-400">Telegram</h3>
               <p className="text-slate-400">Links arrive through StudioMate&apos;s bot: <b>Analyse</b> (transcript and virality) or <b>Debunk now</b> on its link menu, for anyone with the <b>SlideBook</b> grant. Step the book on air with <b>/sb next</b> and <b>/sb prev</b>. When StudioMate&apos;s bot is down, links wait there; SlideBook has no bot of its own.</p>

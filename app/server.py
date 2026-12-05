@@ -1084,7 +1084,7 @@ def rs_mod():
 async def debunk_options_get(req):
     """The debunk's saved options for this video: how many points Claude picks (`count`)."""
     r = record_or_404(req.match_info['id'], full=False)
-    return ok({'count': (db.get_setting(f'debunk:{r["id"]}') or {}).get('count') or 3})
+    return ok({'count': (db.get_setting(f'debunk:{r["id"]}') or {}).get('count') or 3, 'pointUsd': await asyncio.to_thread(core.debunk_point_usd)})
 
 
 @routes.put('/api/records/{id}/debunk-options')
@@ -1293,6 +1293,13 @@ async def plan_blur(req, rs):
     return ok(await asyncio.to_thread(rs.set_blur, int(req.match_info['id']), int(req.match_info['pid']), bool(b.get('on'))))
 
 
+@routes.put('/api/videos/{id}/plans/{pid}/clip-subs')
+@_rs_bad
+async def plan_clip_subs(req, rs):
+    b = await req.json()
+    return ok(await asyncio.to_thread(rs.set_clip_subs, int(req.match_info['id']), int(req.match_info['pid']), bool(b.get('on'))))
+
+
 @routes.get('/api/videos/{id}/plans/{pid}/render-log')
 async def plan_render_log(req):
     v = video_or_404(req)
@@ -1453,6 +1460,29 @@ async def plan_preview_start(req, rs):
     import previews
     body = await req.json()
     return ok(await asyncio.to_thread(previews.start, int(req.match_info['id']), int(req.match_info['pid']), str(body.get('itemId') or '')))
+
+
+# One point as a Short of its own: ElevenLabs voice, full size, ducked score into the outro (Nishad, 2026-12-05).
+@routes.get('/api/videos/{id}/plans/{pid}/point-shorts')
+@_rs_bad
+async def plan_point_shorts(req, rs):
+    import previews
+    return ok(await asyncio.to_thread(previews.state, int(req.match_info['id']), int(req.match_info['pid']), True))
+
+
+@routes.get('/api/videos/{id}/plans/{pid}/point-shorts/{iid}/price')
+@_rs_bad
+async def plan_point_short_price(req, rs):
+    import previews
+    return ok({'usd': await asyncio.to_thread(previews.short_usd, int(req.match_info['id']), int(req.match_info['pid']), req.match_info['iid'])})
+
+
+@routes.post('/api/videos/{id}/plans/{pid}/point-shorts')
+@_rs_bad
+async def plan_point_short_start(req, rs):
+    import previews
+    body = await req.json()
+    return ok(await asyncio.to_thread(previews.start, int(req.match_info['id']), int(req.match_info['pid']), str(body.get('itemId') or ''), True))
 
 
 @routes.post('/api/videos/{id}/plans/{pid}/audio/refresh')
@@ -1808,6 +1838,23 @@ async def short_publish(req, rs):
     return ok(out)
 
 
+@routes.get('/api/motion/{pid}')
+async def motion_get(req):
+    """The teaser motion page (/cards/motion.html): a short's assets and the motion saved for it, else the default."""
+    pid = req.match_info['pid']
+    f = MEDIA / 'motion' / f'{pid}.json'
+    a = json.loads(f.read_text(encoding='utf-8')) if f.exists() else {'assets': [], 'bg': ''}
+    return ok({**a, 'motion': db.get_setting(f'motion:{pid}') or db.get_setting('motion:default') or {}})
+
+
+@routes.put('/api/motion/{pid}')
+async def motion_put(req):
+    m = await req.json()
+    db.set_setting(f'motion:{req.match_info["pid"]}', m)
+    db.set_setting('motion:default', m)
+    return ok(m)
+
+
 @routes.post('/api/videos/{id}/plans/{pid}/publish-private')
 @_rs_bad
 async def short_publish_private(req, rs):
@@ -1869,10 +1916,11 @@ async def short_teaser(req, rs):
     return ok(await asyncio.to_thread(rs.teaser_state, int(req.match_info['id']), int(req.match_info['pid'])))
 
 
-@routes.post('/api/videos/{id}/plans/{pid}/teaser')
+@routes.post('/api/videos/{id}/plans/{pid}/teaser/motion')
 @_rs_bad
-async def short_teaser_make(req, rs):
-    out = await asyncio.to_thread(rs.make_teaser, int(req.match_info['id']), int(req.match_info['pid']))
+async def short_teaser_motion(req, rs):
+    """The teaser from the Animator's saved motion (Nishad, 2026-12-05)."""
+    out = await asyncio.to_thread(rs.make_motion_teaser, int(req.match_info['id']), int(req.match_info['pid']))
     await videos.publish(int(req.match_info['id']))
     return ok(out)
 
@@ -2299,7 +2347,7 @@ async def videos_debunk(req):
 async def _enqueue_debunk(url, rec, body):
     if any(j['url'] == url and (j['options'] or {}).get('debunk') and j['status'] in ('pending', 'running', 'held') for j in db.list_jobs(40)):
         return bad('A debunk of this video is already running.')
-    d = {k: body[k] for k in ('ids', 'count', 'parts', 'blur', 'note') if body.get(k) is not None}
+    d = {k: body[k] for k in ('ids', 'count', 'parts', 'blur', 'note', 'fresh') if body.get(k) is not None}
     if body.get('chatId'):
         d['chatId'] = int(body['chatId'])
     opts = {'debunk': d or True, **({'recordId': rec['id']} if rec else {'kind': 'single'})}

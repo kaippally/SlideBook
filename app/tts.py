@@ -424,6 +424,8 @@ def malayalam_spoken(text):
     """What a Malayalam voice-over says, word by word: → (spoken text, the shown words, how many spoken words each shown
     word became). The card shows the script's own words (digits, English in English) and lights each one while its
     spoken form is read; regroup() turns the voice's word times into times for the shown words."""
+    import usage
+    text = usage.prophet(usage.native(text))   # Kerala-യിൽ → കേരളത്തിൽ, Muhammed without titles, in a script written before the rules (2026-12-05)
     shown = [ml_suffix_written(w) for w in re.sub(r'(\d)\s+[–—-]\s+(?=\d)', r'\1–', text).split()]   # "3300 - 1900" is one range
     # Nishad's table goes first, before numbers become words: "9/11" must reach it as typed (BUG-2160).
     said = [pronounce(malayalam_numbers(ml_suffix_spoken(_user_sub(w, 'Malayalam')))) for w in shown]
@@ -559,6 +561,31 @@ def _dry_hit(f):
     return {'url': f'/media/voice/{f.name}', 'dur': 0, 'words': []}
 
 
+# Previews speak with Gemini only; ElevenLabs is for the final render (Nishad's rule, 2026-12-05: "ElevenLabs is a lot
+# more expensive"). A preview (the Screenplay sample, a point preview, the Mini App review voices) turns this on for its
+# thread; the render never does. Its voices: Gemini's own, a male body and a female title, like the ElevenLabs pair.
+_GEMINI_ONLY = threading.local()
+
+
+def gemini_only():
+    return getattr(_GEMINI_ONLY, 'on', False)
+
+
+class preview_voices:
+    """`with tts.preview_voices():` — everything voiced inside is Gemini."""
+    def __enter__(self):
+        self.was = gemini_only()
+        _GEMINI_ONLY.on = True
+
+    def __exit__(self, *a):
+        _GEMINI_ONLY.on = self.was
+
+
+def preview_voice(title=False):
+    v = db.get_setting('previewTitleVoice' if title else 'previewVoice') or ('Kore' if title else 'Charon')
+    return v if v in VOICES else ('Kore' if title else 'Charon')
+
+
 def speak(text, voice='Charon', pace='normal', style='', tone='', via=None, take=0):
     """→ {url, dur, words}: the voice-over of `text`, made once and kept under media/voice. `style` goes in front as
     one bracketed line; it is not part of the words timed for captions. Nothing passes one now (BUG-1986). `tone` is
@@ -567,9 +594,9 @@ def speak(text, voice='Charon', pace='normal', style='', tone='', via=None, take
     text = ' '.join(text.split())
     if not text:
         raise TTSError('There is nothing to read.')
-    if via != 'gemini' and provider() == 'elevenlabs':
+    if via != 'gemini' and provider() == 'elevenlabs' and not gemini_only():
         return _speak_eleven(text, voice, pace, tone)
-    voice = voice if voice in VOICES else VOICES[0]
+    voice = voice if voice in VOICES else (preview_voice() if gemini_only() else VOICES[0])
     pace = pace if pace in PACES else 'normal'
     VOICE_DIR.mkdir(parents=True, exist_ok=True)
     said = f'[{style}]\n{text}' if style else text
@@ -633,6 +660,8 @@ def _speak_eleven(text, voice, pace, tone='', take=0):
     """ElevenLabs reads `text` with the account's voice `voice` (an id, or a name from the list); the character times
     it returns are kept beside the audio (.json) so a replay needs no call. Billed per character: one activity row
     with tin = characters, priced by the `elevenlabs` line of Settings → AI prices."""
+    if gemini_only():   # a preview: never ElevenLabs (a point's title asks for it directly)
+        return speak(text, preview_voice(title=True), pace, via='gemini', take=take)
     import requests
     key = eleven_key()
     if not key:

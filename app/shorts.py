@@ -226,7 +226,11 @@ MODERN_ML = ('\n\nMALAYALAM STYLE: modern, the way contemporary Malayalees actua
              'the English term in English letters). Between a stiff Malayalam word and the everyday English one Malayalees use in speech, '
              'use the everyday English word. An English word with a Malayalam suffix is joined with a hyphen, and after a word ending in a '
              'vowel sound the suffix starts with യ, never വ: "Tokyo-യിൽ", "Germany-യിൽ", "Moscow-യിൽ" (വ only after a final u sound: '
-             '"Peru-വിൽ"). After an English word ending in n, the dative is "-ന്" and the genitive "-ന്റെ": "Nicotine-ന്", "Morphine-ന്റെ".')
+             '"Peru-വിൽ"). After an English word ending in n, the dative is "-ന്" and the genitive "-ന്റെ": "Nicotine-ന്", "Morphine-ന്റെ". '
+             'Kerala, India and places in Kerala are Malayalam words, never English with a hyphen: "കേരളത്തിൽ", "കേരളത്തിന്റെ", '
+             '"ഇന്ത്യയിൽ" — never "Kerala-യിൽ", "India-യിൽ". The Islamic prophet is "Muhammed" with no title or prefix '
+             '(never പ്രവാചകൻ, നബി, Prophet, PBUH): "Muhammed-ന്റെ", "Muhammed-നെ"; a speaker’s words in quotes stay as spoken. '
+             'Every year is written with its era first: "CE 810", "BCE 300" — never a bare year.')
 
 
 _KEY_END = re.compile(r'\s*:')

@@ -21,6 +21,7 @@ from pathlib import Path
 import analysis
 import db
 import shorts
+import usage
 from paths import FONTS, MEDIA, tool, venc
 
 log = logging.getLogger('slidebook.scenes')
@@ -30,12 +31,12 @@ FPS = 30
 OUT = MEDIA / 'inserts'
 PLAN_V = 3   # 3: every showable thing a scene names is a beat of its own, one focused call per scene (BUG-2136)
 BEAT_V = 1
-VISUAL = ('picture', 'incident', 'study', 'chart', 'datamap')   # datamap: BUG-2169
+VISUAL = ('picture', 'incident', 'study', 'chart', 'datamap', 'timeline')   # datamap: BUG-2169; timeline: 2026-12-05
 KINDS = (*VISUAL, 'text')
 PAPER_S, CHART_S, INCIDENT_S = 4.5, 6.0, 5.0
 # Beats (BUG-2136): the showable things a scene names, each shown at its word. A page screenshot holds a little longer
 # than a picture so its highlighted sentence can be read; two visuals never start closer than MIN_GAP seconds.
-BEAT_KINDS = ('picture', 'document', 'news', 'study', 'chart', 'datamap')
+BEAT_KINDS = ('picture', 'document', 'news', 'study', 'chart', 'datamap', 'timeline')
 PAGE_S, MIN_GAP, MAX_BEATS = 5.0, 4.0, 10
 # The body is said with force (Nishad, 2026-12-03): no plain or deadpan point any more.
 # Sarcastic, never angry (Nishad, 2026-12-04): the harsher the point, the drier the delivery.
@@ -74,6 +75,8 @@ For each scene choose the ONE visual that would most help a viewer, and score ho
   body, year).
 - "chart": the scene states a statistic that a graph would make vivid (a rise, a fall, a share, a comparison). Give
   "data": what series to look up, precisely (what, where, which years or groups).
+- "timeline": the scene sets several dates, lifetimes, reigns or periods against each other (who was born when, what
+  came before what, how far apart two things are). Give "data": the people, events or periods to line up.
 - "incident": the scene refers to a real event in a real country. Give "country" and "event".
 - "picture": a named, real, photographable subject the scene is about: a person, a place, a building, an organism, an
   object that the scene is literally about. Give "query": an English search phrase for Wikimedia Commons.
@@ -195,6 +198,7 @@ almost never look at a blank screen, so list EVERY real, showable thing the pass
 - "picture": a NAMED real person, place, building, institution, organism or object. "query": an English search phrase
   for Wikimedia Commons naming it exactly.
 - "study": a named study, survey or report. "study": how it is cited. "chart": a statistic. "data": what to chart.
+- "timeline": several dates, lifetimes or periods set against each other. "data": what to line up.
 - "datamap": a claim about MANY places at once that a world map makes plain (e.g. US military bases in 80 countries,
   attacks across a region). "data": what to plot, precisely.
 Never: a figure of speech, a generic stock scene (a classroom, a microphone, a family, children studying, a crowd), the
@@ -257,7 +261,7 @@ def plan(vid, pid, force=False):
     return made
 
 
-BEAT_FIELD = {'document': 'doc', 'news': 'event', 'picture': 'query', 'study': 'study', 'chart': 'data'}
+BEAT_FIELD = {'document': 'doc', 'news': 'event', 'picture': 'query', 'study': 'study', 'chart': 'data', 'timeline': 'data', 'datamap': 'data'}
 
 
 def beat_edit(vid, pid, iid, action, index=None, kind=None, what='', mention='', paper=None):
@@ -318,7 +322,7 @@ def edit(vid, pid, iid, kind=None, query=None):
                 s['kind'] = kind
             if query is not None:
                 q = ' '.join(str(query).split())[:300]
-                key = {'study': 'study', 'chart': 'data'}.get(s['kind'], 'query')
+                key = {'study': 'study', 'chart': 'data', 'timeline': 'data', 'datamap': 'data'}.get(s['kind'], 'query')
                 s[key] = q
             s.pop('asset', None)
             s['edited'] = True
@@ -332,7 +336,7 @@ def brief(r, iid):
     if not s:
         return None
     a = s.get('asset') or {}
-    look = {'study': s.get('study'), 'chart': s.get('data'), 'incident': ' · '.join(x for x in (s.get('event'), s.get('country')) if x)}
+    look = {'study': s.get('study'), 'chart': s.get('data'), 'timeline': s.get('data'), 'datamap': s.get('data'), 'incident': ' · '.join(x for x in (s.get('event'), s.get('country')) if x)}
     return {'scene': s['scene'], 'kind': s['kind'], 'suggested': s.get('suggested'), 'value': s.get('value'),
             'intensity': s.get('intensity'), 'look': look.get(s['kind']) or s.get('query') or '', 'reason': s.get('reason') or '',
             'mention': s.get('mention') or '', 'edited': bool(s.get('edited')), 'stale': scene_of(r, iid) is None,
@@ -347,10 +351,13 @@ def brief(r, iid):
 
 
 def scene_of(r, iid):
-    """The point's scene when it was planned from the point's text as it stands now, else None."""
+    """The point's scene when it was planned from the point's text as it stands now, else None. A corrected point keeps
+    its visual, as make_plan does (P43 Point 2 lost its timeline when CE was added to its years, 2026-12-05)."""
     s = next((x for x in (r.get('scenes') or {}).get('scenes') or [] if x['itemId'] == iid), None)
     if not s:
         return None
+    if s.get('kind') in VISUAL:
+        return s
     sc = _rs().script(r['runId'], iid, r.get('lang') or r.get('language'))
     return s if s.get('src') == _h(sc.get('heading') or '', sc.get('body') or '') else None
 
@@ -494,6 +501,8 @@ def resolve(s, text):
             a.update(_news(s, text))
         elif s['kind'] == 'datamap':
             a.update(_datamap(s, text))
+        elif s['kind'] == 'timeline':
+            a.update(_timeline(s, text))
     except Exception as e:
         log.warning('scene %s (%s) visual failed: %s', s.get('scene'), s['kind'], e)
         a['error'], a['tried'] = str(e)[:200], TRIED_V
@@ -550,7 +559,13 @@ def attach(s, vo, mine):
         a_, b_ = round(at, 3), round(min(at + hold, dur + rs.LEAD), 3)
         if b_ - a_ >= 1.0:
             free = all(b_ <= q['from'] or a_ >= q['to'] for q in pics)
-            if a.get('clip') and free:
+            if s['kind'] == 'timeline' and a.get('data') and vo.get('words'):
+                # Drawn for this voice: the camera follows the periods as they are named (Nishad, 2026-12-05).
+                url, d_ = timeline_cued(a, vo, a_)
+                b_ = round(min(a_ + d_, dur + rs.LEAD), 3)
+                if all(b_ <= q['from'] or a_ >= q['to'] for q in pics):
+                    clips.append({'url': url, 'from': a_, 'to': b_, 'kind': 'timeline'})
+            elif a.get('clip') and free:
                 clips.append({'url': a['clip'], 'from': a_, 'to': b_, 'kind': s['kind']})
             elif a.get('url') and shorts.pic_path(a['url']) and free:
                 pics.append({'url': a['url'], 'title': a.get('title') or '', 'mention': s.get('mention') or '', 'from': a_, 'to': b_})
@@ -603,23 +618,51 @@ _MARK_JS = r'''(quote) => {
       return true;
     }
   }
+  // The sentence split across tags ("The <b>Byzantine Empire</b>, also known as…"): the paragraph's whole text.
+  for (let n = 8; n >= 3; n--) {
+    const needle = words.slice(0, Math.min(n, words.length)).join(' ');
+    for (const el of document.querySelectorAll('p,li,td,blockquote')) {
+      if (el.offsetParent === null || !norm(el.textContent).includes(needle)) continue;
+      el.style.background = 'rgba(255,210,31,.55)'; el.style.color = '#000'; el.style.outline = '6px solid rgba(255,210,31,.9)';
+      el.scrollIntoView({ block: 'center' });
+      return true;
+    }
+  }
   return false;
 }'''
 
 
+# Text on a page screenshot drawn this much larger than the page sets it (Nishad, 2026-12-05: "larger font, at least 120%").
+_BIGGER_JS = r'''(k) => {
+  for (const el of document.body.querySelectorAll('*')) {
+    const cs = getComputedStyle(el), fs = parseFloat(cs.fontSize);
+    if (!fs) continue;
+    el.dataset.fs = fs; el.dataset.lh = cs.lineHeight.endsWith('px') ? parseFloat(cs.lineHeight) : '';
+  }
+  for (const el of document.body.querySelectorAll('[data-fs]')) {
+    el.style.setProperty('font-size', (el.dataset.fs * k) + 'px', 'important');
+    if (el.dataset.lh) el.style.setProperty('line-height', (el.dataset.lh * k) + 'px', 'important');
+  }
+}'''
+SHOT_TEXT = 1.2
+
+
 def page_shot(url, quote, name):
-    """The page at `url` in a headless Chromium, its cookie banner dismissed, the paragraph holding `quote` highlighted in
-    the channel's gold and scrolled to the middle: a 1080x1060 JPEG (wider than tall, so the render shows it whole, never cropped) in media/pics. The browser is always closed."""
+    """The page at `url` as a phone shows it, in a headless Chromium: its cookie banner dismissed, every text 120% of the
+    page's own size, the paragraph holding `quote` highlighted in the channel's gold and scrolled to the middle. A
+    1080x1920 JPEG — the Short's own shape, so the render fills the screen with it uncropped (Nishad, 2026-12-05: "screenshots
+    for a vertical screen") — in media/pics. The browser is always closed."""
     from playwright.sync_api import sync_playwright
     shorts.PICS.mkdir(parents=True, exist_ok=True)
-    f = shorts.PICS / f'{name}-{_h(url, quote)}.jpg'
+    f = shorts.PICS / f'{name}-{_h(url, quote, "phone")}.jpg'
     if f.exists():
         return f, True
     with sync_playwright() as pw:
         b = pw.chromium.launch()
         try:
-            pg = b.new_page(viewport={'width': 1080, 'height': 1060}, locale='en-IN',
-                            user_agent='Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36')
+            # A 360x640 phone at 3x: the site's mobile layout, 1080x1920 pixels.
+            pg = b.new_page(viewport={'width': 360, 'height': 640}, device_scale_factor=3, is_mobile=True, has_touch=True, locale='en-IN',
+                            user_agent='Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Mobile Safari/537.36')
             resp = pg.goto(url, wait_until='domcontentloaded', timeout=40_000)
             if resp is None or resp.status >= 400:
                 raise ValueError(f'the page answered {resp.status if resp else "nothing"}')
@@ -634,6 +677,10 @@ def page_shot(url, quote, name):
                         break
                     except Exception:
                         pass
+            try:
+                pg.evaluate(_BIGGER_JS, SHOT_TEXT)
+            except Exception as e:
+                log.info('text not enlarged on %s: %s', url, e)
             found = bool(quote) and bool(pg.evaluate(_MARK_JS, quote))
             pg.wait_for_timeout(400)
             pg.screenshot(path=str(f), type='jpeg', quality=88)
@@ -840,7 +887,7 @@ def preview_of(clip_url):
 # Malayalam, which PIL could not.
 
 CARD_URL = 'http://127.0.0.1:8780/cards/card.html'
-CARD_V = 2   # bump when card.html changes the look, so cached clips are drawn again
+CARD_V = 3   # bump when card.html changes the look, so cached clips are drawn again
 
 
 def _card_page(pw, kind, data):
@@ -880,6 +927,66 @@ def paper_clip(info):
     return html_clip('study', info, PAPER_S, f'hpaper{CARD_V}-{_h(json.dumps(info, sort_keys=True))}')
 
 
+TIMELINE_S = 9.0
+
+
+def timeline_clip(data, cues=None, dur=None):
+    """The periods on a tall vertical timeline the camera travels down (card.html, kind timeline). `cues`: for each item,
+    the second (on the clip's clock) its words are spoken — the camera settles there and the period lights up. Without
+    cues (the Audio step's preview, before the voice exists) one every 1.6 s."""
+    if dur is None:   # the preview: one item every 1.6 s (card.html's own spacing), then 2.5 s on the last
+        dur = max(TIMELINE_S, 0.8 + 1.6 * (len(data.get('items') or []) - 1) + 2.5)
+    d = {**data, 'dur': round(dur, 2), **({'cues': [None if c is None else round(c, 2) for c in cues]} if cues else {})}
+    return html_clip('timeline', d, dur, f'htl{CARD_V}.1-{_h(json.dumps(d, sort_keys=True))}')
+
+
+def timeline_cued(a, vo, at):
+    """The timeline drawn for this voice: each item's cue from the word that names it, the clip as long as the voice
+    needs (the last period named, then 2.5 s to read it) → (clip url, seconds)."""
+    rs = _rs()
+    words = rs.body_words(vo)
+    cues = []
+    for x in a['data']['items']:
+        t = rs.mention_time(words, x.get('mention') or '') if x.get('mention') else None
+        cues.append(None if t is None else max(0.4, t + rs.LEAD - at))
+    known = [c for c in cues if c is not None]
+    dur = max(TIMELINE_S * 0.7, (max(known) if known else 1.6 * len(cues)) + 2.5)   # as long as the voice needs: a 24 s cap cut the slower Gemini voice off before Aisha
+    return f'/media/inserts/{timeline_clip(a["data"], cues if known else None, dur).name}', dur
+
+
+def _timeline(s, text):
+    """The dates and periods the point sets against each other, checked on the web, as a vertical timeline. A date the
+    narration states is drawn exactly as stated, so the screen never contradicts the voice."""
+    data = _grounded('Search the web and give the dates for a vertical timeline: 3 to 8 items, each a person’s lifetime, a '
+                     'reign, a period or a single event, with years as integers (CE; negative for BCE). "to" is the end year of '
+                     'a span, or null for a single moment. "approx" true when the year is only approximate. "label" is short, '
+                     'in the narration’s own language and script (names of foreign people and works in English letters); '
+                     '"note" a few words or "". "mention": the word of the narration that SAYS this item\'s year (the year '
+                     'as written, e.g. "810-ൽ"), else the first word naming it, copied EXACTLY as written (any script, with '
+                     'its ending), "" if it is not spoken of — the camera reaches the year as the voice says it. "hi" true for '
+                     'the ONE item the narration’s point turns on. Every date the narration states MUST appear exactly as '
+                     'stated; a hadith, verse or page number is not a date. "title": a short heading in the narration’s '
+                     'language. "source": the named sources the dates come from. Respond ONLY with JSON '
+                     '{"title":"","items":[{"label":"","from":0,"to":null,"approx":false,"note":"","mention":"","hi":false}],"source":""}.\n\n'
+                     f'What to line up: {s.get("data") or s.get("query") or s.get("reason")}\nIn this narration: {text[:1500]}')
+    items = []
+    for x in data.get('items') or []:
+        try:
+            a = int(x.get('from'))
+            b = int(x['to']) if x.get('to') not in (None, '') else None
+        except (TypeError, ValueError):
+            continue
+        items.append({'label': usage.prophet(' '.join(str(x.get('label') or '').split()))[:60], 'from': a, 'to': b if b is None or b >= a else None,
+                      'approx': bool(x.get('approx')), 'note': ' '.join(str(x.get('note') or '').split())[:60], 'hi': bool(x.get('hi')),
+                      'mention': str(x.get('mention') or '').strip() if str(x.get('mention') or '').strip() in text else ''})
+    if len(items) < 2:
+        raise ValueError('no usable dates found')
+    data = {'title': usage.prophet(' '.join(str(data.get('title') or s.get('data') or '').split()))[:120], 'items': items[:8],
+            'source': ' '.join(str(data.get('source') or '').split())[:160], 'years': 'വർഷം' if re.search('[ഀ-ൿ]', text) else 'years'}
+    f = timeline_clip(data)
+    return {'clip': f'/media/inserts/{f.name}', 'dur': max(TIMELINE_S, 0.8 + 1.6 * (len(items[:8]) - 1) + 2.5), 'title': data['title'], 'data': data, 'card': 'timeline'}
+
+
 def chart_clip(data):
     """The figures as an animated chart: bars rising (or a line drawing itself), values counting up, the source under it."""
     return html_clip('chart', data, CHART_S, f'hchart{CARD_V}-{_h(json.dumps(data, sort_keys=True))}')
@@ -896,6 +1003,8 @@ def redraw_cards(vid, pid, progress=None):
             try:
                 if x.get('kind') == 'chart' and a.get('data'):
                     a['clip'] = f'/media/inserts/{chart_clip(a["data"]).name}'
+                elif x.get('kind') == 'timeline' and a.get('data'):
+                    a['clip'] = f'/media/inserts/{timeline_clip(a["data"]).name}'
                 elif x.get('kind') == 'study' and a.get('info'):
                     a['clip'] = f'/media/inserts/{paper_clip(a["info"]).name}'
                 elif x.get('kind') == 'document' and a.get('card') == 'study' and a.get('info'):

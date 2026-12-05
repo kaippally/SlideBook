@@ -1,6 +1,6 @@
 <!doctype html>
 <html><head><meta charset="utf-8">
-<!-- SlideBook's scene cards (BUG-2163): one page, three kinds — chart, paper (a study), news (an incident). Every frame is a
+<!-- SlideBook's scene cards (BUG-2163): one page — chart, paper (a study), news (an incident), data map, timeline. Every frame is a
      pure function of time: setup(kind, data) once, then renderAt(t). The render captures it frame by frame with Playwright;
      the Audio step plays the same page live, driven by the voice sample's clock. 1080x1920, transparent background. -->
 <style>
@@ -43,6 +43,25 @@ html, body { margin: 0; width: 1080px; height: 1920px; background: transparent; 
 #dlist { display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px 18px; padding: 18px 44px 0; font-size: 25px; }
 #dlist div { display: flex; justify-content: space-between; color: #c8cdd7; opacity: 0; }
 #dlist b { color: rgb(255,210,31); font-weight: 700; padding-left: 10px; }
+/* timeline (Nishad, 2026-12-05): a tall to-scale timeline the camera travels down, settling on each period as the voice
+   names it (cues), the period lit on the line, a slow zoom over the whole, a fade at the end */
+#timeline { inset: 0; color: #fff; overflow: hidden; }
+#tbg { position: absolute; inset: 0; background: rgb(12,16,24); }
+#tcam { position: absolute; left: 0; top: 0; width: 1080px; transform-origin: 540px 0; }
+#tl { position: absolute; left: 0; width: 1080px; top: 0; }
+#tl .axis { position: absolute; left: 250px; top: 0; width: 8px; border-radius: 4px; background: #3c4553; }
+#tl .glow { position: absolute; left: 246px; width: 16px; border-radius: 8px; background: rgb(255,210,31); box-shadow: 0 0 34px rgba(255,210,31,.85); }
+#tl .yr { position: absolute; left: 0; width: 228px; text-align: right; font-weight: 700; font-size: 40px; color: #c8cdd7; transform: translateY(-50%); white-space: nowrap; }
+#tl .span { position: absolute; width: 26px; border-radius: 13px; }
+#tl .dot { position: absolute; width: 40px; height: 40px; border-radius: 50%; transform: translate(-50%, -50%); border: 6px solid rgb(12,16,24); }
+#tl .lead { position: absolute; height: 4px; transform: translateY(-50%); }
+#tl .item { position: absolute; right: 50px; transform: translateY(-50%); }
+#tl .item b { display: block; font-weight: 700; font-size: 54px; line-height: 1.2; }
+#tl .item span { display: block; font-weight: 500; font-size: 36px; line-height: 1.3; color: #a0aab9; margin-top: 6px; }
+#tl .brk { position: absolute; left: 140px; width: 230px; transform: translateY(-50%); background: rgb(12,16,24); color: #8d96a3; font-size: 32px; font-style: italic; text-align: center; padding: 8px 0; }
+#thead { position: absolute; left: 0; right: 0; top: 0; padding: 150px 60px 70px; background: linear-gradient(rgb(12,16,24) 75%, rgba(12,16,24,0)); }
+#thead .title { font-weight: 700; font-size: 54px; line-height: 1.25; }
+#timeline .src { position: absolute; left: 60px; right: 60px; bottom: 0; padding: 60px 0 150px; font-size: 28px; color: #969eaa; background: linear-gradient(rgba(12,16,24,0), rgb(12,16,24) 40%); }
 /* news */
 #news { inset: 0; }
 #photo { position: absolute; inset: 0; background-size: cover; background-position: center; }
@@ -57,13 +76,14 @@ html, body { margin: 0; width: 1080px; height: 1920px; background: transparent; 
 <div id="chart" class="k"><div class="title"></div><div class="unit"></div><div id="plot"><svg id="line"></svg></div><div class="src"></div></div>
 <div id="paper" class="k"><div id="sheet"><div class="tag">STUDY</div><div class="title"></div><div class="text"></div><hr><div class="meta"></div></div><div id="curl"></div></div>
 <div id="datamap" class="k"><div class="title"></div><div class="total"></div><div id="dmap"><img src="/cards/world.svg" alt=""><svg id="dover" viewBox="0 0 1000 394"></svg></div><div id="dlist"></div><div class="src"></div></div>
+<div id="timeline" class="k"><div id="tbg"></div><div id="tcam"><div id="tl"></div></div><div id="thead"><div class="title"></div></div><div class="src"></div></div>
 <div id="news" class="k"><div id="photo"></div><div id="shade"></div><div id="ncard"><div class="out"></div><div class="head"></div></div></div>
 </div>
 <script>
 const $ = s => document.querySelector(s);
 const ease = x => { x = Math.max(0, Math.min(1, x)); return 1 - (1 - x) ** 3; };
 const BLUE = 'rgb(96,165,250)', GOLD = 'rgb(255,210,31)';
-let K = '', D = {}, bars = [], hi = 0, vmax = 1;
+let K = '', D = {}, bars = [], hi = 0, vmax = 1, TL = [], TLH = 0;
 // The page draws at 1080x1920; a smaller frame (the Audio step's preview) scales the whole stage to fit.
 function fit() { const s = Math.min(innerWidth / 1080, innerHeight / 1920); $('#stage').style.transform = `scale(${s})`; document.body.style.width = innerWidth + 'px'; document.body.style.height = innerHeight + 'px'; }
 addEventListener('resize', () => { if (window.__fit) fit(); });
@@ -72,7 +92,7 @@ const fmt = v => (Math.round(v * 10) / 10).toLocaleString('en') + (D.suffix || '
 window.setup = async (kind, data, scaled) => {
   K = kind; D = data || {}; window.__fit = !!scaled; if (scaled) fit();
   document.querySelectorAll('.k').forEach(e => e.style.display = 'none');
-  const el = $('#' + (kind === 'study' ? 'paper' : kind === 'incident' ? 'news' : kind === 'datamap' ? 'datamap' : 'chart'));
+  const el = $('#' + (kind === 'study' ? 'paper' : kind === 'incident' ? 'news' : kind === 'datamap' ? 'datamap' : kind === 'timeline' ? 'timeline' : 'chart'));
   el.style.display = 'block';
   if (kind === 'chart') {
     $('#chart .title').textContent = D.title || ''; $('#chart .unit').textContent = D.unit || '';
@@ -102,6 +122,49 @@ window.setup = async (kind, data, scaled) => {
       `<path id="f${i}" d="${p.d || ''}" fill="rgba(96,165,250,.55)" stroke="rgb(96,165,250)" stroke-width="0.8" opacity="0"/>`).join('') +
       pl.map((p, i) => `<circle id="c${i}" cx="${p.x}" cy="${p.y}" r="0" fill="rgb(255,210,31)" stroke="#000" stroke-width="1" data-r="${plain ? 6 : (3 + 13 * Math.sqrt((p.count || 1) / top)).toFixed(1)}"/>` +
         (!plain && big.has(p.name) && p.count ? `<text id="t${i}" x="${p.x}" y="${p.y - 16}" font-size="17" font-weight="700" fill="#fff" stroke="#000" stroke-width="3" paint-order="stroke" text-anchor="middle" opacity="0">${p.name} ${p.count}</text>` : '')).join('');
+  } else if (kind === 'timeline') {
+    $('#thead .title').textContent = D.title || '';
+    $('#timeline .src').textContent = D.source ? 'Source: ' + D.source : '';
+    const tl = $('#tl'); tl.innerHTML = '<div class="axis"></div><div class="glow"></div>';
+    const it = (D.items || []).map((x, i) => ({ ...x, cue: (D.cues || [])[i] })).sort((a, b) => a.from - b.from);
+    // To scale on a page taller than the frame, a stretch nothing happens in squeezed and marked "… N years".
+    const ys = [...new Set(it.flatMap(x => [x.from, x.to ?? x.from]))].sort((a, b) => a - b);
+    const range = Math.max(1, ys[ys.length - 1] - ys[0]), cap = range * 0.12;
+    const covered = (a, b) => it.some(x => x.to != null && x.from <= a && x.to >= b);
+    const segs = ys.slice(1).map((v, k) => { const d = v - ys[k], cut = d > cap && !covered(ys[k], v); return { a: ys[k], b: v, d, w: cut ? cap : d, cut }; });
+    const H = Math.max(1500, 330 * it.length), pad = 60;
+    const scale = (H - 2 * pad) / Math.max(1, segs.reduce((s2, g) => s2 + g.w, 0));
+    const Y = v => { let y = pad; for (const g of segs) { if (v >= g.b) y += g.w * scale; else { if (v > g.a) y += (v - g.a) / g.d * g.w * scale; break; } } return y; };
+    tl.style.height = H + 'px'; $('#tl .axis').style.height = H + 'px';
+    segs.filter(g => g.cut).forEach(g => { const m = document.createElement('div'); m.className = 'brk'; m.style.top = `${(Y(g.a) + Y(g.b)) / 2}px`; m.textContent = `… ${g.d} ${D.years || 'years'}`; tl.append(m); });
+    const lanes = [], COL = ['rgb(96,165,250)', 'rgb(52,211,153)', 'rgb(244,114,182)', 'rgb(167,139,250)'];
+    const yr = v => v < 0 ? `BCE ${-v}` : `CE ${v}`;   // every year carries its era first (Nishad, 2026-12-05)
+    const laneOf = it.map(x => { if (x.to == null || x.to === x.from) return -1; let l = 0; while (lanes[l] != null && lanes[l] > x.from) l++; lanes[l] = x.to; return l; });
+    const textX = 254 + (lanes.length ? 44 + lanes.length * 36 : 0) + 46;
+    const gap = 175; let at = -1e9; const ly = it.map(x => (at = Math.max(Y(x.from), at + gap)));
+    let lastTag = -1e9;
+    TL = it.map((x, i) => {
+      const span = laneOf[i] >= 0, col = COL[i % COL.length], cx = 254 + (span ? 44 + laneOf[i] * 36 : 0);
+      const mk = (c, css) => { const e = document.createElement('div'); e.className = c; Object.assign(e.style, css); tl.append(e); return e; };
+      const y0 = Y(x.from), y1 = span ? Y(x.to) : y0;
+      const bar = span ? mk('span', { left: `${cx - 13}px`, top: `${y0}px`, height: `${y1 - y0}px`, background: col }) : null;
+      const dot = mk('dot', { left: `${cx}px`, top: `${y0}px`, background: col });
+      const lead = mk('lead', { left: `${cx}px`, width: `${textX - 12 - cx}px`, top: `${ly[i]}px`, background: col });
+      const lab = mk('item', { top: `${ly[i]}px`, left: `${textX}px` }); lab.innerHTML = '<b></b><span></span>';
+      lab.querySelector('b').textContent = x.label || '';
+      lab.querySelector('span').textContent = (span ? `${yr(x.from)} – ${yr(x.to)}` : (x.approx ? 'c. ' : '') + yr(x.from)) + (x.note ? ' · ' + x.note : '');
+      const tag = y0 - lastTag >= 60 ? mk('yr', { top: `${y0}px` }) : null;
+      if (tag) { lastTag = y0; tag.textContent = yr(x.from); }
+      return { bar, dot, lead, lab, tag, col, y0, y1, focus: (y0 + Math.max(y1, ly[i])) / 2, cue: x.cue };
+    });
+    // Items the voice never names get cues spread between their neighbours; none at all → one every 1.6 s.
+    const n = TL.length; TL.forEach((o, i) => { if (o.cue == null) o.cue = null; });
+    if (TL.every(o => o.cue == null)) TL.forEach((o, i) => o.cue = 0.8 + 1.6 * i);
+    for (let i = 0; i < n; i++) if (TL[i].cue == null) {
+      const p = TL.slice(0, i).reverse().find(o => o.cue != null), q = TL.slice(i + 1).find(o => o.cue != null);
+      TL[i].cue = p && q ? (p.cue + q.cue) / 2 : p ? p.cue + 1.2 : Math.max(0.3, q.cue - 1.2);
+    }
+    TLH = H;
   } else if (kind === 'study') {
     // A study, or a law (BUG-2165): a constitution article or a section of an Act, headed by where it is from and quoting
     // its own words.
@@ -154,6 +217,31 @@ window.renderAt = t => {
     });
     // countsOff (Nishad, 2026-12-04): only the places — no counts that could contradict the narration.
     $('#datamap .total').textContent = `${lit} ${D.unit || 'places'}` + (sum && !D.countsOff ? ` · ${sum.toLocaleString('en')} ${D.countUnit || ''}`.trimEnd() : '');
+  } else if (K === 'timeline') {
+    // The camera: settled on the period last named, gliding to the next with ease-in-out; a slow zoom over the whole
+    // clip; the named period lit on the line; the card fades in, and out over the last 0.7 s.
+    const dur = D.dur || 9, io = x => x < .5 ? 4 * x * x * x : 1 - (-2 * x + 2) ** 3 / 2;
+    $('#dim').style.opacity = 0;
+    $('#timeline').style.opacity = Math.min(ease(t / 0.5), ease((dur - t) / 0.7));
+    const order = TL.slice().sort((a, b) => a.cue - b.cue);
+    let k = -1; order.forEach((o, i) => { if (t >= o.cue) k = i; });
+    const cur = order[Math.max(0, k)], prev = order[Math.max(0, k - 1)];
+    const g = k <= 0 ? 1 : io(Math.min(1, (t - cur.cue) / 0.9));
+    const focus = k < 0 ? order[0].focus : prev.focus + (cur.focus - prev.focus) * g;
+    const z = 1 + 0.12 * Math.min(1, t / dur);
+    const cy = 1060 - focus * z;
+    $('#tcam').style.transform = `translateY(${cy}px) scale(${z})`;
+    const lit = k < 0 ? 0 : (k === 0 ? ease((t - cur.cue) / 0.4) : g);
+    TL.forEach(o => {
+      const on = o === cur && k >= 0;
+      const a = on ? 0.35 + 0.65 * lit : (o === prev && k > 0 ? 1 - 0.65 * g : 0.35);
+      [o.lab, o.dot, o.lead, o.bar, o.tag].forEach(e => { if (e) e.style.opacity = a; });
+      o.dot.style.transform = `translate(-50%, -50%) scale(${on ? 1 + 0.35 * lit : 1})`;
+      if (o.tag) o.tag.style.color = on && lit > .5 ? 'rgb(255,210,31)' : '#c8cdd7';
+    });
+    const gl = $('#tl .glow');
+    gl.style.top = `${cur.y0 - 8}px`; gl.style.height = `${Math.max(16, cur.y1 - cur.y0 + 16)}px`; gl.style.opacity = k < 0 ? 0 : lit;
+    document.querySelectorAll('#tl .brk').forEach(b => { b.style.opacity = 1; });
   } else if (K === 'study') {
     $('#dim').style.opacity = 160 / 255 * ease(t / 0.4);
     const p = ease((t - 0.3) / 1.9), sh = $('#sheet'), H = sh.offsetHeight;

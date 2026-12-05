@@ -300,18 +300,25 @@ MALAYALAM_RULES = '''LANGUAGE: Malayalam, written the way the speakers in this r
 - Match their register. Where they speak formal Malayalam, write formal Malayalam. Where they speak colloquially, write colloquially.
 - Where they mix English into Malayalam, keep those English words and phrases in English exactly as they used them: "fine-tuning", not a translation.
 - The record writes spoken English words in Malayalam script (e.g. "മോറൽ റെസ്പോൺസിബിലിറ്റി" is the English "moral responsibility"). In the report, write such words in English letters as spoken.
-- NEVER write an English word or name in Malayalam letters. Names of people and places, peoples, technical and scientific terms (e.g. Steppe, Harappan, Rigveda, genome, DNA, ancestry) are always written in English letters.
+- NEVER write an English word or name in Malayalam letters. Names of people and places, peoples, technical and scientific terms (e.g. Steppe, Harappan, Rigveda, genome, DNA, ancestry) are always written in English letters. EXCEPT Kerala, India, places in Kerala and Malayali people's names: those are Malayalam words, in Malayalam letters with the Malayalam case ending joined — കേരളത്തിൽ, കേരളത്തിലെ, കേരളത്തിന്റെ, ഇന്ത്യയിൽ — never "Kerala-യിൽ" or "India-യിൽ" (Nishad, 2026-12-05).
 - NEVER add the meaning of an English term in brackets: write "Steppe ancestry", not "Steppe ancestry (വംശപരമ്പര)" or "chronology (കാലക്രമം)". A narrator reads this text aloud and the bracket is read too.
 - Quotes keep the speaker's own words and mix. Speaker names, verdict tags and standard fallacy names stay as they are, in English.
 - The report's tone and style follow the debate's own style.
 - MODERN MALAYALAM, the way contemporary Malayalees actually talk and write today — never dictionary coinages, Sanskritised or textbook terms nobody says. "Active ingredient" is not "സജീവ ഘടകം"; say it the way people do ("ഔഷധഗുണമുള്ള രാസവസ്തു") or keep the English term in English letters. When in doubt between a stiff Malayalam word and the everyday English one Malayalees use in speech, use the everyday English word. (Nishad, 2026-12-01.)'''
 
 
+# Nishad's standing rule (2026-12-05), in every language: the Islamic prophet by name only.
+MUHAMMED_RULE = ('\n- The Islamic prophet is written "Muhammed", exactly so, with NO title or prefix in your own sentences: never '
+                 '"Prophet Muhammad", "the Prophet", "പ്രവാചകൻ", "മുഹമ്മദ് നബി", "നബി", "PBUH", "ﷺ", "(സ)". Malayalam endings join with a '
+                 'hyphen: Muhammed-ന്റെ, Muhammed-നെ. A speaker’s words inside quotes stay as spoken.'
+                 '\n- Every year is written with its era first: "CE 810", "BCE 300", "CE 594-596" — never a bare year.')
+
+
 def language_rules(language):
     import usage
     if (language or '').lower().startswith('malayalam'):
-        return MALAYALAM_RULES + usage.prompt_block()
-    return f'LANGUAGE: {language or "English"}. Translate quotes into {language or "English"}; keep speaker names as given.'
+        return MALAYALAM_RULES + MUHAMMED_RULE + usage.prompt_block()
+    return f'LANGUAGE: {language or "English"}. Translate quotes into {language or "English"}; keep speaker names as given.' + MUHAMMED_RULE
 
 
 def write_report(rec, request='', analysis=None, language='English'):

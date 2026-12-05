@@ -1,20 +1,24 @@
 import { useCallback, useEffect, useState } from 'react';
 import { api } from '../lib/api';
-import { Dialog, attempt, notify } from './Dialog';
+import { Dialog, askConfirm, attempt, notify } from './Dialog';
 import { TakeRecorder } from './TakeRecorder';
 
 // One point rendered alone at 540x960 — its clips, card, pictures, map and (on the last point) the progress report,
 // with its voice-over and no music, outro or watermark (BUG-2121). The real render reuses the voice it makes.
+// `short`: the same point as a Short of its own — ElevenLabs voice, full size, watermark, ducked score into the outro,
+// sent to Telegram when done (Nishad, 2026-12-05).
 
 interface Preview { state: 'working' | 'done' | 'error'; step?: string; url?: string; at?: number; error?: string; dur?: number }
 const btn = 'px-2.5 py-1 rounded border text-[11px] disabled:opacity-40';
 
-export function PointPreview({ base, itemId, n, dirty, save }: { base: string; itemId: string; n: number; dirty: boolean; save: () => Promise<unknown> }) {
+export function PointPreview({ base, itemId, n, dirty, save, short = false }: { base: string; itemId: string; n: number; dirty: boolean; save: () => Promise<unknown>; short?: boolean }) {
   const [pv, setPv] = useState<Preview | null>(null);
   const [open, setOpen] = useState(false);
+  const path = `${base}/${short ? 'point-shorts' : 'previews'}`;
+  const what = short ? 'Short' : 'Preview';
   const load = useCallback(() => {
-    void api<Record<string, Preview>>(`${base}/previews`).then(all => setPv(all[itemId] ?? null)).catch(() => {});
-  }, [base, itemId]);
+    void api<Record<string, Preview>>(path).then(all => setPv(all[itemId] ?? null)).catch(() => {});
+  }, [path, itemId]);
   useEffect(load, [load]);
   const working = pv?.state === 'working';
   useEffect(() => {
@@ -26,23 +30,28 @@ export function PointPreview({ base, itemId, n, dirty, save }: { base: string; i
   useEffect(() => {
     if (working) setWasWorking(true);
     else if (wasWorking && pv?.state === 'done') { setWasWorking(false); setOpen(true); }
-    else if (wasWorking && pv?.state === 'error') { setWasWorking(false); notify(`Preview of point ${n + 1}: ${pv.error}`, 'error'); }
-  }, [working, pv, wasWorking, n]);
+    else if (wasWorking && pv?.state === 'error') { setWasWorking(false); notify(`${what} of point ${n + 1}: ${pv.error}`, 'error'); }
+  }, [working, pv, wasWorking, n, what]);
   const make = async () => {
     if (dirty && !(await save())) return;
-    const all = await attempt(api<Record<string, Preview>>(`${base}/previews`, { method: 'POST', json: { itemId } }), 'Preview');
+    if (short) {
+      const pr = await attempt(api<{ usd: number }>(`${path}/${encodeURIComponent(itemId)}/price`), 'Price');
+      if (!pr || !await askConfirm(`Make point ${n + 1} a Short?`, `Voices this point with ElevenLabs (about $${pr.usd.toFixed(2)}, free if this exact text was voiced before), renders it full size with the music and the outro, and sends it to Telegram.`, { label: 'Make the Short' })) return;
+    }
+    const all = await attempt(api<Record<string, Preview>>(path, { method: 'POST', json: { itemId } }), what);
     if (all) setPv(all[itemId] ?? null);
   };
   return <>
-    <button className={`${btn} border-teal-600 text-teal-100`} disabled={working} onClick={() => void make()}
-      title="Renders just this point, small and quick: the clips, the card, its pictures and map, the voice-over — no music. The real render reuses the voice.">
-      {working ? `⏳ ${pv?.step ?? 'Previewing'}…` : pv?.url ? '↻ Preview again' : '▶ Preview'}</button>
+    <button className={`${btn} ${short ? 'border-fuchsia-600 text-fuchsia-100' : 'border-teal-600 text-teal-100'}`} disabled={working} onClick={() => void make()}
+      title={short ? 'This point alone as a Short: the clip, the ElevenLabs narration with its visuals, then the outro; background music ducked under the voice, fading out into the outro (billed)'
+        : 'Renders just this point, small and quick: the clips, the card, its pictures and map, the voice-over — no music. The real render reuses the voice.'}>
+      {working ? `⏳ ${pv?.step ?? (short ? 'Making the Short' : 'Previewing')}…` : short ? (pv?.url ? '↻ Short again' : '🎬 Make a Short') : pv?.url ? '↻ Preview again' : '▶ Preview'}</button>
     {!working && pv?.url && (
-      <button className={`${btn} border-teal-800 text-teal-200`} onClick={() => setOpen(true)} title={pv.at ? `Made ${new Date(pv.at * 1000).toLocaleString()}` : ''}>
+      <button className={`${btn} ${short ? 'border-fuchsia-800 text-fuchsia-200' : 'border-teal-800 text-teal-200'}`} onClick={() => setOpen(true)} title={pv.at ? `Made ${new Date(pv.at * 1000).toLocaleString()}` : ''}>
         ▶ Watch{pv.dur ? ` ${Math.round(pv.dur)} s` : ''}</button>
     )}
     {open && pv?.url && (
-      <Dialog title={`Point ${n + 1} — preview`} onClose={() => setOpen(false)} width="w-auto">
+      <Dialog title={`Point ${n + 1} — ${short ? 'Short' : 'preview'}`} onClose={() => setOpen(false)} width="w-auto">
         {/* Sized to the screen so the scrubber always shows under the picture (Nishad, 2026-12-04). */}
         <video src={`${pv.url}?v=${pv.at ?? 0}`} controls autoPlay className="block mx-auto h-[calc(90vh-140px)] w-auto aspect-[9/16] bg-black rounded" />
       </Dialog>
