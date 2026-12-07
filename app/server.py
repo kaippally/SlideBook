@@ -505,6 +505,14 @@ async def analyse(req):
         return ok({'libraryOnly': True, 'videoId': v['id']})
     # Anything asked for on purpose brings a deleted video back.
     db.unignore(videos.url_hash(url))
+    # A recording of an inaudible opening, uploaded in StudioMate's link menu (BUG-2206): stored with the video before
+    # anything is downloaded or transcribed, so every copy of it carries the fixed sound.
+    if (oa := body.get('openingAudio')) and oa.get('path'):
+        try:
+            import audiofix
+            audiofix.save(url, oa['path'], float(oa.get('offset') or 0), float(oa['until']))
+        except (OSError, KeyError, TypeError, ValueError) as e:
+            return bad(f'the opening audio could not be used: {e}')
     book_id = body.get('bookId')
     if body.get('mode') == 'live':
         book_id = (core.state.get('live') or {}).get('bookId')

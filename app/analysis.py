@@ -197,7 +197,8 @@ def download_media(url, name):
     with yt_dlp.YoutubeDL({k: v for k, v in opts.items() if v is not None}) as y:
         info = y.extract_info(url, download=True)
         done = (info.get('requested_downloads') or [{}])[0].get('filepath')
-        return normalize_audio(Path(done or y.prepare_filename(info)))
+        import audiofix
+        return normalize_audio(audiofix.apply(Path(done or y.prepare_filename(info)), url))
 
 
 def download_full(url, name):
@@ -211,7 +212,8 @@ def download_full(url, name):
     with yt_dlp.YoutubeDL({k: v for k, v in opts.items() if v is not None}) as y:
         info = y.extract_info(url, download=True)
         done = (info.get('requested_downloads') or [{}])[0].get('filepath')
-        return normalize_audio(Path(done or y.prepare_filename(info)))
+        import audiofix
+        return normalize_audio(audiofix.apply(Path(done or y.prepare_filename(info)), url))
 
 
 def normalize_audio(path: Path) -> Path:

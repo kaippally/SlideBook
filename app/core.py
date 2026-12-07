@@ -849,7 +849,9 @@ def _process_job(job, progress):
 def _transcribe(job, url, meta, vid, debate, opts, stages):
     """Download (the library's copy when there is one) and transcribe → the saved record."""
     tr = None
-    if vid and not debate:
+    import audiofix
+    # A sent recording of the opening (BUG-2206) means the video's own sound, and so its captions, cannot be trusted.
+    if vid and not debate and not audiofix.get(url):
         stages('read', 'looking for captions', 0.5)
         try:
             tr = analysis.youtube_captions(vid)
@@ -869,6 +871,9 @@ def _transcribe(job, url, meta, vid, debate, opts, stages):
         tr = json.loads(tr_cache.read_text(encoding='utf-8'))
     stages('download', 'the library copy')
     path = _library_file(url)
+    if path and audiofix.get(url):
+        stages('download', 'swapping in the opening audio')
+        path = audiofix.library_copy(url, path)
     if not path:
         stages('download')
         path = analysis.download_media(url, f'job{job["id"]}')
